@@ -14,7 +14,7 @@
 #include "x360/rt_x360_paths.h"  /* host paths: "/" -> "\\", relative -> game:\\ */
 #endif
 
-#if defined(_XBOX)
+#if defined(RT_SPLIT_MEMORY)
 uint8_t *rt_ram, *rt_vram, *rt_scratch;
 #else
 uint8_t *rt_mem;
@@ -32,6 +32,13 @@ void rt_mem_init(void) {
     rt_scratch = (uint8_t *)malloc(RT_SCRATCH_SIZE);
     if (!rt_ram || !rt_vram || !rt_scratch) { OutputDebugStringA("rt: guest memory alloc failed\n"); exit(1); }
     memset(rt_ram, 0, RT_RAM_SIZE); memset(rt_vram, 0, RT_VRAM_SIZE); memset(rt_scratch, 0, RT_SCRATCH_SIZE);
+    return;
+#elif defined(__XSDK__)
+    /* xsdk: from the heap, which grows into all the title's free memory; zeroed */
+    rt_ram = (uint8_t *)calloc(1, RT_RAM_SIZE);
+    rt_vram = (uint8_t *)calloc(1, RT_VRAM_SIZE);
+    rt_scratch = (uint8_t *)calloc(1, RT_SCRATCH_SIZE);
+    if (!rt_ram || !rt_vram || !rt_scratch) { fprintf(stderr, "rt: guest memory alloc failed\n"); exit(1); }
     return;
 #elif defined(_WIN32)
     rt_mem = (uint8_t *)VirtualAlloc(NULL, RT_ARENA_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);

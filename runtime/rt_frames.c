@@ -16,6 +16,10 @@
 #include <sys/stat.h>
 #include <time.h>
 #endif
+#if defined(__XSDK__)  /* no processes on the console: frame recording through ffmpeg is off */
+#define popen(cmd, mode) ((void)(cmd), (void)(mode), (FILE *)NULL)
+#define pclose(f) ((void)(f), -1)
+#endif
 
 #include "psp_rt.h"
 #include "rt_frames.h"

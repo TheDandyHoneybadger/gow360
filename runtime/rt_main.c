@@ -63,7 +63,7 @@ static void *watchdog(void *arg)
 #ifdef _WIN32
         Sleep(100);
 #else
-        usleep(100000);
+        { struct timespec ts = { 0, 100000000 }; nanosleep(&ts, NULL); }  /* xsdk has no usleep */
 #endif
         if (g_stall_watch) {
             uint64_t v = k_now, t = now_ms();
@@ -353,7 +353,7 @@ static int run_boot(const BootOptions *o) {
     return 0;
 }
 
-#if defined(_XBOX)
+#if defined(_XBOX) || defined(__XSDK__)
 #define main rt_main  /* the 360 entry point (x360/rt_x360_main.c) builds argv and calls it */
 #endif
 int main(int argc, char **argv) {

@@ -39,58 +39,67 @@ extern const char *const RT_GAME_ID;
 extern const char *const RT_MODULE_NAME;
 extern const uint32_t RT_IMAGE_BASE, RT_IMAGE_SIZE, RT_ENTRY, RT_GP;
 
+/* ---- Host memory model --------------------------------------------------------------------
+ * The guest is little-endian, and its memory is kept in that byte order on every host.
+ * RT_SPLIT_MEMORY (both Xbox 360 builds): no 512 MB arena (that is the whole console); only
+ *   the regions the PSP has are allocated: 32 MB RAM, 2 MB VRAM, 16 KB scratchpad.
+ * RT_BIG_ENDIAN_HOST: 16/32-bit guest values are byte-swapped on load and store; on the
+ *   Xenon that is one lwbrx/stwbrx (XDK intrinsics, or GCC turning bswap+load into them). */
+#if defined(_XBOX) || defined(__XSDK__)
+#define RT_SPLIT_MEMORY 1
+#endif
+#if defined(_XBOX) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+#define RT_BIG_ENDIAN_HOST 1
+#endif
+
 #if defined(_XBOX)
-/* Xbox 360: no 512 MB arena (that is the whole console). Only the regions the PSP
- * actually has are allocated, and the guest stays little-endian in memory, so
- * 16/32-bit accesses use the PowerPC byte-reversed load/store instructions. */
+#define RT_INLINE static __forceinline
+RT_INLINE uint32_t rt_ld16(const void *p) { return __loadshortbytereverse(0, p); }
+RT_INLINE uint32_t rt_ld32(const void *p) { return __loadwordbytereverse(0, p); }
+RT_INLINE void rt_st16(void *p, uint32_t v) { __storeshortbytereverse((unsigned short)v, 0, p); }
+RT_INLINE void rt_st32(void *p, uint32_t v) { __storewordbytereverse(v, 0, p); }
+#elif defined(RT_BIG_ENDIAN_HOST)
+#define RT_INLINE static inline __attribute__((always_inline))
+RT_INLINE uint32_t rt_ld16(const void *p) { uint16_t v; memcpy(&v, p, 2); return __builtin_bswap16(v); }
+RT_INLINE uint32_t rt_ld32(const void *p) { uint32_t v; memcpy(&v, p, 4); return __builtin_bswap32(v); }
+RT_INLINE void rt_st16(void *p, uint32_t v) { uint16_t t = __builtin_bswap16((uint16_t)v); memcpy(p, &t, 2); }
+RT_INLINE void rt_st32(void *p, uint32_t v) { uint32_t t = __builtin_bswap32(v); memcpy(p, &t, 4); }
+#else
+#define RT_INLINE static inline
+RT_INLINE uint32_t rt_ld16(const void *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+RT_INLINE uint32_t rt_ld32(const void *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+RT_INLINE void rt_st16(void *p, uint32_t v) { uint16_t t = (uint16_t)v; memcpy(p, &t, 2); }
+RT_INLINE void rt_st32(void *p, uint32_t v) { memcpy(p, &v, 4); }
+#endif
+
+#define RT_ADDR_MASK 0x1FFFFFFFu
+#if defined(RT_SPLIT_MEMORY)
 extern uint8_t *rt_ram, *rt_vram, *rt_scratch;
-#define RT_ADDR_MASK   0x1FFFFFFFu
 #define RT_RAM_BASE    0x08000000u
 #define RT_RAM_SIZE    0x02000000u   /* 32 MB main RAM (kernel + user) */
 #define RT_VRAM_BASE   0x04000000u
 #define RT_VRAM_SIZE   0x00200000u   /* 2 MB eDRAM, mirrors folded */
 #define RT_SCRATCH_SIZE 0x00004000u  /* 16 KB scratchpad at 0x00010000 */
-
-static __forceinline uint8_t *rt_ptr(uint32_t a) {
+RT_INLINE uint8_t *rt_ptr(uint32_t a) {
     a &= RT_ADDR_MASK;
     if (a >= RT_RAM_BASE) return rt_ram + ((a - RT_RAM_BASE) & (RT_RAM_SIZE - 1));
     if (a >= RT_VRAM_BASE) return rt_vram + (a & (RT_VRAM_SIZE - 1));
     return rt_scratch + (a & (RT_SCRATCH_SIZE - 1));
 }
-static __forceinline uint32_t rt_r32(uint32_t a) { return __loadwordbytereverse(0, rt_ptr(a)); }
-static __forceinline uint32_t rt_r16(uint32_t a) { return __loadshortbytereverse(0, rt_ptr(a)); }
-static __forceinline uint32_t rt_r8(uint32_t a) { return *rt_ptr(a); }
-static __forceinline void rt_w32(uint32_t a, uint32_t v) { __storewordbytereverse(v, 0, rt_ptr(a)); }
-static __forceinline void rt_w16(uint32_t a, uint16_t v) { __storeshortbytereverse(v, 0, rt_ptr(a)); }
-static __forceinline void rt_w8(uint32_t a, uint8_t v) { *rt_ptr(a) = v; }
 #else
 /* Guest memory: a flat arena indexed by the PSP physical address (mirrors masked off). */
 extern uint8_t *rt_mem;
-#define RT_ADDR_MASK 0x1FFFFFFFu
 #define RT_ARENA_SIZE 0x20000000u
-
-static inline uint8_t *rt_ptr(uint32_t a) { return rt_mem + (a & RT_ADDR_MASK); }
-static inline uint32_t rt_r32(uint32_t a) { uint32_t v; memcpy(&v, rt_ptr(a), 4); return v; }
-static inline uint32_t rt_r16(uint32_t a) { uint16_t v; memcpy(&v, rt_ptr(a), 2); return v; }
-static inline uint32_t rt_r8(uint32_t a) { return *rt_ptr(a); }
-static inline void rt_w32(uint32_t a, uint32_t v) { memcpy(rt_ptr(a), &v, 4); }
-static inline void rt_w16(uint32_t a, uint16_t v) { memcpy(rt_ptr(a), &v, 2); }
-static inline void rt_w8(uint32_t a, uint8_t v) { *rt_ptr(a) = v; }
+RT_INLINE uint8_t *rt_ptr(uint32_t a) { return rt_mem + (a & RT_ADDR_MASK); }
 #endif
 
-/* Little-endian access to guest bytes through a host pointer (rt_ptr result, decoded
- * file data, SFO buffers). On x86 these are plain loads; on the 360 byte-reversed. */
-#if defined(_XBOX)
-static __forceinline uint32_t rt_ld16(const void *p) { return __loadshortbytereverse(0, p); }
-static __forceinline uint32_t rt_ld32(const void *p) { return __loadwordbytereverse(0, p); }
-static __forceinline void rt_st16(void *p, uint32_t v) { __storeshortbytereverse((unsigned short)v, 0, p); }
-static __forceinline void rt_st32(void *p, uint32_t v) { __storewordbytereverse(v, 0, p); }
-#else
-static inline uint32_t rt_ld16(const void *p) { uint16_t v; memcpy(&v, p, 2); return v; }
-static inline uint32_t rt_ld32(const void *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-static inline void rt_st16(void *p, uint32_t v) { uint16_t t = (uint16_t)v; memcpy(p, &t, 2); }
-static inline void rt_st32(void *p, uint32_t v) { memcpy(p, &v, 4); }
-#endif
+RT_INLINE uint32_t rt_r32(uint32_t a) { return rt_ld32(rt_ptr(a)); }
+RT_INLINE uint32_t rt_r16(uint32_t a) { return rt_ld16(rt_ptr(a)); }
+RT_INLINE uint32_t rt_r8(uint32_t a) { return *rt_ptr(a); }
+RT_INLINE void rt_w32(uint32_t a, uint32_t v) { rt_st32(rt_ptr(a), v); }
+RT_INLINE void rt_w16(uint32_t a, uint16_t v) { rt_st16(rt_ptr(a), v); }
+RT_INLINE void rt_w8(uint32_t a, uint8_t v) { *rt_ptr(a) = v; }
+
 static inline float rt_ldf(const void *p) { uint32_t u = rt_ld32(p); float f; memcpy(&f, &u, 4); return f; }
 /* Host arrays <-> guest memory, element by element. */
 static inline void rt_w16n(uint32_t a, const int16_t *s, size_t n) { size_t i; for (i = 0; i < n; i++) rt_w16(a + 2u * (uint32_t)i, (uint16_t)s[i]); }

@@ -23,7 +23,7 @@
 #include "rt_kernel.h"
 
 #define CO_FRAME 0x60u
-#if defined(_XBOX)
+#if defined(_XBOX) || defined(__XSDK__)
 #define CO_STACK (2u << 20)  /* committed memory on the 360: 2 MB per PSP thread */
 #else
 #define CO_STACK (16u << 20)

@@ -1,0 +1,44 @@
+/* Xbox 360 (xsdk) entry point and the stubs for what the console build leaves out.
+ * xsdk's start calls main() with only the .xex's name, and runs it in game:\ (the folder the
+ * title was launched from), so the runtime's arguments are made here. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "psp_rt.h"
+#include "rt_h264dec.h"
+
+int rt_main(int argc, char **argv);  /* rt_main.c's main(), renamed for the console */
+
+/* Movies (PSMF, H.264): OpenH264 isn't built for the console yet; --skip-movies is passed, and
+ * a decoder that cannot open makes sceMpeg report no picture. */
+RtH264Dec *rt_h264dec_open(void) { return NULL; }
+void rt_h264dec_close(RtH264Dec *d) { (void)d; }
+int rt_h264dec_decode(RtH264Dec *d, const uint8_t *au, int size, RtH264Pic *pic) {
+    (void)d; (void)au; (void)size; (void)pic;
+    return -1;
+}
+
+static int exists(const char *p) { return access(p, F_OK) == 0; }
+
+int main(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+    /* the disc: <GAME ID>.iso (e.g. UCUS98653.iso) beside the .xex, else game.iso */
+    static char iso[64];
+    snprintf(iso, sizeof(iso), "%s.iso", RT_GAME_ID);
+    if (!exists(iso)) strcpy(iso, "game.iso");
+    if (!exists(iso)) printf("[xenon] no disc image: put the .iso beside the .xex as %s.iso or game.iso\n", RT_GAME_ID);
+    if (!exists("image.bin")) printf("[xenon] image.bin is missing (copy it from build/gen/<GAME>_full)\n");
+    mkdir("ms0", 0777);  /* memory stick: saves in game:\ms0\PSP\SAVEDATA */
+    char *args[] = {
+        (char *)"gow360", (char *)"--image", (char *)"image.bin", (char *)"--boot", (char *)"--disc", iso,
+        (char *)"--ms0", (char *)"ms0", (char *)"--window", (char *)"--renderer", (char *)"soft", (char *)"--skip-movies",
+    };
+    int r = rt_main((int)(sizeof(args) / sizeof(args[0])), args);
+    printf("[xenon] runtime exited with %d\n", r);
+    fflush(stdout);
+    return r;  /* back to the dashboard */
+}

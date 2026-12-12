@@ -66,13 +66,13 @@ int rt_vfpu_selftest(void) {
 
     /* memory and GPR transfers */
     rt_ctx_init(&c); c.r[5] = mem;
-    for (int i = 0; i < 4; i++) { float f = (float)(i + 1); memcpy(rt_ptr(mem + 4u * (uint32_t)i), &f, 4); }
+    for (int i = 0; i < 4; i++) { float f = (float)(i + 1); uint32_t u; memcpy(&u, &f, 4); rt_w32(mem + 4u * (uint32_t)i, u); }  /* guest memory is little-endian */
     X(0xd8a00000); expectv(&c, "lv.q C000,0(a1)", "C000", 4, V(1, 2, 3, 4));
     c.r[4] = mem + 0x40; setv(&c, "C000", 4, V(5, 6, 7, 8)); X(0xf8800002);
-    { float f[4]; memcpy(f, rt_ptr(mem + 0x40), 16); expectu("sv.q C000,0(a0),wb", f[0] == 5 && f[1] == 6 && f[2] == 7 && f[3] == 8, 1); }
+    { float f[4]; for (int i = 0; i < 4; i++) { uint32_t u = rt_r32(mem + 0x40 + 4u * (uint32_t)i); memcpy(&f[i], &u, 4); } expectu("sv.q C000,0(a0),wb", f[0] == 5 && f[1] == 6 && f[2] == 7 && f[3] == 8, 1); }
     c.r[4] = mem; X(0xc8820000); expectv(&c, "lv.s S020,0(a0)", "S020", 1, V(1));
     setv(&c, "S020", 1, V(9)); c.r[4] = mem + 0x80; X(0xe8820000);
-    { float f; memcpy(&f, rt_ptr(mem + 0x80), 4); expectu("sv.s S020,0(a0)", f == 9.0f, 1); }
+    { float f; uint32_t u = rt_r32(mem + 0x80); memcpy(&f, &u, 4); expectu("sv.s S020,0(a0)", f == 9.0f, 1); }
     setv(&c, "S000", 1, V(2.5f)); X(0x48640000); expectu("mfv a0,S000", c.r[4], 0x40200000u);
     c.r[4] = 0x3F800000u; X(0x48e40000); expectv(&c, "mtv a0,S000", "S000", 1, V(1));
     c.r[8] = 0xFF15; X(0x48e80083); expectu("mtvc t0,CC (masked)", c.vctrl[3], 0x15);

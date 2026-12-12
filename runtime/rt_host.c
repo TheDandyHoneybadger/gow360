@@ -960,6 +960,9 @@ static int live_input(uint32_t *out_b, int *lx, int *ly, uint64_t now_virt_us) {
 #elif defined(_XBOX)  /* Xbox 360: Direct3D 9 + XInput */
 #include "x360/rt_host_x360.inc"
 
+#elif defined(__XSDK__)  /* Xbox 360 homebrew (xsdk): Xenos through xsdk's GPU layer */
+#include "x360/xenon/rt_host_xsdk.inc"
+
 #else  /* built without SDL: headless only, scripted input */
 
 int rt_host_init(const HostOptions *o) {

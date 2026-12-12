@@ -85,6 +85,117 @@ void rt_fiber_delete(RtFiber *f) {
     free(f);
 }
 
+#elif defined(__XSDK__) || defined(RT_FIBER_PPC_ASM)
+/* xsdk (Xbox 360 homebrew, GCC on 32-bit PowerPC): newlib has no ucontext, so the switch is
+ * a small assembly routine. It saves what xsdk's calling convention (and SysV's, a subset)
+ * makes call-saved: r14-r31 (whole 64-bit registers under -mpowerpc64, as xsdk builds),
+ * f14-f31, CR, LR and v14-v31, on the outgoing stack, then loads the other stack and restores. A new
+ * fiber's stack is laid out as if it had switched away at the entry of fiber_main. */
+#include <stdint.h>
+#include <string.h>
+
+#ifdef _ARCH_PPC64
+#define RT_STG "std"
+#define RT_LDG "ld"
+#else
+#define RT_STG "stw"
+#define RT_LDG "lwz"
+#endif
+#ifdef __ALTIVEC__
+/* v14-v31: what xsdk's convention keeps (SysV keeps only v20-v31, a subset) */
+#define RT_VR_SAVE                                                                                         \
+    "\t.irp n,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n\tli 0,(304+(\\n-14)*16)\n\tstvx \\n,1,0\n\t.endr\n"
+#define RT_VR_LOAD                                                                                         \
+    "\t.irp n,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n\tli 0,(304+(\\n-14)*16)\n\tlvx \\n,1,0\n\t.endr\n"
+#else
+#define RT_VR_SAVE ""
+#define RT_VR_LOAD ""
+#endif
+/* The frame, 592 bytes, 16-aligned, all inside the switching function's own frame (no slot of the
+ * caller's is assumed, as conventions differ on where LR goes): 0 back chain, 4 LR, 8 CR,
+ * 16 r14-r31 (8 bytes each, whole 64-bit registers where the target has them), 160 f14-f31,
+ * 304 v14-v31. */
+#define RT_FRAME 592
+
+/* void rt_ppc_swap(void **save_sp, void *load_sp) */
+__asm__(".text\n"
+        "\t.align 2\n"
+        "\t.globl rt_ppc_swap\n"
+        "\t.type rt_ppc_swap,@function\n"
+        "rt_ppc_swap:\n"
+        "\tstwu 1,-592(1)\n"
+        "\tmflr 0\n"
+        "\tstw 0,4(1)\n"
+        "\tmfcr 0\n"
+        "\tstw 0,8(1)\n"
+        "\t.irp n,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
+        "\t" RT_STG " \\n,(16+(\\n-14)*8)(1)\n"
+        "\t.endr\n"
+        "\t.irp n,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
+        "\tstfd \\n,(160+(\\n-14)*8)(1)\n"
+        "\t.endr\n"
+        RT_VR_SAVE
+        "\tstw 1,0(3)\n"
+        "\tmr 1,4\n"
+        RT_VR_LOAD
+        "\t.irp n,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
+        "\tlfd \\n,(160+(\\n-14)*8)(1)\n"
+        "\t.endr\n"
+        "\t.irp n,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
+        "\t" RT_LDG " \\n,(16+(\\n-14)*8)(1)\n"
+        "\t.endr\n"
+        "\tlwz 0,8(1)\n"
+        "\tmtcrf 0xff,0\n"
+        "\tlwz 0,4(1)\n"
+        "\tmtlr 0\n"
+        "\taddi 1,1,592\n"
+        "\tblr\n"
+        "\t.size rt_ppc_swap,.-rt_ppc_swap\n");
+void rt_ppc_swap(void **save_sp, void *load_sp);
+
+struct RtFiber { void *sp; uint8_t *stack; RtFiberProc proc; void *arg; };
+
+static RtFiber *volatile g_starting;
+
+static void __attribute__((noreturn, used)) fiber_main(void) {
+    RtFiber *f = g_starting;
+    f->proc(f->arg);
+    fprintf(stderr, "rt: fiber procedure returned\n");
+    abort();
+}
+
+RtFiber *rt_fiber_init_main(void) {
+    return (RtFiber *)calloc(1, sizeof(RtFiber));  /* its sp is filled in by its first switch away */
+}
+
+RtFiber *rt_fiber_create(size_t stack_size, RtFiberProc proc, void *arg) {
+    RtFiber *f = (RtFiber *)calloc(1, sizeof(*f));
+    f->proc = proc;
+    f->arg = arg;
+    f->stack = (uint8_t *)malloc(stack_size);
+    if (!f->stack) { fprintf(stderr, "rt: no memory for a %u KB fiber stack\n", (unsigned)(stack_size >> 10)); exit(1); }
+    /* top: a 16-byte caller frame with a null back chain; below it, a saved context whose LR
+     * is fiber_main and whose registers are zero */
+    uintptr_t top = ((uintptr_t)f->stack + stack_size) & ~(uintptr_t)15;
+    uint8_t *caller = (uint8_t *)(top - 16), *frame = caller - RT_FRAME;
+    memset(frame, 0, RT_FRAME + 16);
+    *(uint32_t *)frame = (uint32_t)(uintptr_t)caller;            /* back chain */
+    *(uint32_t *)(frame + 4) = (uint32_t)(uintptr_t)fiber_main;    /* LR */
+    f->sp = frame;
+    return f;
+}
+
+void rt_fiber_switch(RtFiber *from, RtFiber *to) {
+    g_starting = to;  /* read only by a fiber's first entry, before anything else switches */
+    rt_ppc_swap(&from->sp, to->sp);
+}
+
+void rt_fiber_delete(RtFiber *f) {
+    if (!f) return;
+    free(f->stack);
+    free(f);
+}
+
 #else
 #include <stdint.h>
 #include <ucontext.h>

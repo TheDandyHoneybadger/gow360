@@ -1218,6 +1218,8 @@ static Job *new_job(uint32_t kind, int ymin, int ymax, int w16) {
 
 #ifdef _WIN32
 static long next_band(void) { return InterlockedIncrement(&g_next_band) - 1; }
+#elif defined(__XSDK__)
+static long next_band(void) { return __atomic_fetch_add(&g_next_band, 1, __ATOMIC_RELAXED); }
 #else
 static long next_band(void) { return g_next_band++; }
 #endif
@@ -1322,6 +1324,52 @@ static void run_parallel(void) {
     AcquireSRWLockExclusive(&g_lock);
     while (g_remaining) SleepConditionVariableSRW(&g_cv_done, &g_lock, INFINITE, 0);
     ReleaseSRWLockExclusive(&g_lock);
+}
+#elif defined(__XSDK__)
+/* xsdk: pthreads start on their creator's hardware thread, so each worker moves itself to a
+ * hardware thread of its own (xsdk_thread_move); the game thread stays on 0. Unnamed POSIX
+ * semaphores hand the bands out and count the workers back in. */
+#include <pthread.h>
+#include <semaphore.h>
+#include "xsdk/thread.h"
+static sem_t g_start_sem[MAX_THREADS], g_done_sem;
+
+static void *worker(void *arg) {
+    static const uint32_t hw[6] = { 0, 2, 3, 4, 5, 1 };  /* 4 has the kernel's audio callback: last */
+    int id = (int)(intptr_t)arg;
+    xsdk_thread_move(hw[id]);
+    for (;;) {
+        sem_wait(&g_start_sem[id]);
+        run_jobs(id);
+        sem_post(&g_done_sem);
+    }
+    return NULL;
+}
+
+static void start_threads(void) {
+    const char *e = getenv("RT_GE_THREADS");
+    g_nthreads = e ? atoi(e) : 4;
+    if (g_nthreads < 1) g_nthreads = 1;
+    if (g_nthreads > MAX_THREADS) g_nthreads = MAX_THREADS;
+    if (g_nthreads > 6) g_nthreads = 6;
+    sem_init(&g_done_sem, 0, 0);
+    for (int i = 1; i < g_nthreads; i++) {
+        sem_init(&g_start_sem[i], 0, 0);
+        pthread_t t;
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setstacksize(&a, 256 * 1024);
+        pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        pthread_create(&t, &a, worker, (void *)(intptr_t)i);
+        pthread_attr_destroy(&a);
+    }
+}
+
+static void run_parallel(void) {
+    if (g_nthreads == 1 || g_work < SMALL_QUEUE_PIXELS) { run_jobs(0); return; }
+    for (int i = 1; i < g_nthreads; i++) sem_post(&g_start_sem[i]);
+    run_jobs(0);
+    for (int i = 1; i < g_nthreads; i++) sem_wait(&g_done_sem);
 }
 #else
 static void start_threads(void) { g_nthreads = 1; }

@@ -307,7 +307,7 @@ static int live_input(uint32_t *out_b, int *lx, int *ly, uint64_t now_virt_us) {
         if (abs(x) > 7849 || abs(y) > 7849) { ax = stick8(g->sThumbLX); ay = 255 - stick8(g->sThumbLY); }  /* XInput y is up */
         if (!g_o.no_stick_evade) {
             int rx = g->sThumbRX, ry = g->sThumbRY;
-            if (rx * rx + ry * ry > 16000 * 16000) {
+            if ((long long)rx * rx + (long long)ry * ry > 16000LL * 16000) {
                 b |= PSP_LTRIGGER | PSP_RTRIGGER;
                 ax = stick8(g->sThumbRX);
                 ay = 255 - stick8(g->sThumbRY);

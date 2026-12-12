@@ -155,6 +155,8 @@ static void sdl_close(void) {
 }
 #elif defined(_XBOX)
 #include "x360/rt_audio_x360.inc"
+#elif defined(__XSDK__)  /* Xbox 360 homebrew (xsdk): the kernel's render driver */
+#include "x360/xenon/rt_audio_xsdk.inc"
 #else
 static int sdl_open(void) { fprintf(stderr, "[audio] this build has no SDL3: no sound in real time\n"); return 1; }
 static void sdl_put(const int16_t *s, uint32_t frames) { (void)s; (void)frames; }
