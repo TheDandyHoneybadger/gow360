@@ -188,7 +188,7 @@ static void hle_RtcGetCurrentClockLocalTime(RtCtx *c) {
     struct tm *tm = localtime(&now);
     uint16_t v[6] = { (uint16_t)(tm->tm_year + 1900), (uint16_t)(tm->tm_mon + 1), (uint16_t)tm->tm_mday,
                       (uint16_t)tm->tm_hour, (uint16_t)tm->tm_min, (uint16_t)tm->tm_sec };
-    memcpy(rt_ptr(A0), v, sizeof(v));
+    { int k; for (k = 0; k < 6; k++) rt_w16(A0 + 2u * (uint32_t)k, v[k]); }
     rt_w32(A0 + 12, (uint32_t)(us % 1000000u));
     RET(0);
 }

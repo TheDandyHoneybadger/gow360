@@ -269,12 +269,12 @@ static int sfo_read(Sfo *s, const char *path) {
     uint8_t *b = host_read(path, &n);
     if (!b) return 0;
     uint32_t h[5];
-    if (n < 20 || (memcpy(h, b, 20), h[0] != 0x46535000u) || h[2] > n || h[3] > n) { free(b); return 0; }
+    if (n < 20 || (h[0] = rt_ld32(b), h[1] = rt_ld32(b + 4), h[2] = rt_ld32(b + 8), h[3] = rt_ld32(b + 12), h[4] = rt_ld32(b + 16), h[0] != 0x46535000u) || h[2] > n || h[3] > n) { free(b); return 0; }
     for (uint32_t i = 0; i < h[4] && 20 + i * 16 + 16 <= n; i++) {
         const uint8_t *ix = b + 20 + i * 16;
         uint16_t koff, fmt;
         uint32_t len, max, doff;
-        memcpy(&koff, ix, 2); memcpy(&fmt, ix + 2, 2); memcpy(&len, ix + 4, 4); memcpy(&max, ix + 8, 4); memcpy(&doff, ix + 12, 4);
+        koff = (uint16_t)rt_ld16(ix); fmt = (uint16_t)rt_ld16(ix + 2); len = rt_ld32(ix + 4); max = rt_ld32(ix + 8); doff = rt_ld32(ix + 12);
         size_t k = h[2] + koff, d = h[3] + doff;
         if (k >= n || d >= n) break;
         char key[32];
@@ -282,7 +282,7 @@ static int sfo_read(Sfo *s, const char *path) {
         while (k + kl < n && b[k + kl] && kl < sizeof(key) - 1) { key[kl] = (char)b[k + kl]; kl++; }
         key[kl] = 0;
         if (!kl) continue;
-        if (fmt == 0x0404 && d + 4 <= n) { uint32_t v; memcpy(&v, b + d, 4); sfo_set_int(s, key, v, max); }
+        if (fmt == 0x0404 && d + 4 <= n) { uint32_t v = rt_ld32(b + d); sfo_set_int(s, key, v, max); }
         else if (fmt == 0x0004 && d + len <= n) sfo_set_bin(s, key, b + d, len, max);
         else if (fmt == 0x0204) sfo_set_str(s, key, (const char *)b + d, n - d < max ? n - d : max, max ? max : 1);
     }
@@ -297,16 +297,16 @@ static int sfo_write(const Sfo *s, const char *path) {
     uint32_t ktab = 20 + 16 * (uint32_t)s->n, dtab = ktab + keys, total = dtab + data;
     uint8_t *b = (uint8_t *)calloc(1, total);
     uint32_t h[5] = { 0x46535000u, 0x00000101u, ktab, dtab, (uint32_t)s->n };
-    memcpy(b, h, 20);
+    { int k; for (k = 0; k < 5; k++) rt_st32(b + 4 * k, h[k]); }
     uint32_t ko = 0, dof = 0;
     for (int i = 0; i < s->n; i++) {
         const SfoVal *e = &s->v[i];
         uint16_t koff = (uint16_t)ko, fmt = e->type == SFO_INT ? 0x0404 : e->type == SFO_UTF8 ? 0x0204 : 0x0004;
         uint32_t len = e->type == SFO_INT ? 4 : e->len;
         uint8_t *ix = b + 20 + i * 16;
-        memcpy(ix, &koff, 2); memcpy(ix + 2, &fmt, 2); memcpy(ix + 4, &len, 4); memcpy(ix + 8, &e->max, 4); memcpy(ix + 12, &dof, 4);
+        rt_st16(ix, koff); rt_st16(ix + 2, fmt); rt_st32(ix + 4, len); rt_st32(ix + 8, e->max); rt_st32(ix + 12, dof);
         memcpy(b + ktab + ko, e->key, strlen(e->key) + 1);
-        if (e->type == SFO_INT) memcpy(b + dtab + dof, &e->i, 4);
+        if (e->type == SFO_INT) rt_st32(b + dtab + dof, e->i);
         else memcpy(b + dtab + dof, e->data, len < e->max ? len : e->max);
         ko += (uint32_t)strlen(e->key) + 1;
         dof += e->max;
@@ -324,8 +324,8 @@ static uint64_t g_pending_at;
 static int g_action, g_io_done;
 static uint64_t g_loads, g_saves, g_inits;
 
-static uint32_t rq32(uint32_t off) { uint32_t v; memcpy(&v, g_rq + off, 4); return v; }
-static void wq32(uint32_t off, uint32_t v) { memcpy(g_rq + off, &v, 4); }
+static uint32_t rq32(uint32_t off) { return rt_ld32(g_rq + off); }
+static void wq32(uint32_t off, uint32_t v) { rt_st32(g_rq + off, v); }
 static void rq_str(uint32_t off, size_t field, char *out, size_t outsz) {
     size_t n = 0;
     while (n < field && n + 1 < outsz && g_rq[off + n]) { out[n] = (char)g_rq[off + n]; n++; }

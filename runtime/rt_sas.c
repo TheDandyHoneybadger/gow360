@@ -255,7 +255,7 @@ static void pcm_get(Voice *v, int16_t *out, int n) {
     while (n > 0) {
         uint32_t size = v->pcm_size - v->pcm_index < (uint32_t)n ? v->pcm_size - v->pcm_index : (uint32_t)n;
         if (!v->on) { v->pcm_index = 0; break; }
-        memcpy(out, rt_ptr(v->pcm_addr + v->pcm_index * 2), size * 2);
+        { const uint8_t *src = rt_ptr(v->pcm_addr + v->pcm_index * 2); uint32_t k; for (k = 0; k < size; k++) out[k] = (int16_t)rt_ld16(src + 2 * k); }
         v->pcm_index += size;
         n -= (int)size;
         out += size;
@@ -424,7 +424,8 @@ static void sas_mix(Sas *s, uint32_t out_addr, uint32_t in_addr, int lvol, int r
         memset(s->mix, 0, sizeof(int32_t) * (size_t)g * 2);
         memset(s->send, 0, sizeof(int32_t) * (size_t)g * 2);
     }
-    int16_t *out = (int16_t *)rt_ptr(out_addr);
+    uint8_t *out = rt_ptr(out_addr);
+#define OUT16(k, v) rt_st16(out + 2 * (k), (uint16_t)(v))
     if (s->output_mode == 0) {
         const int dry = s->dry_on, wet = s->wet_on;
         if (wet) {
@@ -434,23 +435,24 @@ static void sas_mix(Sas *s, uint32_t out_addr, uint32_t in_addr, int lvol, int r
             }
             rev_process(s, s->wet, s->send22, g / 2, s->rev_vol_l << 3, s->rev_vol_r << 3);
         }
-        const int16_t *in = in_addr ? (const int16_t *)rt_ptr(in_addr) : NULL;
+        const uint8_t *in = in_addr ? rt_ptr(in_addr) : NULL;
         for (int i = 0; i < g * 2; i += 2) {
             int l = 0, r = 0;
-            if (in) { l = in[i] * lvol >> 12; r = in[i + 1] * rvol >> 12; }
+            if (in) { l = (int16_t)rt_ld16(in + 2 * i) * lvol >> 12; r = (int16_t)rt_ld16(in + 2 * (i + 1)) * rvol >> 12; }
             if (dry) { l += s->mix[i]; r += s->mix[i + 1]; }
             if (wet) { l += s->wet[i]; r += s->wet[i + 1]; }
-            out[i] = clamp16(l);
-            out[i + 1] = clamp16(r);
+            OUT16(i, clamp16(l));
+            OUT16(i + 1, clamp16(r));
         }
     } else {  /* raw: dry L, dry R, send L, send R planes */
         for (int i = 0; i < g; i++) {
-            out[i] = clamp16(s->mix[i * 2]);
-            out[g + i] = clamp16(s->mix[i * 2 + 1]);
-            out[g * 2 + i] = clamp16(s->send[i * 2]);
-            out[g * 3 + i] = clamp16(s->send[i * 2 + 1]);
+            OUT16(i, clamp16(s->mix[i * 2]));
+            OUT16(g + i, clamp16(s->mix[i * 2 + 1]));
+            OUT16(g * 2 + i, clamp16(s->send[i * 2]));
+            OUT16(g * 3 + i, clamp16(s->send[i * 2 + 1]));
         }
     }
+#undef OUT16
     memset(s->mix, 0, sizeof(int32_t) * (size_t)g * 2);
     memset(s->send, 0, sizeof(int32_t) * (size_t)g * 2);
     s->mixes++;

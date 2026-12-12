@@ -81,7 +81,7 @@ static int iclamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v;
 
 /* --- file headers (PPSSPP Core/Util/AtracTrack.cpp) ----------------------------------------- */
 static uint32_t rd16(const uint8_t *p, int *o) { uint32_t v = p[*o] | p[*o + 1] << 8; *o += 2; return v; }
-static uint32_t rd32(const uint8_t *p, int *o) { uint32_t v; memcpy(&v, p + *o, 4); *o += 4; return v; }
+static uint32_t rd32(const uint8_t *p, int *o) { uint32_t v = rt_ld32(p + *o); *o += 4; return v; }
 
 static const uint8_t g_at3plus_guid_tail[16] = {
     0xBF, 0xAA, 0x23, 0xE9, 0x58, 0xCB, 0x71, 0x44, 0xA1, 0x19, 0xFF, 0xFA, 0x01, 0xE4, 0xCE, 0x62,
@@ -352,13 +352,16 @@ static uint32_t decode_internal(Atrac *a, uint32_t out_addr, int *num_samples, i
     else in = i->secondBuffer + (uint32_t)i->secondStreamOff;
 
     int got = 0;
-    int16_t *dst = out_addr && i->numSkipFrames == 0 && n == spf ? (int16_t *)rt_ptr(out_addr) : a->temp;
+    /* always decode to host memory: the samples must be stored little-endian in the guest */
+    const int direct = out_addr && i->numSkipFrames == 0 && n == spf;
+    int16_t *dst = a->temp;
     if (!a->dec || rt_at3dec_decode(a->dec, rt_ptr(in), dst, a->outChannels, &got) < 0) {
         *finish = 0;
         a->codecErr = 0x20B;
         g_decode_errors++;
         return ERR_API_FAIL;
     }
+    if (direct) rt_w16n(out_addr, a->temp, (size_t)spf * a->outChannels);
     a->codecErr = 0;
     a->frames++;
     g_decoded_frames++;
@@ -372,7 +375,7 @@ static uint32_t decode_internal(Atrac *a, uint32_t out_addr, int *num_samples, i
              * the frame's first n samples; we take them from the decode position on, so playback
              * stays continuous across the cut */
             const int from = i->decodePos & frame_mask(i);
-            memcpy(rt_ptr(out_addr), a->temp + from * a->outChannels, (size_t)n * a->outChannels * 2);
+            rt_w16n(out_addr, a->temp + from * a->outChannels, (size_t)n * a->outChannels);
         }
         i->decodePos += n;
         if (i->loopEnd != 0 && i->loopNum != 0 && i->decodePos > i->loopEnd) {
@@ -763,7 +766,7 @@ static void hle_AtracGetBufferInfoForResetting(RtCtx *c) {
     ResetInfo r;
     reset_info(i, pos, &r);
     uint32_t w[8] = { r.ptr, r.writable, r.min, r.file_pos, i->buffer, 0, 0, 0 };
-    memcpy(rt_ptr(A2), w, sizeof(w));
+    rt_w32n(A2, w, 8);
     int skipped;
     uint32_t ret = skip_frames(a, &skipped);  /* yes, this skips frames (PPSSPP, hardware tests) */
     if (skipped) delay_ret(c, ret, 300);

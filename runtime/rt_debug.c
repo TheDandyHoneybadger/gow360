@@ -266,7 +266,7 @@ static void warp_coo(void) {
 static uint32_t gos_find_menu(void) {
     const uint32_t *p = (const uint32_t *)rt_ptr(0x08800000u);
     for (uint32_t k = 3; k < 0x01800000u / 4; k++)
-        if (p[k] == GOS_MENU_VTABLE) return 0x08800000u + 4 * (k - 3);
+        if (rt_ld32(&p[k]) == GOS_MENU_VTABLE) return 0x08800000u + 4 * (k - 3);
     return 0;
 }
 
@@ -390,7 +390,7 @@ static void god(void) {
     float cur = rt_rf(c + g->health_cur), max = rt_rf(c + g->health_max);
     if (cur <= 0.0f && max > 0.0f && !g_deaths++) rt_log("[debug] Kratos died (health %.1f) despite --god\n", cur);
     if (max > 0.0f && cur < max) {
-        memcpy(rt_ptr(c + g->health_cur), &max, 4);
+        { uint32_t u; memcpy(&u, &max, 4); rt_w32(c + g->health_cur, u); }
         if (!g_god_refills++) rt_log("[debug] god mode: health %.1f -> %.1f (component %08X)\n", cur, max, c);
     }
 }
@@ -488,7 +488,7 @@ static void qte_sweep(void) {
     uint32_t left = 0x0A000000u - g_qte_sweep;
     uint32_t words = (left < 0x100000u ? left : 0x100000u) / 4;  /* 1 MB a frame: all of user RAM in 21 frames */
     for (uint32_t k = 0; k < words; k++) {
-        if (p[k] != g_qte_vt) continue;
+        if (rt_ld32(&p[k]) != g_qte_vt) continue;
         uint32_t obj = g_qte_sweep + 4 * k - 0xCu, seen = 0;
         for (int j = 0; j < g_qte_n; j++) seen |= g_qte_obj[j] == obj;
         if (!seen && g_qte_n < QTE_MAX) g_qte_obj[g_qte_n++] = obj;

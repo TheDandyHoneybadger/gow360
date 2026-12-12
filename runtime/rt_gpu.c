@@ -241,7 +241,7 @@ static uint32_t pixel_in(const uint8_t *p, int fmt) {
     case 2:
         r = v & 15; g = (v >> 4) & 15; b = (v >> 8) & 15; a = v >> 12;
         return r * 17 | (g * 17) << 8 | (b * 17) << 16 | (a * 17) << 24;
-    default: { uint32_t c; memcpy(&c, p, 4); return c; }
+    default: return rt_ld32(p);
     }
 }
 
@@ -251,7 +251,7 @@ static void pixel_out(uint8_t *p, uint32_t c, int fmt) {
     case 0: v = ((c >> 3) & 0x1F) | (((c >> 10) & 0x3F) << 5) | (((c >> 19) & 0x1F) << 11); break;
     case 1: v = ((c >> 3) & 0x1F) | (((c >> 11) & 0x1F) << 5) | (((c >> 19) & 0x1F) << 10) | ((c >> 31) << 15); break;
     case 2: v = ((c >> 4) & 0xF) | (((c >> 12) & 0xF) << 4) | (((c >> 20) & 0xF) << 8) | (((c >> 28) & 0xF) << 12); break;
-    default: memcpy(p, &c, 4); return;
+    default: rt_st32(p, c); return;
     }
     p[0] = (uint8_t)v;
     p[1] = (uint8_t)(v >> 8);

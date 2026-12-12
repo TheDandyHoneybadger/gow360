@@ -420,9 +420,9 @@ static void hle_ReferThreadStatus(RtCtx *c) {
     memset(info, 0, sizeof(info));
     uint32_t v[] = { t->attr, (uint32_t)t->status, t->entry, t->stack_addr, t->stack_size, t->gp, (uint32_t)t->init_prio,
                      (uint32_t)t->prio, (uint32_t)t->wait_type, (uint32_t)t->wait_id, 0, (uint32_t)t->exit_status };
-    memcpy(info, &size, 4);
+    rt_st32(info, size);
     memcpy(info + 4, t->name, 32);
-    memcpy(info + 36, v, sizeof(v));
+    { size_t k; for (k = 0; k < sizeof(v) / 4; k++) rt_st32(info + 36 + 4 * k, v[k]); }
     memcpy(rt_ptr(A1), info, size < sizeof(info) ? size : sizeof(info));
     RET(0);
 }
@@ -520,7 +520,7 @@ static void hle_ReferSemaStatus(RtCtx *c) {
     KThread *w[MAX_WAITERS];
     uint32_t v[] = { s->attr, 0, (uint32_t)s->count, (uint32_t)s->max, (uint32_t)k_waiters(WT_SEMA, s->uid, 0, w, MAX_WAITERS) };
     memcpy(rt_ptr(A1 + 4), s->name, 32);
-    memcpy(rt_ptr(A1 + 36), v, sizeof(v));
+    rt_w32n(A1 + 36, v, sizeof(v) / 4);
     RET(0);
 }
 
@@ -605,7 +605,7 @@ static void hle_ReferEventFlagStatus(RtCtx *c) {
     KThread *w[MAX_WAITERS];
     uint32_t v[] = { e->attr, e->init, e->bits, (uint32_t)k_waiters(WT_EVF, e->uid, 0, w, MAX_WAITERS) };
     memcpy(rt_ptr(A1 + 4), e->name, 32);
-    memcpy(rt_ptr(A1 + 36), v, sizeof(v));
+    rt_w32n(A1 + 36, v, sizeof(v) / 4);
     RET(0);
 }
 

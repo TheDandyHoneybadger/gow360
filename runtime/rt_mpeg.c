@@ -707,7 +707,7 @@ static void hle_MpegAtracDecode(RtCtx *c) {
         int16_t pcm[4096 * 2];
         int n = decode_audio(m, pcm);
         if (n > 2048) n = 2048;
-        memcpy(rt_ptr(A2), pcm, (size_t)n * 4);
+        rt_w16n(A2, pcm, (size_t)n * 2);
     }
     delay_us(DELAY_ATRAC_DECODE);
     RET(0);

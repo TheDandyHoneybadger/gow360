@@ -78,6 +78,24 @@ static inline void rt_w16(uint32_t a, uint16_t v) { memcpy(rt_ptr(a), &v, 2); }
 static inline void rt_w8(uint32_t a, uint8_t v) { *rt_ptr(a) = v; }
 #endif
 
+/* Little-endian access to guest bytes through a host pointer (rt_ptr result, decoded
+ * file data, SFO buffers). On x86 these are plain loads; on the 360 byte-reversed. */
+#if defined(_XBOX)
+static __forceinline uint32_t rt_ld16(const void *p) { return __loadshortbytereverse(0, p); }
+static __forceinline uint32_t rt_ld32(const void *p) { return __loadwordbytereverse(0, p); }
+static __forceinline void rt_st16(void *p, uint32_t v) { __storeshortbytereverse((unsigned short)v, 0, p); }
+static __forceinline void rt_st32(void *p, uint32_t v) { __storewordbytereverse(v, 0, p); }
+#else
+static inline uint32_t rt_ld16(const void *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static inline uint32_t rt_ld32(const void *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static inline void rt_st16(void *p, uint32_t v) { uint16_t t = (uint16_t)v; memcpy(p, &t, 2); }
+static inline void rt_st32(void *p, uint32_t v) { memcpy(p, &v, 4); }
+#endif
+static inline float rt_ldf(const void *p) { uint32_t u = rt_ld32(p); float f; memcpy(&f, &u, 4); return f; }
+/* Host arrays <-> guest memory, element by element. */
+static inline void rt_w16n(uint32_t a, const int16_t *s, size_t n) { size_t i; for (i = 0; i < n; i++) rt_w16(a + 2u * (uint32_t)i, (uint16_t)s[i]); }
+static inline void rt_w32n(uint32_t a, const uint32_t *s, size_t n) { size_t i; for (i = 0; i < n; i++) rt_w32(a + 4u * (uint32_t)i, s[i]); }
+
 static inline uint32_t rt_lwl(uint32_t a, uint32_t rt) {
     uint32_t shift = (a & 3) * 8, mem = rt_r32(a & ~3u);
     return (rt & (0x00ffffffu >> shift)) | (mem << (24 - shift));

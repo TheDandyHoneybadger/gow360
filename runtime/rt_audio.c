@@ -245,14 +245,16 @@ static uint64_t ch_queue(AudioCh *ch, uint32_t addr) {
         }
         int vol = ch->music ? g_music_vol : g_sfx_vol;
         if (vol != 100) { lv = lv * vol / 100; rv = rv * vol / 100; }
-        const int16_t *s = (const int16_t *)rt_ptr(addr);
+        const uint8_t *s = rt_ptr(addr);
+#define S16(k) ((int32_t)(int16_t)rt_ld16(s + 2 * (k)))
         if (start + n > g_flushed + RING) n = (uint32_t)(g_flushed + RING - start);
         for (uint32_t i = 0; i < n; i++) {
             int32_t *m = g_ring + ((start + i) & (RING - 1)) * 2;
-            int32_t l = mono ? s[i] : s[i * 2], r = mono ? s[i] : s[i * 2 + 1];
+            int32_t l = mono ? S16(i) : S16(i * 2), r = mono ? S16(i) : S16(i * 2 + 1);
             m[0] += (int32_t)((l * lv) >> 15);
             m[1] += (int32_t)((r * rv) >> 15);
         }
+#undef S16
         ch->end = start + ch->samples;
         ch->blocks++;
     }

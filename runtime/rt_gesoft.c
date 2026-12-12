@@ -33,8 +33,8 @@ static inline int imin(int a, int b) { return a < b ? a : b; }
 static inline int imax(int a, int b) { return a > b ? a : b; }
 static inline int iclamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 static inline uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
-static inline uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-static inline float rdf(const uint8_t *p) { float v; memcpy(&v, p, 4); return v; }
+static inline uint32_t rd32(const uint8_t *p) { return rt_ld32(p); }
+static inline float rdf(const uint8_t *p) { return rt_ldf(p); }
 
 HOT_INLINE int cmp(int func, int a, int b) {
     switch (func) {
@@ -813,14 +813,14 @@ static void write_fb(const Raster *rs, uint8_t *p, uint32_t c, uint32_t raw_old,
     case 0: { uint32_t m = to565(mask), v = (to565(c) & ~m) | (raw_old & m); p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); break; }
     case 1: { uint32_t m = to5551(mask), v = (to5551(c) & ~m) | (raw_old & m); p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); break; }
     case 2: { uint32_t m = to4444(mask), v = (to4444(c) & ~m) | (raw_old & m); p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); break; }
-    default: { uint32_t v = (c & ~mask) | (raw_old & mask); memcpy(p, &v, 4); break; }
+    default: { uint32_t v = (c & ~mask) | (raw_old & mask); rt_st32(p, v); break; }
     }
 }
 
 static void write_stencil(const Raster *rs, uint8_t *p, uint32_t raw_old, int st) {
     if (R.fmt == 3) {
         uint32_t m = R.wmask | 0x00FFFFFF, v = (raw_old & m) | (((uint32_t)st << 24) & ~m);
-        memcpy(p, &v, 4);
+        rt_st32(p, v);
     } else if (R.fmt == 1) {
         if (to5551(R.wmask) & 0x8000) return;
         uint32_t v = (raw_old & 0x7FFF) | ((st & 0x80) << 8);
@@ -887,26 +887,26 @@ static void put_pixel(Ctx *cx, int x, int y, int z, int fog, const int cin[4]) {
         }
     }
     uint8_t *fp = R.fb + ((size_t)y * R.fbstride + x) * R.bpp;
-    uint16_t *zp = (uint16_t *)(R.zb + ((size_t)y * R.zbstride + x) * 2);
+    uint8_t *zp = R.zb + ((size_t)y * R.zbstride + x) * 2;
     uint32_t raw_old, old = read_fb(rs, fp, &raw_old);
     int st = R.clear ? c[3] : stencil_of(rs, old);
     if (R.clear) {
-        if (R.clear_depth) *zp = (uint16_t)z;
+        if (R.clear_depth) rt_st16(zp, (uint32_t)z);
     } else if (R.stest) {
         int sv = R.smask != 0xFF ? st & R.smask : st, ref = R.sref & R.smask;
         if (!cmp(R.sfunc, ref, sv)) {
             write_stencil(rs, fp, raw_old, stencil_op(rs, R.sfail, st));
             return;
         }
-        if (R.zfunc != CMP_ALWAYS && !cmp(R.zfunc, z, *zp)) {
+        if (R.zfunc != CMP_ALWAYS && !cmp(R.zfunc, z, (int)rt_ld16(zp))) {
             write_stencil(rs, fp, raw_old, stencil_op(rs, R.zfail, st));
             return;
         }
         st = stencil_op(rs, R.zpass, st);
-    } else if (R.zfunc != CMP_ALWAYS && !cmp(R.zfunc, z, *zp)) {
+    } else if (R.zfunc != CMP_ALWAYS && !cmp(R.zfunc, z, (int)rt_ld16(zp))) {
         return;
     }
-    if (R.zwrite) *zp = (uint16_t)z;
+    if (R.zwrite) rt_st16(zp, (uint32_t)z);
     uint32_t nc;
     if (R.blend) {
         int d[4] = { (int)(old & 0xFF), (int)((old >> 8) & 0xFF), (int)((old >> 16) & 0xFF), (int)(old >> 24) }, o[3];
