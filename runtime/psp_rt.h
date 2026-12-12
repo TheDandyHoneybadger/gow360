@@ -1,6 +1,9 @@
 /* Minimal runtime for statically recompiled PSP code.
  * Instruction semantics mirror PPSSPP's interpreter (Core/MIPS/MIPSInt.cpp, v1.20.4). */
 #pragma once
+#if defined(_XBOX)
+#include "rt_xbox_compat.h"
+#endif
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -36,6 +39,31 @@ extern const char *const RT_GAME_ID;
 extern const char *const RT_MODULE_NAME;
 extern const uint32_t RT_IMAGE_BASE, RT_IMAGE_SIZE, RT_ENTRY, RT_GP;
 
+#if defined(_XBOX)
+/* Xbox 360: no 512 MB arena (that is the whole console). Only the regions the PSP
+ * actually has are allocated, and the guest stays little-endian in memory, so
+ * 16/32-bit accesses use the PowerPC byte-reversed load/store instructions. */
+extern uint8_t *rt_ram, *rt_vram, *rt_scratch;
+#define RT_ADDR_MASK   0x1FFFFFFFu
+#define RT_RAM_BASE    0x08000000u
+#define RT_RAM_SIZE    0x02000000u   /* 32 MB main RAM (kernel + user) */
+#define RT_VRAM_BASE   0x04000000u
+#define RT_VRAM_SIZE   0x00200000u   /* 2 MB eDRAM, mirrors folded */
+#define RT_SCRATCH_SIZE 0x00004000u  /* 16 KB scratchpad at 0x00010000 */
+
+static __forceinline uint8_t *rt_ptr(uint32_t a) {
+    a &= RT_ADDR_MASK;
+    if (a >= RT_RAM_BASE) return rt_ram + ((a - RT_RAM_BASE) & (RT_RAM_SIZE - 1));
+    if (a >= RT_VRAM_BASE) return rt_vram + (a & (RT_VRAM_SIZE - 1));
+    return rt_scratch + (a & (RT_SCRATCH_SIZE - 1));
+}
+static __forceinline uint32_t rt_r32(uint32_t a) { return __loadwordbytereverse(0, rt_ptr(a)); }
+static __forceinline uint32_t rt_r16(uint32_t a) { return __loadshortbytereverse(0, rt_ptr(a)); }
+static __forceinline uint32_t rt_r8(uint32_t a) { return *rt_ptr(a); }
+static __forceinline void rt_w32(uint32_t a, uint32_t v) { __storewordbytereverse(v, 0, rt_ptr(a)); }
+static __forceinline void rt_w16(uint32_t a, uint16_t v) { __storeshortbytereverse(v, 0, rt_ptr(a)); }
+static __forceinline void rt_w8(uint32_t a, uint8_t v) { *rt_ptr(a) = v; }
+#else
 /* Guest memory: a flat arena indexed by the PSP physical address (mirrors masked off). */
 extern uint8_t *rt_mem;
 #define RT_ADDR_MASK 0x1FFFFFFFu
@@ -48,6 +76,7 @@ static inline uint32_t rt_r8(uint32_t a) { return *rt_ptr(a); }
 static inline void rt_w32(uint32_t a, uint32_t v) { memcpy(rt_ptr(a), &v, 4); }
 static inline void rt_w16(uint32_t a, uint16_t v) { memcpy(rt_ptr(a), &v, 2); }
 static inline void rt_w8(uint32_t a, uint8_t v) { *rt_ptr(a) = v; }
+#endif
 
 static inline uint32_t rt_lwl(uint32_t a, uint32_t rt) {
     uint32_t shift = (a & 3) * 8, mem = rt_r32(a & ~3u);

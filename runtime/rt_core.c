@@ -10,14 +10,26 @@
 #include <sys/mman.h>
 #endif
 
+#if defined(_XBOX)
+uint8_t *rt_ram, *rt_vram, *rt_scratch;
+#else
 uint8_t *rt_mem;
+#endif
 jmp_buf *rt_abort_jmp;
 void (*rt_abort_hook)(int kind, uint32_t addr, uint32_t extra, const char *what);
 RtAbort rt_last_abort;
 uint64_t rt_call_count;
 
 void rt_mem_init(void) {
-#ifdef _WIN32
+#if defined(_XBOX)
+    /* Physical, cacheable, 4 KB pages. */
+    rt_ram = (uint8_t *)XPhysicalAlloc(RT_RAM_SIZE, MAXULONG_PTR, 0, PAGE_READWRITE);
+    rt_vram = (uint8_t *)XPhysicalAlloc(RT_VRAM_SIZE, MAXULONG_PTR, 0, PAGE_READWRITE);
+    rt_scratch = (uint8_t *)malloc(RT_SCRATCH_SIZE);
+    if (!rt_ram || !rt_vram || !rt_scratch) { OutputDebugStringA("rt: guest memory alloc failed\n"); exit(1); }
+    memset(rt_ram, 0, RT_RAM_SIZE); memset(rt_vram, 0, RT_VRAM_SIZE); memset(rt_scratch, 0, RT_SCRATCH_SIZE);
+    return;
+#elif defined(_WIN32)
     rt_mem = (uint8_t *)VirtualAlloc(NULL, RT_ARENA_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
     rt_mem = (uint8_t *)mmap(NULL, RT_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
