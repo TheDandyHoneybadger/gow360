@@ -194,7 +194,7 @@ static void boot_report(void) {
     rt_debug_report();
 }
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(_XBOX)
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prev_filter;
 /* A crash (also inside a graphics or sound driver) leaves a line in the log, which the launcher
  * writes to a file: otherwise the buffered output would be lost and a bug report would show nothing. */
@@ -321,7 +321,7 @@ static int run_boot(const BootOptions *o) {
     KThread *t = k_thread_create("module_start", RT_ENTRY, prio, stack, attr);
     printf("[boot] module_start thread: prio %u, stack %X, attr %08X\n", prio, stack, attr);
     k_thread_start(t, sizeof(path), argp);
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(_XBOX)
     g_prev_filter = SetUnhandledExceptionFilter(on_crash);  /* before the window and GPU start: drivers crash there too */
     if (o->host.window) prefer_fast_cores();
 #endif
@@ -353,6 +353,9 @@ static int run_boot(const BootOptions *o) {
     return 0;
 }
 
+#if defined(_XBOX)
+#define main rt_main  /* the 360 entry point (x360/rt_x360_main.c) builds argv and calls it */
+#endif
 int main(int argc, char **argv) {
     const char *image = NULL, *cases = NULL, *results = NULL, *renderer = "soft", *extract = NULL, *extract_to = NULL;
     int boot = 0;

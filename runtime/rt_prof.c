@@ -7,7 +7,7 @@
 
 #include "rt_prof.h"
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(_XBOX)  /* sampling profiler: desktop only */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <dbghelp.h>

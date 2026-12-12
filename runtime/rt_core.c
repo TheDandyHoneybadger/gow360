@@ -11,6 +11,10 @@
 #endif
 
 #if defined(_XBOX)
+#include "x360/rt_x360_paths.h"  /* host paths: "/" -> "\\", relative -> game:\\ */
+#endif
+
+#if defined(_XBOX)
 uint8_t *rt_ram, *rt_vram, *rt_scratch;
 #else
 uint8_t *rt_mem;
@@ -34,8 +38,8 @@ void rt_mem_init(void) {
 #else
     rt_mem = (uint8_t *)mmap(NULL, RT_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (rt_mem == MAP_FAILED) rt_mem = NULL;
-#endif
     if (!rt_mem) { fprintf(stderr, "rt: cannot reserve %u bytes of guest memory\n", RT_ARENA_SIZE); exit(1); }
+#endif
 }
 
 uint8_t *rt_read_file(const char *path, size_t *size) {

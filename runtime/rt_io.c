@@ -29,6 +29,10 @@
 #include <libchdr/chd.h>
 
 #include "amctrl.h"  /* PPSSPP ext/libkirk: pgd_open, pgd_decrypt_block */
+
+#if defined(_XBOX)
+#include "x360/rt_x360_paths.h"  /* host paths: "/" -> "\\", relative -> game:\\ */
+#endif
 #include "rt_kernel.h"
 #include "rt_frames.h"
 

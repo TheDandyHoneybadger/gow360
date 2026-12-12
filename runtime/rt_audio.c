@@ -153,6 +153,8 @@ static void sdl_close(void) {
     g_stream = NULL;
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
 }
+#elif defined(_XBOX)
+#include "x360/rt_audio_x360.inc"
 #else
 static int sdl_open(void) { fprintf(stderr, "[audio] this build has no SDL3: no sound in real time\n"); return 1; }
 static void sdl_put(const int16_t *s, uint32_t frames) { (void)s; (void)frames; }

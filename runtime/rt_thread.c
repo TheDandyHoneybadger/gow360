@@ -14,7 +14,11 @@
 #include "rt_kernel.h"
 
 #define MAX_OBJ 4096
+#if defined(_XBOX)
+#define FIBER_STACK (2u << 20)  /* committed memory on the 360: 2 MB per PSP thread */
+#else
 #define FIBER_STACK (16u << 20)
+#endif
 #define MAX_WAITERS 64
 
 /* --- objects ---------------------------------------------------------------- */

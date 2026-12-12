@@ -1242,7 +1242,46 @@ static void run_jobs(int id) {
     }
 }
 
-#ifdef _WIN32
+#if defined(_XBOX)
+/* Xbox 360: 6 hardware threads, no SRW locks / condition variables. One auto-reset start event
+ * per worker and one done event; worker i runs on hardware thread i (the game thread is on 0). */
+static HANDLE g_start_ev[MAX_THREADS], g_done_ev;
+static volatile LONG g_remaining_x;
+
+static DWORD WINAPI worker(LPVOID arg) {
+    int id = (int)(intptr_t)arg;
+    for (;;) {
+        WaitForSingleObject(g_start_ev[id], INFINITE);
+        run_jobs(id);
+        if (InterlockedDecrement(&g_remaining_x) == 0) SetEvent(g_done_ev);
+    }
+}
+
+static void start_threads(void) {
+    const char *e = getenv("RT_GE_THREADS");
+    g_nthreads = e ? atoi(e) : 4;  /* leave hardware threads for the game thread's core sibling and audio */
+    if (g_nthreads < 1) g_nthreads = 1;
+    if (g_nthreads > MAX_THREADS) g_nthreads = MAX_THREADS;
+    if (g_nthreads > 6) g_nthreads = 6;
+    g_done_ev = CreateEvent(NULL, FALSE, FALSE, NULL);
+    for (int i = 1; i < g_nthreads; i++) {
+        g_start_ev[i] = CreateEvent(NULL, FALSE, FALSE, NULL);
+        HANDLE h = CreateThread(NULL, 64 * 1024, worker, (LPVOID)(intptr_t)i, CREATE_SUSPENDED, NULL);
+        static const DWORD hw[6] = { 0, 2, 3, 4, 5, 1 };  /* the game thread is on hardware thread 0 */
+        XSetThreadProcessor(h, hw[i]);
+        ResumeThread(h);
+        CloseHandle(h);
+    }
+}
+
+static void run_parallel(void) {
+    if (g_nthreads == 1 || g_work < SMALL_QUEUE_PIXELS) { run_jobs(0); return; }
+    g_remaining_x = g_nthreads - 1;
+    for (int i = 1; i < g_nthreads; i++) SetEvent(g_start_ev[i]);
+    run_jobs(0);
+    WaitForSingleObject(g_done_ev, INFINITE);
+}
+#elif defined(_WIN32)
 static SRWLOCK g_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE g_cv_start = CONDITION_VARIABLE_INIT, g_cv_done = CONDITION_VARIABLE_INIT;
 static uint32_t g_gen, g_remaining;

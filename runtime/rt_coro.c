@@ -23,7 +23,11 @@
 #include "rt_kernel.h"
 
 #define CO_FRAME 0x60u
+#if defined(_XBOX)
+#define CO_STACK (2u << 20)  /* committed memory on the 360: 2 MB per PSP thread */
+#else
 #define CO_STACK (16u << 20)
+#endif
 #define MAX_CO 512
 
 typedef struct {
@@ -60,7 +64,7 @@ static void load_frame(RtCtx *c, uint32_t f) {
 }
 
 static void co_main(void *arg) {
-    Coro *co = arg;
+    Coro *co = (Coro *)arg;
     RtCtx *c = &co->thread->ctx;
     load_frame(c, co->start_frame);
     rt_call(c, c->r[5]);

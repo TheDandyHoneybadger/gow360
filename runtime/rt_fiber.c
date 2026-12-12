@@ -3,7 +3,47 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#ifdef _WIN32
+#if defined(_XBOX)
+#include <xtl.h>
+
+struct RtFiber { void *handle; RtFiberProc proc; void *arg; int is_main; };
+
+static void WINAPI fiber_entry(void *p) {
+    RtFiber *f = (RtFiber *)p;
+    f->proc(f->arg);
+    fprintf(stderr, "rt: fiber procedure returned\n");
+    abort();
+}
+
+RtFiber *rt_fiber_init_main(void) {
+    RtFiber *f = (RtFiber *)calloc(1, sizeof(*f));
+    f->handle = ConvertThreadToFiber(NULL);
+    f->is_main = 1;
+    if (!f->handle) { fprintf(stderr, "rt: ConvertThreadToFiber failed\n"); exit(1); }
+    return f;
+}
+
+RtFiber *rt_fiber_create(size_t stack_size, RtFiberProc proc, void *arg) {
+    RtFiber *f = (RtFiber *)calloc(1, sizeof(*f));
+    f->proc = proc;
+    f->arg = arg;
+    f->handle = CreateFiber(stack_size, fiber_entry, f);
+    if (!f->handle) { fprintf(stderr, "rt: CreateFiber(%u) failed\n", (unsigned)stack_size); exit(1); }
+    return f;
+}
+
+void rt_fiber_switch(RtFiber *from, RtFiber *to) {
+    (void)from;
+    SwitchToFiber(to->handle);
+}
+
+void rt_fiber_delete(RtFiber *f) {
+    if (!f) return;
+    if (!f->is_main) DeleteFiber(f->handle);
+    free(f);
+}
+
+#elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 

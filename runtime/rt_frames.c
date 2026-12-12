@@ -110,7 +110,7 @@ static int write_png_rgb(const char *path, const uint8_t *rgb, int w, int h) {
     if (!f) return 0;
     size_t raw_n = (size_t)h * (1 + w * 3), blocks = (raw_n + 65534) / 65535;
     size_t z_n = 2 + raw_n + blocks * 5 + 4;
-    uint8_t *raw = malloc(raw_n), *z = malloc(z_n), ihdr[13];
+    uint8_t *raw = (uint8_t *)malloc(raw_n), *z = (uint8_t *)malloc(z_n), ihdr[13];
     for (int y = 0; y < h; y++) {
         raw[y * (1 + w * 3)] = 0;  /* filter: none */
         memcpy(raw + y * (1 + w * 3) + 1, rgb + (size_t)y * w * 3, (size_t)w * 3);

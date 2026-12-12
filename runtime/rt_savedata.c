@@ -34,6 +34,10 @@
 #include <unistd.h>
 #endif
 
+#if defined(_XBOX)
+#include "x360/rt_x360_paths.h"  /* host paths: "/" -> "\\", relative -> game:\\ */
+#endif
+
 #include "rt_kernel.h"
 
 const char *rt_savedata_slot;
@@ -176,7 +180,9 @@ static void host_mkdirs(const char *path) {
 
 /* Sets a file's modification time (microseconds since 1970). */
 static void host_set_mtime(const char *p, uint64_t us) {
-#ifdef _WIN32
+#if defined(_XBOX)
+    (void)p; (void)us;  /* save timestamps only matter for the PC launcher's save list */
+#elif defined(_WIN32)
     HANDLE h = CreateFileA(p, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) return;
     uint64_t t = (us + 11644473600000000ULL) * 10u;

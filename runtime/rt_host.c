@@ -98,12 +98,12 @@ static int parse_script(const char *spec) {
             s.next = *e == ':' ? strtoull(e + 1, &e, 10) : 0;
             s.us = *e == ':' ? strtoull(e + 1, &e, 10) : 0;
             if (!s.next || !s.us) { fprintf(stderr, "[host] bad --input entry '%s' (skip=NOW:NEXT:US)\n", item); return 0; }
-            g_skips = realloc(g_skips, sizeof(*g_skips) * (g_nskips + 1));
+            g_skips = (Skip *)realloc(g_skips, sizeof(*g_skips) * (g_nskips + 1));
             g_skips[g_nskips++] = s;
             continue;
         }
         if (!strncmp(item, "movie=", 6)) {
-            g_movie_skips = realloc(g_movie_skips, sizeof(*g_movie_skips) * (g_nmovie_skips + 1));
+            g_movie_skips = (uint64_t *)realloc(g_movie_skips, sizeof(*g_movie_skips) * (g_nmovie_skips + 1));
             g_movie_skips[g_nmovie_skips++] = strtoull(item + 6, NULL, 10);
             continue;
         }
@@ -135,7 +135,7 @@ static int parse_script(const char *spec) {
                 }
             if (!found) { fprintf(stderr, "[host] unknown button '%s' in --input\n", name); return 0; }
         }
-        g_script = realloc(g_script, sizeof(*g_script) * (g_nscript + 1));
+        g_script = (ScriptPress *)realloc(g_script, sizeof(*g_script) * (g_nscript + 1));
         g_script[g_nscript++] = sp;
     }
     return 1;
@@ -956,6 +956,9 @@ static int live_input(uint32_t *out_b, int *lx, int *ly, uint64_t now_virt_us) {
     *ly = ay;
     return 1;
 }
+
+#elif defined(_XBOX)  /* Xbox 360: Direct3D 9 + XInput */
+#include "x360/rt_host_x360.inc"
 
 #else  /* built without SDL: headless only, scripted input */
 
