@@ -64,6 +64,33 @@ def win(p: Path, base: Path) -> str:
     return os.path.relpath(p, base).replace("/", "\\")
 
 
+def fetch_pinned(name: str, dst: Path) -> None:
+    """Downloads <name> (AT3 or KIRK) as CMakeLists.txt pins it: each file from its URL, checked by SHA-256.
+    Lets the console build run without the PC build having fetched build/deps first."""
+    import hashlib
+    import re
+    import urllib.request
+    cm = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+    url = re.search(rf'set\({name}_URL "([^"]+)"\)', cm).group(1)
+    files = re.findall(r"^\s*([\w.]+)=([0-9a-f]{64})\s*$", re.search(rf"set\({name}_FILES\n(.*?)\)", cm, re.S).group(1), re.M)
+    dst.mkdir(parents=True, exist_ok=True)
+    for fname, sha in files:
+        f = dst / fname
+        if f.exists() and hashlib.sha256(f.read_bytes()).hexdigest() == sha:
+            continue
+        for attempt in range(3):
+            try:
+                data = urllib.request.urlopen(f"{url}/{fname}", timeout=60).read()
+                break
+            except OSError as e:
+                if attempt == 2:
+                    sys.exit(f"download {url}/{fname}: {e}")
+        if hashlib.sha256(data).hexdigest() != sha:
+            sys.exit(f"{fname}: SHA-256 differs from CMakeLists.txt's pin")
+        f.write_bytes(data)
+        print(f"  baixado {name.lower()}: {fname}")
+
+
 def copy_at3(src: Path, dst: Path) -> list[Path]:
     if dst.exists():
         shutil.rmtree(dst)
@@ -212,9 +239,8 @@ def main() -> int:
     if not gen_c or not (gen / "image.bin").exists():
         sys.exit(f"{gen}: no recompiled C or image.bin; build the game on the PC first (launcher: Build)")
     deps = Path(a.deps)
-    for d in ("at3_standalone", "libkirk"):
-        if not (deps / d).is_dir():
-            sys.exit(f"{deps / d} is missing; build the game on the PC first (it downloads the decoders)")
+    fetch_pinned("AT3", deps / "at3_standalone")
+    fetch_pinned("KIRK", deps / "libkirk")
 
     if a.sdk == "xsdk":
         make_xsdk(gid, gen, deps, Path(a.out) if a.out else ROOT / "build" / "xenon" / gid)
