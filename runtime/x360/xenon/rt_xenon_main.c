@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/times.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "psp_rt.h"
@@ -19,6 +21,21 @@ void rt_h264dec_close(RtH264Dec *d) { (void)d; }
 int rt_h264dec_decode(RtH264Dec *d, const uint8_t *au, int size, RtH264Pic *pic) {
     (void)d; (void)au; (void)size; (void)pic;
     return -1;
+}
+
+/* newlib's clock() asks times(), which xsdk doesn't provide: the title's run time, from the
+ * monotonic clock, all of it counted as user time */
+clock_t times(struct tms *t) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    clock_t c = (clock_t)((long long)ts.tv_sec * CLOCKS_PER_SEC + (long long)ts.tv_nsec / (1000000000LL / CLOCKS_PER_SEC));
+    if (t) {
+        t->tms_utime = c;
+        t->tms_stime = 0;
+        t->tms_cutime = 0;
+        t->tms_cstime = 0;
+    }
+    return c;
 }
 
 static int exists(const char *p) { return access(p, F_OK) == 0; }
