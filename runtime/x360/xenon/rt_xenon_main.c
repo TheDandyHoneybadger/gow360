@@ -49,10 +49,16 @@ int main(int argc, char **argv) {
     if (!exists(iso)) strcpy(iso, "game.iso");
     if (!exists(iso)) printf("[xenon] no disc image: put the .iso beside the .xex as %s.iso or game.iso\n", RT_GAME_ID);
     if (!exists("image.bin")) printf("[xenon] image.bin is missing (copy it from build/gen/<GAME>_full)\n");
-    mkdir("ms0", 0777);  /* memory stick: saves in game:\ms0\PSP\SAVEDATA */
+    /* memory stick: saves in game:\ms0\PSP\SAVEDATA; Xenia's game: is read-only, its cache: isn't */
+    static char ms0[32] = "ms0";
+    if (mkdir(ms0, 0777) != 0 && !exists(ms0)) {
+        strcpy(ms0, "cache:\\ms0");
+        mkdir(ms0, 0777);
+        printf("[xenon] game: is read-only (Xenia?): saves go to %s\n", ms0);
+    }
     char *args[] = {
         (char *)"gow360", (char *)"--image", (char *)"image.bin", (char *)"--boot", (char *)"--disc", iso,
-        (char *)"--ms0", (char *)"ms0", (char *)"--window", (char *)"--renderer", (char *)"soft", (char *)"--skip-movies",
+        (char *)"--ms0", ms0, (char *)"--window", (char *)"--renderer", (char *)"soft", (char *)"--skip-movies",
     };
     int r = rt_main((int)(sizeof(args) / sizeof(args[0])), args);
     printf("[xenon] runtime exited with %d\n", r);
