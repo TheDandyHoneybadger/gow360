@@ -60,7 +60,24 @@ int main(int argc, char **argv) {
         (char *)"gow360", (char *)"--image", (char *)"image.bin", (char *)"--boot", (char *)"--disc", iso,
         (char *)"--ms0", ms0, (char *)"--window", (char *)"--renderer", (char *)"soft", (char *)"--skip-movies",
     };
-    int r = rt_main((int)(sizeof(args) / sizeof(args[0])), args);
+    /* more arguments, for tests without a rebuild: gow360_args.txt beside the .xex, separated by
+     * spaces or lines (e.g. "--mute" or "--perf-csv cache:\perf.csv") */
+    char *all[64];
+    int n = 0;
+    for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); i++) all[n++] = args[i];
+    static char extra[2048];
+    FILE *f = fopen("gow360_args.txt", "r");
+    if (f) {
+        size_t got = fread(extra, 1, sizeof(extra) - 1, f);
+        fclose(f);
+        extra[got] = 0;
+        for (char *t = strtok(extra, " \t\r\n"); t && n < 63; t = strtok(NULL, " \t\r\n")) {
+            all[n++] = t;
+            printf("[xenon] extra argument: %s\n", t);
+        }
+    }
+    all[n] = NULL;
+    int r = rt_main(n, all);
     printf("[xenon] runtime exited with %d\n", r);
     fflush(stdout);
     return r;  /* back to the dashboard */
