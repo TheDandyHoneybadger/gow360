@@ -16,6 +16,8 @@ layout(push_constant) uniform Push {
 	vec4 fogcol;
 	vec4 fixa;    // the fixed source factor, when both blend factors are fixed
 	vec4 zrange;  // x, y: depth range 0..1
+	vec4 texxf;   // texture coordinates scaled (xy) and moved (zw): a texture inside a render target
+	vec4 lop;     // x: logic op emulation: 0 none, 1 colour 0, 2 colour 1, 3 colour inverted
 } pc;
 
 void main()
@@ -33,6 +35,7 @@ void main()
 	}
 	if (pc.f0.x > 0.5) {
 		vec2 uv = pc.f0.w > 0.5 ? v_stq.xy / v_stq.z : v_stq.xy;
+		uv = uv * pc.texxf.xy + pc.texxf.zw;
 		vec4 t = texture(u_tex, uv);
 		if (pc.f2.x > 0.5)
 			t.a = 1.0;
@@ -75,5 +78,9 @@ void main()
 		c.rgb = mix(pc.fogcol.rgb, c.rgb, clamp(v_c1w.a * lw, 0.0, 1.0));
 	if (pc.f1.w > 0.5)
 		c.rgb *= pc.fixa.rgb;
+	float lo = pc.lop.x;
+	if (lo > 0.5 && lo < 1.5) c.rgb = vec3(0.0);
+	else if (lo > 1.5 && lo < 2.5) c.rgb = vec3(1.0);
+	else if (lo > 2.5) c.rgb = vec3(1.0) - c.rgb;
 	o_color = c;
 }

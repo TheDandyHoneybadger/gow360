@@ -1745,6 +1745,8 @@ static void gpu_setup(GpuDraw *d) {
     d->sfunc = R.sfunc; d->sref = R.sref; d->smask = R.smask;
     d->sfail = R.sfail; d->zfail = R.zfail; d->zpass = R.zpass;
     d->skeep = R.wmask >> 24;
+    d->logic_on = R.logic;
+    d->logic_op = R.lop;
     d->flags = (R.clear ? GPU_F_CLEAR : 0) | (R.fog ? GPU_F_FOG : 0) |
                (R.depth_range && (R.minz > 0 || R.maxz < 65535) ? GPU_F_ZRANGE : 0);
     d->texfunc = (uint32_t)R.func;

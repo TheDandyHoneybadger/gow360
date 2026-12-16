@@ -28,6 +28,7 @@ typedef struct {
     int sfail, zfail, zpass;           /* PSP stencil operations */
     uint32_t skeep;                    /* stencil bits kept (PSP alpha write mask) */
     int clear_stencil;                 /* clear mode writing the stencil: the value is the vertex alpha */
+    int logic_on, logic_op;            /* PSP logic op (GE_CMD_LOGICOP), when enabled and not COPY */
     uint32_t flags, texfunc, afunc, aref, amask;
     uint32_t env, fogcol;
     int minz, maxz;
