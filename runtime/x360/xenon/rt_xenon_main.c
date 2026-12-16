@@ -58,7 +58,7 @@ int main(int argc, char **argv) {
     }
     char *args[] = {
         (char *)"gow360", (char *)"--image", (char *)"image.bin", (char *)"--boot", (char *)"--disc", iso,
-        (char *)"--ms0", ms0, (char *)"--window", (char *)"--renderer", (char *)"soft", (char *)"--skip-movies",
+        (char *)"--ms0", ms0, (char *)"--window", (char *)"--renderer", (char *)"gpu", (char *)"--skip-movies",
     };
     /* more arguments, for tests without a rebuild: gow360_args.txt beside the .xex, separated by
      * spaces or lines (e.g. "--mute" or "--perf-csv cache:\perf.csv") */

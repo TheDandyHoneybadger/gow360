@@ -2293,6 +2293,9 @@ void rt_gpu_shutdown(void) {
     g_dev = NULL;
 }
 
+#elif defined(__XSDK__)
+#include "x360/xenon/rt_gpu_xsdk.inc"
+
 #else  /* no SDL: no hardware renderer */
 int rt_gpu_init(void *window, const char *driver) { (void)window; (void)driver; fprintf(stderr, "[gpu] built without SDL3\n"); return 0; }
 int rt_gpu_active(void) { return 0; }

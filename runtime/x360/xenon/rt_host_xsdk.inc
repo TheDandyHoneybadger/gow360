@@ -104,12 +104,20 @@ static int make_gpu_objects(void) {
 
 /* The quad, letterboxed: 480:272 (1.765) is a hair narrower than 16:9. Clip space is y up and
  * v = 0 the texture's first row (docs/GUIDE.md), so the top corners take v = 0. */
-static void write_quad(void) {
+static void write_quad_uv(volatile uint32_t *dst, float u0, float v0, float u1, float v1) {
     float sx = (DISP_W / (float)DISP_H) / ((float)g_w / (float)g_h), sy = 1.0f;
     if (sx > 1.0f) { sy = 1.0f / sx; sx = 1.0f; }
-    const float v[16] = { -sx, sy, 0, 0,   sx, sy, 1, 0,   -sx, -sy, 0, 1,   sx, -sy, 1, 1 };
-    write_gpu(g_quad, v, sizeof(v));
+    const float v[16] = { -sx, sy, u0, v0,   sx, sy, u1, v0,   -sx, -sy, u0, v1,   sx, -sy, u1, v1 };
+    write_gpu(dst, v, sizeof(v));
 }
+static void write_quad(void) { write_quad_uv(g_quad, 0, 0, 1, 1); }
+
+/* The Xenos renderer's frame (rt_gpu_xsdk.inc): its quad, one of two at 64 and 128 bytes, each kept till the GPU
+ * has drawn with it */
+const XsdkTexture *rt_gpu_xsdk_shown(float uv[4]);
+static uint32_t g_gq_fence[2];
+static float g_gq_uv[2][4];
+static int g_gq_ix;
 
 int rt_host_init(const HostOptions *o) {
     g_o = *o;
@@ -127,7 +135,14 @@ int rt_host_init(const HostOptions *o) {
     write_quad();
     g_win = 1;
     g_title_t = now_us();
-    printf("[host] Xbox 360 (xsdk): %ux%u, software renderer; Back+Start+LB+RB (hold) quits\n", (unsigned)g_w, (unsigned)g_h);
+    /* the Xenos renderer (rt_gpu_xsdk.inc), else the software one */
+    if (g_o.gpu && !rt_gpu_init(NULL, NULL)) {
+        printf("[host] the Xenos renderer could not start: the software renderer draws instead\n");
+        g_o.gpu = 0;
+        rt_ge_set_renderer(1, 0);
+    }
+    printf("[host] Xbox 360 (xsdk): %ux%u, %s renderer; Back+Start+LB+RB (hold) quits\n", (unsigned)g_w, (unsigned)g_h,
+           rt_gpu_active() ? "Xenos GPU" : "software");
     return 1;
 }
 
@@ -174,9 +189,25 @@ static void poll_system(void);
 
 int rt_host_present(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t format) {
     g_last_frame = frame;
+    const XsdkTexture *gtex = NULL;
+    float guv[4];
+    if (rt_gpu_active()) {
+        rt_gpu_present(addr, stride, format);
+        gtex = rt_gpu_xsdk_shown(guv);  /* the frame straight from the GPU, else from memory */
+    }
     if (!g_win) return 0;
     int k = g_tex_ix;
-    if (addr && stride) {
+    uint32_t quad = 0;
+    if (gtex) {
+        int q = g_gq_ix;
+        if (memcmp(g_gq_uv[q], guv, sizeof(guv))) {
+            q = g_gq_ix ^= 1;
+            if (g_gq_fence[q]) xsdk_gpu_wait(g_gq_fence[q], XS_FENCE_TIMEOUT_MS);
+            write_quad_uv(g_quad + 16 * (1 + q), guv[0], guv[1], guv[2], guv[3]);
+            memcpy(g_gq_uv[q], guv, sizeof(guv));
+        }
+        quad = 64u * (uint32_t)(1 + q);
+    } else if (addr && stride) {
         k = g_tex_ix ^= 1;
         convert(addr, stride, format);
         if (g_tex_fence[k]) xsdk_gpu_wait(g_tex_fence[k], XS_FENCE_TIMEOUT_MS);  /* no queued draw reads it */
@@ -191,15 +222,19 @@ int rt_host_present(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t for
         return g_quit;
     }
     /* a resolve leaves no target, shaders or texture slot 0 behind: all set again each frame */
-    xsdk_gpu_set_target(g_w, g_h);
+    /* colour and (unused) depth on the same tiles, 0 to 719: the Xenos renderer's targets sit above */
+    xsdk_gpu_set_target_at(g_w, g_h, 0, 0);
     xsdk_gpu_set_shaders(&g_vs, &g_ps);
     xsdk_built_shader_set_literals(&blit_vert);
     xsdk_built_shader_set_literals(&blit_frag);
-    xsdk_gpu_set_texture(BLIT_FRAG_SAMPLER_0_0, &g_tex[k], g_o.nearest ? &g_samp_point : &g_samp_linear);
-    xsdk_gpu_set_vertices(0, xsdk_gpu_address((void *)g_quad), 64);
+    xsdk_gpu_set_texture(BLIT_FRAG_SAMPLER_0_0, gtex ? gtex : &g_tex[k], g_o.nearest ? &g_samp_point : &g_samp_linear);
+    xsdk_gpu_set_vertices(0, xsdk_gpu_address((void *)g_quad) + quad, 64);
     xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_STRIP, 4);
+    if (rt_gpu_active()) xsdk_gpu_set_resolve_clears(true, false);  /* the renderer keeps its targets uncleared */
     xsdk_gpu_resolve(fb, g_w, g_h, 0xFF000000u);
+    if (rt_gpu_active()) xsdk_gpu_set_resolve_clears(false, false);
     g_tex_fence[k] = xsdk_gpu_fence();
+    if (gtex) g_gq_fence[g_gq_ix] = g_tex_fence[k];
     xsdk_present_end();
     poll_system();
     uint64_t t = now_us();
