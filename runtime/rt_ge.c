@@ -145,11 +145,15 @@ static void run_list(uint32_t list, uint32_t stall) {
 }
 
 /* Lists run to completion when enqueued; queued drawing is finished before returning. */
+uint64_t rt_ge_total_us;  /* display lists run, all along (rt_host_xsdk.inc reports it) */
+
 void rt_ge_run(uint32_t list, uint32_t stall) {
     uint64_t t0 = rt_frames_host_us();
     run_list(list, stall);
     ge_flush(FLUSH_LIST_END);
-    rt_perf_us[RT_PERF_GE] += rt_frames_host_us() - t0;
+    uint64_t dt = rt_frames_host_us() - t0;
+    rt_perf_us[RT_PERF_GE] += dt;
+    rt_ge_total_us += dt;
 }
 
 static const char *prim_names[8] = { "points", "lines", "line strip", "triangles", "tri strip", "tri fan", "sprites", "keep" };

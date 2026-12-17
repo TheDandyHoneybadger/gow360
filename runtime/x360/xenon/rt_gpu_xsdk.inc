@@ -92,6 +92,7 @@ static struct {
     uint64_t draws, batches, verts, writebacks, loads, tex_uploads, target_switches, rtt, cpu_writes, logic;
     uint64_t parks, restores, load_new, load_fmt, load_reload, load_px, new_targets, stage_waits, gpu_copies, tx_targets;
     uint64_t us_load, us_wb, us_wait, us_draw, us_frame0;
+    uint64_t wb_tx, wb_tex, wb_sync, wb_reload, wb_cpu, wb_target;  /* what asked for each write-back */
 } xg_st;
 
 /* the batch being gathered */
@@ -392,6 +393,7 @@ static void xg_check_cpu(int i) {
         if (cpu) {
             memcpy(cpu, mem + (size_t)y0 * t->pitch, rows);
             memcpy(cpu + rows, t->shadow + (size_t)y0 * t->pitch, rows);
+            xg_st.wb_cpu++;
             xg_write_back(i);
             uint8_t *dst = rt_ptr(t->addr + (uint32_t)y0 * t->pitch);
             for (size_t k = 0; k < rows; k += (size_t)t->bpp)
@@ -535,7 +537,7 @@ static int xg_target_for(uint32_t addr, uint32_t pitch, int bpp, int fmt, int *o
             *oy = (int)(off / pitch);
             *ox = (int)(off % pitch) / bpp;
             if (t->fmt != fmt) {  /* the same memory read another way: from memory again */
-                if (t->resident || t->parked) xg_write_back(i);
+                if (t->resident || t->parked) { xg_st.wb_target++; xg_write_back(i); }
                 t->fmt = fmt;
                 t->resident = t->parked = 0;
                 if (xg_cur == i) xg_cur = -1;
@@ -552,6 +554,7 @@ static int xg_target_for(uint32_t addr, uint32_t pitch, int bpp, int fmt, int *o
         uint64_t oldest = ~0ull;
         for (int i = 0; i < XG_SLOTS; i++)
             if (i != xg_bt && i != xg_bsrc && xg_t[i].last < oldest) { oldest = xg_t[i].last; best = i; }
+        if (xg_t[best].dirty) xg_st.wb_target++;
         xg_write_back(best);
         xg_free_target(&xg_t[best]);
         if (xg_cur == best) xg_cur = -1;
@@ -968,14 +971,14 @@ int rt_gpu_texture_is_target(uint32_t addr, uint32_t pitch, int bpp) {
     }
     uint32_t end = addr + (pitch ? pitch : 1) * 512u;
     for (int i = 0; i < XG_SLOTS; i++)
-        if (XG_OVERLAPS(&xg_t[i], addr, end) && xg_t[i].dirty) xg_write_back(i);
+        if (XG_OVERLAPS(&xg_t[i], addr, end) && xg_t[i].dirty) { xg_st.wb_tex++; xg_write_back(i); }
     return 0;
 }
 
 void rt_gpu_sync_span(uint32_t addr, uint32_t size) {
     if (!xg_active) return;
     for (int i = 0; i < XG_SLOTS; i++)
-        if (XG_OVERLAPS(&xg_t[i], addr, addr + size) && xg_t[i].dirty) xg_write_back(i);
+        if (XG_OVERLAPS(&xg_t[i], addr, addr + size) && xg_t[i].dirty) { xg_st.wb_sync++; xg_write_back(i); }
 }
 
 static void xg_span(uint32_t base, uint32_t pitch, int x, int y, int w, int h, int bpp, uint32_t *a0, uint32_t *a1) {
@@ -1003,6 +1006,7 @@ static int xg_find(uint32_t addr, uint32_t pitch, int bpp, int x, int y, int w, 
 
 /* A block transfer between targets, drawn on the GPU: what xg_tx says, set by rt_gpu_transfer_begin. */
 static struct { int on, src, sx, sy, dst, dx, dy, w, h; } xg_tx;
+static int xg_tx_log;  /* the first few transfers that needed a write-back, in the log */
 
 static void xg_gpu_copy(void) {
     XgTarget *S = &xg_t[xg_tx.src], *D = &xg_t[xg_tx.dst];
@@ -1094,7 +1098,13 @@ void rt_gpu_transfer_begin(uint32_t src, uint32_t spitch, int sx, int sy, uint32
         }
     }
     for (int i = 0; i < XG_SLOTS; i++)
-        if ((XG_OVERLAPS(&xg_t[i], s0, s1) || XG_OVERLAPS(&xg_t[i], d0, d1)) && xg_t[i].dirty) xg_write_back(i);
+        if ((XG_OVERLAPS(&xg_t[i], s0, s1) || XG_OVERLAPS(&xg_t[i], d0, d1)) && xg_t[i].dirty) {
+            xg_st.wb_tx++;
+            if (xg_tx_log++ < 24)
+                printf("[gpu] transfer write-back: %08X/%u (%d,%d) -> %08X/%u (%d,%d) %dx%d bpp %d; target %08X/%u rows %d\n",
+                       src, spitch, sx, sy, dst, dpitch, dx, dy, w, h, bpp, xg_t[i].addr, xg_t[i].pitch, xg_t[i].uh);
+            xg_write_back(i);
+        }
 }
 
 /* memory changed under a target: what is in eDRAM there is drawn again from memory */
@@ -1119,7 +1129,7 @@ static void xg_reload(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int 
             int ty = (int)(off / t->pitch) + dy, tx = (int)(off % t->pitch) / bpp + dx;
             xg_load_rect(i, tx, ty, tx + w, ty + h, 0);
         } else {
-            if (t->dirty) xg_write_back(i);  /* whole rows: memory has to have the rest of them too */
+            if (t->dirty) { xg_st.wb_reload++; xg_write_back(i); }  /* whole rows: memory has to have the rest too */
             int r0 = d0 > t->addr ? (int)((d0 - t->addr) / t->pitch) : 0;
             int r1 = (int)((d1 - t->addr + t->pitch - 1) / t->pitch);
             xg_load_rect(i, 0, r0, t->w, r1, 0);
@@ -1200,6 +1210,9 @@ void rt_gpu_report(void) {
            "%.2f waiting for staging\n",
            (xg_st.us_draw - last_draw) / 1000.0 / fr, (xg_st.us_load - last_load) / 1000.0 / fr,
            (xg_st.us_wb - last_wb) / 1000.0 / fr, (xg_st.us_wait - last_wait) / 1000.0 / fr);
+    printf("[gpu] write-backs for: %llu transfers, %llu textures, %llu CPU reads, %llu reloads, %llu CPU writes, %llu targets\n",
+           (unsigned long long)xg_st.wb_tx, (unsigned long long)xg_st.wb_tex, (unsigned long long)xg_st.wb_sync,
+           (unsigned long long)xg_st.wb_reload, (unsigned long long)xg_st.wb_cpu, (unsigned long long)xg_st.wb_target);
     last_frame = xg_frame; last_load = xg_st.us_load; last_wb = xg_st.us_wb; last_wait = xg_st.us_wait; last_draw = xg_st.us_draw;
     printf("[gpu] loads: %llu new, %llu format changes, %llu memory changes, %.1f Mpixels; %llu parked, %llu restored, "
            "%llu new targets, %llu staging waits; %llu transfers on the GPU (%llu into new targets)\n",

@@ -187,7 +187,17 @@ static void convert(uint32_t addr, uint32_t stride, uint32_t format) {
 
 static void poll_system(void);
 
+static uint64_t g_present_us;  /* time in rt_host_present, all along */
+static int host_present(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t format);
+
 int rt_host_present(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t format) {
+    uint64_t p0 = now_us();
+    int r = host_present(frame, addr, stride, format);
+    g_present_us += now_us() - p0;
+    return r;
+}
+
+static int host_present(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t format) {
     g_last_frame = frame;
     const XsdkTexture *gtex = NULL;
     float guv[4];
@@ -240,6 +250,16 @@ int rt_host_present(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t for
     uint64_t t = now_us();
     if (t - g_title_t >= 5000000) {
         printf("[host] %.1f fps (frame %llu)\n", (frame - g_title_frame) * 1e6 / (double)(t - g_title_t), (unsigned long long)frame);
+        {
+            extern uint64_t rt_ge_total_us;  /* rt_ge.c: display lists, the renderer's work inside */
+            static uint64_t ge0, pr0;
+            double fr = (double)(frame - g_title_frame ? frame - g_title_frame : 1);
+            printf("[host] ms per frame: %.2f display lists (geometry on the CPU + renderer), %.2f present, %.2f the rest "
+                   "(game code, waits)\n", (rt_ge_total_us - ge0) / 1000.0 / fr, (g_present_us - pr0) / 1000.0 / fr,
+                   (t - g_title_t) / 1000.0 / fr - (rt_ge_total_us - ge0) / 1000.0 / fr - (g_present_us - pr0) / 1000.0 / fr);
+            ge0 = rt_ge_total_us;
+            pr0 = g_present_us;
+        }
         if (rt_gpu_active()) rt_gpu_report();  /* counters so far: write-backs, loads, CPU writes, ... */
         g_title_t = t;
         g_title_frame = frame;
