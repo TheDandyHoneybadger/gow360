@@ -153,9 +153,24 @@ __asm__(".text\n"
         "\t.size rt_ppc_swap,.-rt_ppc_swap\n");
 void rt_ppc_swap(void **save_sp, void *load_sp);
 
-struct RtFiber { void *sp; uint8_t *stack; RtFiberProc proc; void *arg; };
+#include <pthread.h>
+#include <semaphore.h>
+
+/* Under Xenia (rt_xenon_main sets this), fibers are host threads taking turns on semaphores: Xenia tracks each guest
+ * thread's stack ("stackpoints") and a stack switched under it overflows that ("Overflowed stackpoints!"). Only one
+ * of them runs at a time, as with fibers. */
+int rt_fiber_threads;
+
+struct RtFiber { void *sp; uint8_t *stack; RtFiberProc proc; void *arg; int thr, dead; sem_t sem; };
 
 static RtFiber *volatile g_starting;
+
+static void *fiber_thread(void *arg) {
+    RtFiber *f = (RtFiber *)arg;
+    sem_wait(&f->sem);
+    if (!f->dead) f->proc(f->arg);
+    return NULL;  /* deleted before it ran, or its procedure ended */
+}
 
 static void __attribute__((noreturn, used)) fiber_main(void) {
     RtFiber *f = g_starting;
@@ -165,13 +180,31 @@ static void __attribute__((noreturn, used)) fiber_main(void) {
 }
 
 RtFiber *rt_fiber_init_main(void) {
-    return (RtFiber *)calloc(1, sizeof(RtFiber));  /* its sp is filled in by its first switch away */
+    RtFiber *f = (RtFiber *)calloc(1, sizeof(RtFiber));  /* its sp is filled in by its first switch away */
+    if (rt_fiber_threads) {
+        f->thr = 1;
+        sem_init(&f->sem, 0, 0);
+        printf("[fiber] host threads taking turns (Xenia), not stack switches\n");
+    }
+    return f;
 }
 
 RtFiber *rt_fiber_create(size_t stack_size, RtFiberProc proc, void *arg) {
     RtFiber *f = (RtFiber *)calloc(1, sizeof(*f));
     f->proc = proc;
     f->arg = arg;
+    if (rt_fiber_threads) {
+        f->thr = 1;
+        sem_init(&f->sem, 0, 0);
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_setstacksize(&at, stack_size);
+        pthread_t t;
+        if (pthread_create(&t, &at, fiber_thread, f)) { fprintf(stderr, "rt: no thread for a fiber\n"); exit(1); }
+        pthread_attr_destroy(&at);
+        pthread_detach(t);
+        return f;
+    }
     f->stack = (uint8_t *)malloc(stack_size);
     if (!f->stack) { fprintf(stderr, "rt: no memory for a %u KB fiber stack\n", (unsigned)(stack_size >> 10)); exit(1); }
     /* top: a 16-byte caller frame with a null back chain; below it, a saved context whose LR
@@ -186,12 +219,24 @@ RtFiber *rt_fiber_create(size_t stack_size, RtFiberProc proc, void *arg) {
 }
 
 void rt_fiber_switch(RtFiber *from, RtFiber *to) {
+    if (from->thr) {
+        sem_post(&to->sem);
+        sem_wait(&from->sem);
+        return;
+    }
     g_starting = to;  /* read only by a fiber's first entry, before anything else switches */
     rt_ppc_swap(&from->sp, to->sp);
 }
 
 void rt_fiber_delete(RtFiber *f) {
     if (!f) return;
+    if (f->thr) {
+        /* its thread waits on the semaphore: it wakes, sees it is dead and ends (one never started does too);
+         * the struct stays, as the thread may still read it */
+        f->dead = 1;
+        sem_post(&f->sem);
+        return;
+    }
     free(f->stack);
     free(f);
 }

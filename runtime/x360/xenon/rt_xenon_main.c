@@ -55,6 +55,8 @@ int main(int argc, char **argv) {
         strcpy(ms0, "cache:\\ms0");
         mkdir(ms0, 0777);
         printf("[xenon] game: is read-only (Xenia?): saves go to %s\n", ms0);
+        extern int rt_fiber_threads;  /* rt_fiber.c: no stack switching under Xenia ("Overflowed stackpoints!") */
+        rt_fiber_threads = 1;
     }
     char *args[] = {
         (char *)"gow360", (char *)"--image", (char *)"image.bin", (char *)"--boot", (char *)"--disc", iso,
