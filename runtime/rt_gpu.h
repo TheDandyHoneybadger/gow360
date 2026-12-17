@@ -92,19 +92,28 @@ int rt_gpu_texture_is_target(uint32_t addr, uint32_t pitch, int bpp);
 /* records a draw of n vertices (a triangle list) */
 void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n);
 
-/* Hardware transform and lighting (the Xbox 360's renderer; elsewhere rt_gpu_tl_supported says 0): the draw's
- * vertices decoded but not transformed, GPU_TL_FLOATS floats each (position, colour 0..255, uv, normal, 8 weights:
- * 4 each), triangles as 16-bit indices into them, and the vertex stage's constants (x360/xenon/ge_tl.vert). */
+/* Hardware transform and lighting (the Xbox 360's renderer; elsewhere rt_gpu_tl_supported says 0). A draw's vertices
+ * are decoded once into GPU memory (rt_gpu_tl_alloc: GPU_TL_FLOATS floats each: position, colour 0..255, uv and the
+ * bone palette slot, normal, 8 weights: 4 each) and kept there while they stay the same; draws give 32-bit indices
+ * of them (from rt_gpu_tl_alloc's first) and the vertex stage's constants (x360/xenon/ge_tl.vert). Consecutive draws
+ * that differ in their bones alone go out as one, each with its bones in its own slot of the palette. */
 #define GPU_TL_FLOATS 24
-#define GPU_TL_CONSTS 74
+#define GPU_TL_CONSTS 74        /* 0-49 the draw's (2-5, the clip matrix for the target, the renderer fills), 50-73 its bones */
+#define GPU_TL_NONBONE 50
+#define GPU_TL_SLOTS 6
 typedef struct {
-    float c[GPU_TL_CONSTS * 4];  /* ge_tl.vert's block; 2-5 (the clip matrix for the target) the renderer fills */
+    float c[GPU_TL_CONSTS * 4];
     float m[16];                 /* the PSP's clip matrix: clip_j = x m[j] + y m[4 + j] + z m[8 + j] + m[12 + j] */
     float vp[8];                 /* viewport scale x, y, z; centre x, y, z; screen offset x, y in pixels */
     int cull;                    /* 0 none, 1 drop triangles clockwise on screen, 2 counter-clockwise */
 } GpuTL;
 int rt_gpu_tl_supported(void);
-void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, const float *verts, uint32_t nverts, const uint16_t *idx, uint32_t nidx);
+/* Room for nverts vertices in GPU memory, *first the index of the first; NULL when full: rt_gpu_tl_reset (which waits
+ * for the GPU) empties it, and every vertex given out before is gone. */
+float *rt_gpu_tl_alloc(uint32_t nverts, uint32_t *first);
+void rt_gpu_tl_written(uint32_t first, uint32_t nverts);
+void rt_gpu_tl_reset(void);
+void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, int slot, const uint32_t *idx, uint32_t nidx);
 /* GE block transfer of w x h pixels of bpp bytes (pitches in bytes). Call _begin before the
  * copy in PSP memory and _end after it: a source the GPU drew is copied on the GPU when the
  * destination is a GPU target too, or else read back into memory (readback: 1 when only the

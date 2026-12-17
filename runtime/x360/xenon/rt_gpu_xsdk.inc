@@ -82,7 +82,13 @@ static XsdkRasterState xg_raster[3];   /* culling none; dropping clockwise; drop
 /* the batch is one hardware-T&L draw (rt_gpu_draw_tl): its constants, vertices and indices in the ring */
 static int xg_btl;
 static GpuTL xg_tl;
-static uint32_t xg_tl_vb, xg_tl_vbytes, xg_tl_ib, xg_tl_nidx;
+static uint32_t xg_tl_ib, xg_tl_nidx, xg_tl_icap;   /* the batch's 32-bit indices, in the ring */
+static float xg_pal[GPU_TL_SLOTS * 24 * 4];         /* the batch's bone palette */
+static uint32_t xg_pal_used;
+/* GPU memory the decoded vertices stay in (rt_gpu_tl_alloc), indexed from its start */
+#define XG_ARENA_BYTES (32u << 20)
+static uint8_t *xg_arena;
+static uint32_t xg_arena_addr, xg_arena_used;
 /* The state the last batch set, kept while nothing else touched the GPU's state (xg_sv): a batch the same as the
  * last sets nothing again, and a T&L draw sends only the vertex constants that changed (xg_vc, while xg_vc_ok). */
 typedef struct {
@@ -93,7 +99,7 @@ typedef struct {
 } XgSig;
 static XgSig xg_sig;
 static int xg_sv, xg_vc_ok;
-static float xg_vc[GPU_TL_CONSTS * 4];
+static float xg_vc[GE_TL_VERT_UNIFORM_0_0_REGISTERS * 4];
 static volatile uint32_t *xg_ring;
 static uint32_t xg_ring_addr, xg_ring_pos, xg_half_fence[2];
 static XsdkTexture xg_stages[XG_STAGES], xg_white;
@@ -111,7 +117,7 @@ static struct {
     uint64_t parks, restores, load_new, load_fmt, load_reload, load_px, new_targets, stage_waits, gpu_copies, tx_targets;
     uint64_t us_load, us_wb, us_wait, us_draw, us_frame0;
     uint64_t wb_tx, wb_tex, wb_sync, wb_reload, wb_cpu, wb_target;  /* what asked for each write-back */
-    uint64_t tl_draws, tl_verts, tl_tris, state_sets, state_kept, vc_regs;
+    uint64_t tl_draws, tl_verts, tl_tris, state_sets, state_kept, vc_regs, tl_batches;
 } xg_st;
 
 /* the batch being gathered */
@@ -875,21 +881,19 @@ static void xg_flush_batch(void) {
         for (int k = 0; k < 4; k++)
             for (int r = 0; r < 4; r++)
                 mx[4 * k + r] = A[k][0] * m[r * 4 + 0] + A[k][1] * m[r * 4 + 1] + A[k][2] * m[r * 4 + 2] + A[k][3] * m[r * 4 + 3];
-        /* the constants: all after another shader, else the registers that changed (bones, mostly) */
-        const int nreg = GE_TL_VERT_UNIFORM_0_0_REGISTERS;
-        if (!xg_vc_ok) {
-            xsdk_gpu_set_vertex_constants(GE_TL_VERT_UNIFORM_0_0, xg_tl.c, (uint32_t)nreg);
-            memcpy(xg_vc, xg_tl.c, sizeof(float) * 4 * (size_t)nreg);
-            xg_vc_ok = 1;
-            xg_st.vc_regs += (uint64_t)nreg;
-        } else {
-            const uint32_t *a = (const uint32_t *)xg_tl.c, *bv = (const uint32_t *)xg_vc;
-            for (int r = 0; r < nreg;) {
-                if (a[4 * r] == bv[4 * r] && a[4 * r + 1] == bv[4 * r + 1] && a[4 * r + 2] == bv[4 * r + 2] && a[4 * r + 3] == bv[4 * r + 3]) { r++; continue; }
+        /* the constants that changed since the last batch: the draw's (0-49), then the palette slots it uses */
+        if (!xg_vc_ok) { memset(xg_vc, 0xFF, sizeof(xg_vc)); xg_vc_ok = 1; }
+        for (int part = 0; part <= GPU_TL_SLOTS; part++) {
+            const float *src = part == 0 ? xg_tl.c : xg_pal + 96 * (part - 1);
+            int r0 = part == 0 ? 0 : GPU_TL_NONBONE + 24 * (part - 1), n = part == 0 ? GPU_TL_NONBONE : 24;
+            if (part > 0 && (!(xg_tl.c[0] > 0.5f) || !(xg_pal_used & (1u << (part - 1))))) continue;
+            const uint32_t *a = (const uint32_t *)src, *bv = (const uint32_t *)(xg_vc + 4 * r0);
+            for (int r = 0; r < n;) {
+                if (!memcmp(a + 4 * r, bv + 4 * r, 16)) { r++; continue; }
                 int e = r + 1;
-                while (e < nreg && memcmp(a + 4 * e, bv + 4 * e, 16)) e++;
-                xsdk_gpu_set_vertex_constants(GE_TL_VERT_UNIFORM_0_0 + (uint32_t)r, xg_tl.c + 4 * r, (uint32_t)(e - r));
-                memcpy(xg_vc + 4 * r, xg_tl.c + 4 * r, sizeof(float) * 4 * (size_t)(e - r));
+                while (e < n && memcmp(a + 4 * e, bv + 4 * e, 16)) e++;
+                xsdk_gpu_set_vertex_constants(GE_TL_VERT_UNIFORM_0_0 + (uint32_t)(r0 + r), src + 4 * r, (uint32_t)(e - r));
+                memcpy(xg_vc + 4 * (r0 + r), src + 4 * r, sizeof(float) * 4 * (size_t)(e - r));
                 xg_st.vc_regs += (uint64_t)(e - r);
                 r = e;
             }
@@ -935,11 +939,11 @@ static void xg_flush_batch(void) {
         else xsdk_gpu_set_texture(GE_FRAG_SAMPLER_0_0, &xg_white, &xg_point);
     }
     if (xg_btl) {
-        xsdk_gpu_invalidate(xg_ring_addr + xg_tl_vb, xg_tl_vbytes);
-        xsdk_gpu_invalidate(xg_ring_addr + xg_tl_ib, xg_tl_nidx * 2u);
-        xsdk_gpu_set_vertices(0, xg_ring_addr + xg_tl_vb, xg_tl_vbytes);
-        xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, xg_ring_addr + xg_tl_ib, xg_tl_nidx, false);
+        xsdk_gpu_invalidate(xg_ring_addr + xg_tl_ib, xg_tl_nidx * 4u);
+        xsdk_gpu_set_vertices(0, xg_arena_addr, XG_ARENA_BYTES);
+        xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, xg_ring_addr + xg_tl_ib, xg_tl_nidx, true);
         xg_btl = 0;
+        xg_st.tl_batches++;
     } else {
         uint32_t bytes = xg_bcount * XG_VTX_FLOATS * 4;
         xsdk_gpu_invalidate(xg_ring_addr + xg_bfirst, bytes);
@@ -1018,7 +1022,7 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
     const uint32_t half = XG_RING_BYTES / 2, bytes = n * XG_VTX_FLOATS * 4;
     uint32_t off;
     /* same state as the batch being gathered, into the same target, its vertices next in the same half: one draw */
-    if (xg_bt == ti && xg_box == ox && xg_boy == oy && xg_btex == tex && xg_bsref == sref && xg_bsrc == src && src != ti &&
+    if (!xg_btl && xg_bt == ti && xg_box == ox && xg_boy == oy && xg_btex == tex && xg_bsref == sref && xg_bsrc == src && src != ti &&
         xg_bfirst + xg_bcount * XG_VTX_FLOATS * 4 == xg_ring_pos &&
         xg_ring_pos + bytes <= (xg_bfirst < half ? half : XG_RING_BYTES) && !memcmp(&xg_bd, d, sizeof(*d))) {
         off = xg_ring_pos;
@@ -1065,19 +1069,41 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
 
 int rt_gpu_tl_supported(void) { return xg_active && xg_tl_ok; }
 
-/* A draw transformed on the GPU (ge_tl.vert): set up as rt_gpu_draw's, its triangles' screen bounds unknown here,
- * so the scissor stands for them; drawn at once (no batching: each has its matrices). */
-void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, const float *verts, uint32_t nverts, const uint16_t *idx, uint32_t nidx) {
-    if (!xg_active || !nverts || !nidx) return;
+float *rt_gpu_tl_alloc(uint32_t nverts, uint32_t *first) {
+    uint32_t bytes = nverts * GPU_TL_FLOATS * 4u;
+    if (!xg_arena || xg_arena_used + bytes > XG_ARENA_BYTES) return NULL;
+    float *p = (float *)(xg_arena + xg_arena_used);
+    *first = xg_arena_used / (GPU_TL_FLOATS * 4u);
+    xg_arena_used += bytes;
+    return p;
+}
+
+void rt_gpu_tl_written(uint32_t first, uint32_t nverts) {
+    __asm__ volatile("sync" ::: "memory");
+    xsdk_gpu_invalidate(xg_arena_addr + first * GPU_TL_FLOATS * 4u, nverts * GPU_TL_FLOATS * 4u);
+}
+
+void rt_gpu_tl_reset(void) {
+    xg_flush_batch();
+    xsdk_gpu_wait(xsdk_gpu_fence(), XG_WAIT_MS);  /* nothing in flight reads the vertices any more */
+    xg_arena_used = 0;
+}
+
+/* A draw transformed on the GPU (ge_tl.vert), its vertices in the arena: set up as rt_gpu_draw's, the scissor
+ * standing for its triangles' bounds; joined to the batch before it when only its bones differ (each piece's bones
+ * in its own palette slot) or, unskinned, when nothing does. */
+void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, int slot, const uint32_t *idx, uint32_t nidx) {
+    if (!xg_active || !nidx) return;
     uint64_t t0 = xg_us();
     int bpp = d->fb_fmt == 3 ? 4 : 2, ox, oy;
     uint32_t pitch = (d->fb_stride ? d->fb_stride : 512) * (uint32_t)bpp;
-    xg_flush_batch();
     int ti = xg_target_for(d->fb_addr, pitch, bpp, (int)d->fb_fmt, &ox, &oy);
     XgTarget *t = &xg_t[ti];
     if (t->last != xg_frame) xg_check_cpu(ti);
-    if (d->sx2 + 1 + ox > t->uw || d->sy2 + 1 + oy > t->uh)
+    if (d->sx2 + 1 + ox > t->uw || d->sy2 + 1 + oy > t->uh) {
+        xg_flush_batch();
         xg_grow(ti, d->sx2 + 1 + ox > t->uw ? d->sx2 + 1 + ox : t->uw, d->sy2 + 1 + oy > t->uh ? d->sy2 + 1 + oy : t->uh);
+    }
     XgTex *tex = NULL;
     int src = -1;
     float xf[4] = { 1, 1, 0, 0 };
@@ -1098,39 +1124,46 @@ void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, const float *verts, uint3
         XgTex *e = xg_tex_slot(d->tex_key | 1);
         if (e->key) { tex = e; e->used = xg_frame; }
     }
-    if (!t->resident && !xg_make_resident(ti, 0)) return;
-    /* vertices and indices into the ring (one take: both in the same half) */
-    uint32_t vbytes = nverts * GPU_TL_FLOATS * 4u, ibytes = (nidx * 2u + 31u) & ~31u;
-    uint32_t base = xg_ring_take(vbytes + ibytes);
-    volatile uint32_t *o = xg_ring + base / 4;
-    const uint32_t *vw = (const uint32_t *)verts;
-    for (uint32_t i = 0; i < nverts * GPU_TL_FLOATS; i++) o[i] = vw[i];
-    volatile uint16_t *io = (volatile uint16_t *)(xg_ring + (base + vbytes) / 4);
+    int skinned = tl->c[0] > 0.5f;
+    if (slot < 0 || slot >= GPU_TL_SLOTS) slot = 0;
+    /* the batch before: the same everything but the bones, room for the indices, the slot free */
+    int join = xg_btl && xg_bt == ti && xg_box == ox && xg_boy == oy && xg_btex == tex && xg_bsrc == src && src != ti &&
+               xg_tl_nidx + nidx <= xg_tl_icap && (!skinned || !(xg_pal_used & (1u << slot))) && tl->cull == xg_tl.cull &&
+               !memcmp(&xg_bd, d, sizeof(*d)) && !memcmp(tl->c, xg_tl.c, 8 * sizeof(float)) &&
+               !memcmp(tl->c + 24, xg_tl.c + 24, (GPU_TL_NONBONE * 4 - 24) * sizeof(float)) &&
+               !memcmp(tl->m, xg_tl.m, sizeof(tl->m)) && !memcmp(tl->vp, xg_tl.vp, sizeof(tl->vp));
+    if (!join) {
+        xg_flush_batch();
+        if (!t->resident && !xg_make_resident(ti, 0)) return;
+        memcpy(&xg_bd, d, sizeof(*d));
+        memcpy(&xg_tl, tl, sizeof(*tl));
+        xg_bt = ti;
+        xg_box = ox;
+        xg_boy = oy;
+        xg_btex = tex;
+        xg_bsref = 0;
+        xg_bsrc = src;
+        memcpy(xg_bxf, xf, sizeof(xf));
+        xg_btl = 1;
+        xg_pal_used = 0;
+        xg_tl_icap = nidx > 3072 ? nidx : 3072;
+        xg_tl_ib = xg_ring_take(xg_tl_icap * 4u);
+        xg_tl_nidx = 0;
+        xg_bfirst = xg_tl_ib;
+        xg_bb[0] = xg_bb[1] = -1e9f;  /* the scissor bounds what it draws */
+        xg_bb[2] = xg_bb[3] = 1e9f;
+    }
+    if (skinned) {
+        memcpy(xg_pal + 96 * slot, tl->c + 4 * GPU_TL_NONBONE, 96 * sizeof(float));
+        xg_pal_used |= 1u << slot;
+    }
+    volatile uint32_t *io = xg_ring + (xg_tl_ib + xg_tl_nidx * 4u) / 4;
     for (uint32_t i = 0; i < nidx; i++) io[i] = idx[i];
-    __asm__ volatile("sync" ::: "memory");
-    memcpy(&xg_bd, d, sizeof(*d));
-    memcpy(&xg_tl, tl, sizeof(*tl));
-    xg_bt = ti;
-    xg_box = ox;
-    xg_boy = oy;
-    xg_btex = tex;
-    xg_bsref = 0;
-    xg_bsrc = src;
-    memcpy(xg_bxf, xf, sizeof(xf));
-    xg_btl = 1;
-    xg_tl_vb = base;
-    xg_tl_vbytes = vbytes;
-    xg_tl_ib = base + vbytes;
-    xg_tl_nidx = nidx;
-    xg_bfirst = base;
-    xg_bcount = nidx;
-    xg_bb[0] = xg_bb[1] = -1e9f;  /* the scissor bounds what it draws */
-    xg_bb[2] = xg_bb[3] = 1e9f;
-    xg_flush_batch();
+    xg_tl_nidx += nidx;
+    xg_bcount = xg_tl_nidx;
     t->last = xg_frame;
     xg_st.draws++;
     xg_st.tl_draws++;
-    xg_st.tl_verts += nverts;
     xg_st.tl_tris += nidx / 3;
     xg_st.us_draw += xg_us() - t0;
 }
@@ -1473,10 +1506,10 @@ void rt_gpu_report(void) {
            xg_st.load_px / 1e6, (unsigned long long)xg_st.parks, (unsigned long long)xg_st.restores,
            (unsigned long long)xg_st.new_targets, (unsigned long long)xg_st.stage_waits,
            (unsigned long long)xg_st.gpu_copies, (unsigned long long)xg_st.tx_targets);
-    printf("[gpu] hardware T&L: %llu draws, %llu vertices, %llu triangles; state set %llu times, kept %llu; %llu constant "
-           "registers sent\n", (unsigned long long)xg_st.tl_draws, (unsigned long long)xg_st.tl_verts,
-           (unsigned long long)xg_st.tl_tris, (unsigned long long)xg_st.state_sets, (unsigned long long)xg_st.state_kept,
-           (unsigned long long)xg_st.vc_regs);
+    printf("[gpu] hardware T&L: %llu draws in %llu GPU draws, %llu triangles; state set %llu times, kept %llu; %llu "
+           "constant registers sent; vertex memory %u of %u KB\n", (unsigned long long)xg_st.tl_draws,
+           (unsigned long long)xg_st.tl_batches, (unsigned long long)xg_st.tl_tris, (unsigned long long)xg_st.state_sets,
+           (unsigned long long)xg_st.state_kept, (unsigned long long)xg_st.vc_regs, xg_arena_used >> 10, XG_ARENA_BYTES >> 10);
     printf("[gpu] Xenos: %llu draws in %llu batches, %llu vertices; %llu write-backs, %llu loads, %llu textures uploaded, "
            "%llu target switches, %llu frames; %llu batches sampling targets, %llu CPU writes merged, %llu logic-op batches\n",
            (unsigned long long)xg_st.draws, (unsigned long long)xg_st.batches, (unsigned long long)xg_st.verts,
@@ -1548,6 +1581,9 @@ int rt_gpu_init(void *window, const char *driver) {
     xg_tex = (XgTex *)calloc(XG_TEX_SLOTS, sizeof(XgTex));
     if (!xg_ring || !xg_cpu || !xg_tex) { fprintf(stderr, "[gpu] out of memory\n"); return 0; }
     xg_ring_addr = xsdk_gpu_address(xg_ring);
+    xg_arena = (uint8_t *)xsdk_gpu_alloc(XG_ARENA_BYTES);
+    if (xg_arena) xg_arena_addr = xsdk_gpu_address((volatile uint32_t *)xg_arena);
+    else xg_tl_ok = 0;
     for (int i = 0; i < XG_STAGES; i++)
         if (!NT_SUCCESS(xsdk_texture_create(&xg_stages[i], XSDK_FORMAT_A8R8G8B8, XG_STAGE_W, XG_STAGE_H, 1, false))) {
             fprintf(stderr, "[gpu] no memory for the staging textures\n");
@@ -1580,6 +1616,7 @@ void rt_gpu_shutdown(void) {
     for (int i = 0; i < XG_STAGES; i++) xsdk_texture_free(&xg_stages[i]);
     xsdk_texture_free(&xg_white);
     xsdk_gpu_free(xg_ring);
+    if (xg_arena) xsdk_gpu_free((volatile uint32_t *)xg_arena);
     xsdk_shader_free(&xg_ge_vs);
     xsdk_shader_free(&xg_ge_ps);
     xsdk_shader_free(&xg_blit_vs);

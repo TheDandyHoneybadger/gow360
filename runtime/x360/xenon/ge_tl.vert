@@ -5,8 +5,8 @@
 // Integer maths of the PSP's lighting (factor = 2c + 1, scale512, >> 10, >> 19) is done in floats.
 layout(location = 0) in vec4 a_pos;   // model position, w 1
 layout(location = 1) in vec4 a_col;   // vertex colour 0..255 (the material's when the format has none)
-layout(location = 2) in vec4 a_uv;    // u, v (as decoded, before scale/offset)
-layout(location = 3) in vec4 a_nrm;   // normal (already final when c.fc1.w says so: carried from an earlier draw)
+layout(location = 2) in vec4 a_uv;    // u, v (as decoded, before scale/offset); w: the bone palette slot
+layout(location = 3) in vec4 a_nrm;   // normal (already skinned when c.fc1.w says so: carried from an earlier draw)
 layout(location = 4) in vec4 a_w0;    // bone weights 0-3
 layout(location = 5) in vec4 a_w1;    // bone weights 4-7
 
@@ -15,8 +15,10 @@ layout(location = 1) out vec4 v_c0w;
 layout(location = 2) out vec4 v_c1w;
 layout(location = 3) out vec2 v_zw;
 
+// Bones last: a draw takes up to 6 pieces of a model (the PSP's GE skins with 8 bones a draw, so games cut models
+// into many small draws), each piece's bones in its own slot of the palette, each vertex naming its slot.
 layout(set = 0, binding = 0, std140) uniform TL {
-	vec4 fc0;        // skin, -, light, fog
+	vec4 fc0;        // skin, normals reversed, light, fog
 	vec4 fc1;        // uvgen (0, 1, 2), projmode, world_to_clip, normal final
 	vec4 mx[4];      // clip position = dot(vec4(p, 1), mx[i]): the PSP's projection and viewport, the target's NDC
 	vec4 world[3];   // 4x3, columns: world_j = dot(vec4(p, 1), world[j])
@@ -24,7 +26,6 @@ layout(set = 0, binding = 0, std140) uniform TL {
 	vec4 posfog;     // fog = dot(vec4(p, 1), posfog)
 	vec4 tgen[3];    // texture matrix 4x3, columns
 	vec4 envl[2];    // uvgen 2: the two lights' directions, normalized
-	vec4 bone[24];   // 8 bones 4x3, 3 columns each
 	vec4 lflags;     // ambient, diffuse, specular from the vertex colour (0/1); secondary: 0 none, 1 added, 2 separate
 	vec4 mat_amb;    // material colours as factors (2c + 1)
 	vec4 mat_dif;
@@ -33,6 +34,7 @@ layout(set = 0, binding = 0, std140) uniform TL {
 	vec4 emis;       // emissive 0..255 (a 0); w: specular exponent
 	vec4 lt[28];     // 4 lights, 7 each: flags (on, directional, spot, 0 diffuse 1 specular 2 powered),
 	                 // position, attenuation + cutoff, spot direction + exponent, ambient, diffuse, specular factors
+	vec4 bone[144];  // 6 slots of 8 bones 4x3, 3 columns each
 } c;
 
 float lpow(float v, float e)
@@ -61,16 +63,19 @@ vec3 safe_normalize(vec3 v)
 void main()
 {
 	vec3 pos = a_pos.xyz;
-	vec3 nrm = a_nrm.xyz;
+	vec3 nrm = c.fc0.y > 0.5 ? -a_nrm.xyz : a_nrm.xyz;
 	if (c.fc0.x > 0.5) {
-		// skinning: the weighted sum of the bone matrices, then the position and normal through it
+		// skinning: the weighted sum of the slot's bone matrices, then the position and normal through it
 		vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0);
-		float w[8] = float[8](a_w0.x, a_w0.y, a_w0.z, a_w0.w, a_w1.x, a_w1.y, a_w1.z, a_w1.w);
-		for (int j = 0; j < 8; j++) {
-			s0 += w[j] * c.bone[3 * j];
-			s1 += w[j] * c.bone[3 * j + 1];
-			s2 += w[j] * c.bone[3 * j + 2];
-		}
+		int base = int(a_uv.w + 0.5) * 24;
+		s0 += a_w0.x * c.bone[base + 0];  s1 += a_w0.x * c.bone[base + 1];  s2 += a_w0.x * c.bone[base + 2];
+		s0 += a_w0.y * c.bone[base + 3];  s1 += a_w0.y * c.bone[base + 4];  s2 += a_w0.y * c.bone[base + 5];
+		s0 += a_w0.z * c.bone[base + 6];  s1 += a_w0.z * c.bone[base + 7];  s2 += a_w0.z * c.bone[base + 8];
+		s0 += a_w0.w * c.bone[base + 9];  s1 += a_w0.w * c.bone[base + 10]; s2 += a_w0.w * c.bone[base + 11];
+		s0 += a_w1.x * c.bone[base + 12]; s1 += a_w1.x * c.bone[base + 13]; s2 += a_w1.x * c.bone[base + 14];
+		s0 += a_w1.y * c.bone[base + 15]; s1 += a_w1.y * c.bone[base + 16]; s2 += a_w1.y * c.bone[base + 17];
+		s0 += a_w1.z * c.bone[base + 18]; s1 += a_w1.z * c.bone[base + 19]; s2 += a_w1.z * c.bone[base + 20];
+		s0 += a_w1.w * c.bone[base + 21]; s1 += a_w1.w * c.bone[base + 22]; s2 += a_w1.w * c.bone[base + 23];
 		pos = m43(vec4(pos, 1.0), s0, s1, s2);
 		if (c.fc1.w < 0.5)
 			nrm = m43(vec4(nrm, 0.0), s0, s1, s2);

@@ -19,6 +19,7 @@
 /* Where the time of drawing goes (rt_ge_profile_report): host microseconds. */
 static uint64_t g_prof_prim, g_prof_xf, g_prof_tex, g_prof_submit, g_prof_n;
 static uint64_t g_tl_draws;  /* draws transformed on the GPU (tl_draw) */
+static uint64_t g_tl_hits, g_tl_misses, g_tl_resets;  /* tl_draw's vertex cache */
 
 #ifdef _MSC_VER
 #define HOT_INLINE static __forceinline
@@ -2099,31 +2100,93 @@ void rt_ge_profile_report(double frames) {
            (g_prof_prim - p0) / 1000.0 / frames, (g_prof_n - n0) / frames, (g_prof_xf - x0) / 1000.0 / frames,
            (g_prof_tex - t0) / 1000.0 / frames, (g_prof_submit - s0) / 1000.0 / frames);
     static uint64_t tl0;
-    printf("[ge] %.0f draws a frame transformed on the GPU (hardware T&L)\n", (g_tl_draws - tl0) / frames);
-    tl0 = g_tl_draws;
+    static uint64_t h0, m0;
+    printf("[ge] %.0f draws a frame transformed on the GPU (hardware T&L); vertex cache: %.0f hits, %.0f decoded a frame, "
+           "%llu resets\n", (g_tl_draws - tl0) / frames, (g_tl_hits - h0) / frames, (g_tl_misses - m0) / frames,
+           (unsigned long long)g_tl_resets);
+    tl0 = g_tl_draws; h0 = g_tl_hits; m0 = g_tl_misses;
     p0 = g_prof_prim; x0 = g_prof_xf; t0 = g_prof_tex; s0 = g_prof_submit; n0 = g_prof_n;
 }
 
 /* --- hardware transform and lighting --------------------------------------------- */
-/* A 3D draw of triangles on the GPU renderer goes out untransformed: the vertices decoded into floats here (morphs
- * blended, nothing else), the transform, skinning, lighting, texture coordinates and fog in ge_tl.vert. Through-mode,
+/* A 3D draw of triangles on the GPU renderer goes out untransformed: the vertices decoded into floats (morphs
+ * blended, nothing else) once, into GPU memory, and kept there while their bytes stay the same (a hash of them,
+ * checked at each draw); the transform, skinning, lighting, texture coordinates and fog in ge_tl.vert. Through-mode,
  * flat-shaded, clear-mode draws, sprites, lines and points keep the CPU path. Differences from the CPU path: the GPU
  * clips triangles at the near and far planes where the PSP drops those crossing them, and nothing is dropped for
  * leaving the 4096-pixel screen range. RT_TL=0 turns it off. */
-static float *g_tlv;
-static size_t g_tlvcap;
-static uint16_t *g_tli;
+static uint32_t *g_tli;
 static size_t g_tlicap;
+
+typedef struct { uint64_t key, chash; uint32_t first, nv; int slot; } TlEnt;
+#define TL_CACHE 16384
+static TlEnt g_tlc[TL_CACHE];
+static uint32_t g_tl_next_slot;
 
 static void tl_cols43(float *o, const float *m) {  /* a 4x3 matrix as 3 columns of 4 */
     for (int j = 0; j < 3; j++) { o[4 * j] = m[j]; o[4 * j + 1] = m[3 + j]; o[4 * j + 2] = m[6 + j]; o[4 * j + 3] = m[9 + j]; }
 }
 static void tl_factor(float *o, const int *f) { for (int i = 0; i < 4; i++) o[i] = (float)f[i]; }
 
-static int tl_draw(const VFmt *fp, uint32_t prim, uint32_t count, const uint8_t *vbase, const uint8_t *ibase) {
+/* The vertices lo..hi decoded into GPU memory (cached); *slot their bone palette slot. 0: no room. */
+static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_t nv, uint32_t *first, int *slot) {
+    const uint8_t *p = vbase + (size_t)lo * f->size;
+    size_t bytes = (size_t)nv * f->size;
+    /* what the decoded vertices depend on besides their bytes */
+    uint32_t mcol = (D(GE_CMD_MATERIALAMBIENT) & 0xFFFFFF) | (D(GE_CMD_MATERIALALPHA) & 0xFF) << 24;
+    uint64_t key = (uint64_t)(uintptr_t)p * 0x9E3779B97F4A7C15ull ^ (uint64_t)D(GE_CMD_VERTEXTYPE) << 7 ^ (uint64_t)nv << 40;
+    if (f->col < 4) key = hash_bytes((const uint8_t *)&mcol, 4, key);
+    if (!X.readuv) key = hash_bytes((const uint8_t *)g_last_uv, sizeof(g_last_uv), key ^ 1);
+    if (!f->nrm) key = hash_bytes((const uint8_t *)g_last_nrm, sizeof(g_last_nrm), key ^ 2);
+    if (f->morph > 1) key = hash_bytes((const uint8_t *)ge.morph, sizeof(float) * (size_t)f->morph, key ^ 3);
+    key |= 1;
+    uint64_t chash = hash_wide(p, bytes, 0x7E1);
+    TlEnt *e = &g_tlc[(key >> 11) & (TL_CACHE - 1)];
+    if (e->key == key && e->chash == chash && e->nv == nv) {
+        g_tl_hits++;
+        *first = e->first;
+        *slot = e->slot;
+        return 1;
+    }
+    g_tl_misses++;
+    uint32_t at;
+    float *o = rt_gpu_tl_alloc(nv, &at);
+    if (!o) {  /* GPU memory full: everything goes, decoded again as drawn */
+        rt_gpu_tl_reset();
+        memset(g_tlc, 0, sizeof(g_tlc));
+        g_tl_resets++;
+        o = rt_gpu_tl_alloc(nv, &at);
+        if (!o) return 0;
+    }
+    int sl = (int)(g_tl_next_slot++ % GPU_TL_SLOTS);
+    float cuv[2] = { g_last_uv[0], g_last_uv[1] }, cnrm[3] = { g_last_nrm[0], g_last_nrm[1], g_last_nrm[2] };
+    for (uint32_t i = 0; i < nv; i++, o += GPU_TL_FLOATS) {
+        RawV r;
+        float w[8];
+        decode_vertex_ex(f, p + (size_t)i * f->size, &r, w);
+        uint32_t c = f->col >= 4 ? r.color : mcol;
+        const float *n = f->nrm ? r.nrm : cnrm;
+        const float *uv = X.readuv ? r.uv : cuv;
+        o[0] = r.pos[0]; o[1] = r.pos[1]; o[2] = r.pos[2]; o[3] = 1.0f;
+        o[4] = (float)(c & 0xFF); o[5] = (float)((c >> 8) & 0xFF); o[6] = (float)((c >> 16) & 0xFF); o[7] = (float)(c >> 24);
+        o[8] = uv[0]; o[9] = uv[1]; o[10] = 0.0f; o[11] = (float)sl;
+        o[12] = n[0]; o[13] = n[1]; o[14] = n[2]; o[15] = 0.0f;
+        for (int k = 0; k < 8; k++) o[16 + k] = w[k];
+    }
+    rt_gpu_tl_written(at, nv);
+    e->key = key;
+    e->chash = chash;
+    e->first = at;
+    e->nv = nv;
+    e->slot = sl;
+    *first = at;
+    *slot = sl;
+    return 1;
+}
+
+static int tl_draw(const VFmt *f, uint32_t prim, uint32_t count, const uint8_t *vbase, const uint8_t *ibase) {
     static int enabled = -1;
     if (enabled < 0) { const char *e = getenv("RT_TL"); enabled = !(e && atoi(e) == 0); }
-    const VFmt *f = fp;
     if (!enabled || !g_gpu || g_soft || f->through || !(prim == 3 || prim == 4 || prim == 5) || !R.gouraud || R.clear ||
         rtt_tracing() || !rt_gpu_tl_supported())
         return 0;
@@ -2142,43 +2205,26 @@ static int tl_draw(const VFmt *fp, uint32_t prim, uint32_t count, const uint8_t 
     } else {
         for (uint32_t i = 0; i < count; i++) g_map[i] = (int)i;
     }
-    uint32_t nv = hi - lo + 1;
+    uint32_t nv = hi - lo + 1, first;
+    int slot;
     ge_stats.verts_xformed += nv;
     uint64_t xt0 = rt_frames_host_us();
-    grow((void **)&g_tlv, &g_tlvcap, (size_t)nv * GPU_TL_FLOATS, sizeof(float));
-    /* what vertices without them take: the last draw's (as transform_vertex carries them) */
-    float cuv[2] = { g_last_uv[0], g_last_uv[1] }, cnrm[3] = { g_last_nrm[0], g_last_nrm[1], g_last_nrm[2] };
-    float sgn = X.negnrm ? -1.0f : 1.0f;
-    uint32_t mcol = (D(GE_CMD_MATERIALAMBIENT) & 0xFFFFFF) | (D(GE_CMD_MATERIALALPHA) & 0xFF) << 24;
-    for (uint32_t i = 0; i < nv; i++) {
-        RawV r;
-        float *o = g_tlv + (size_t)i * GPU_TL_FLOATS;
-        decode_vertex_ex(f, vbase + (size_t)(lo + i) * f->size, &r, o + 16);
-        o[0] = r.pos[0]; o[1] = r.pos[1]; o[2] = r.pos[2]; o[3] = 1.0f;
-        uint32_t c = f->col >= 4 ? r.color : mcol;
-        for (int k = 0; k < 4; k++) o[4 + k] = (float)((c >> (8 * k)) & 0xFF);
-        if (X.readuv) {
-            float u = r.uv[0], v = r.uv[1];
-            if (X.uvgen == 0) { u = u * X.uscale + X.uoff; v = v * X.vscale + X.voff; }
-            o[8] = u; o[9] = v;
-        } else {
-            o[8] = cuv[0]; o[9] = cuv[1];
-        }
-        o[10] = o[11] = 0.0f;
-        const float *n = f->nrm ? r.nrm : cnrm;
-        o[12] = sgn * n[0]; o[13] = sgn * n[1]; o[14] = sgn * n[2]; o[15] = 0.0f;
-    }
+    if (!tl_vertices(f, vbase, lo, nv, &first, &slot)) { g_prof_xf += rt_frames_host_us() - xt0; return 0; }
     /* what the next draw carries: the last vertex's, as the CPU path leaves it */
     {
         RawV r;
         decode_vertex(f, vbase + (size_t)hi * f->size, &r);
-        if (X.readuv) { g_last_uv[0] = g_tlv[(size_t)(nv - 1) * GPU_TL_FLOATS + 8]; g_last_uv[1] = g_tlv[(size_t)(nv - 1) * GPU_TL_FLOATS + 9]; }
+        if (X.readuv) {
+            float u = r.uv[0], v = r.uv[1];
+            if (X.uvgen == 0) { u = u * X.uscale + X.uoff; v = v * X.vscale + X.voff; }
+            g_last_uv[0] = u; g_last_uv[1] = v;
+        }
         if (f->nrm) memcpy(g_last_nrm, r.nrm, sizeof(g_last_nrm));
     }
     /* triangles, each wound as submit_tri sees it */
-    grow((void **)&g_tli, &g_tlicap, (size_t)count * 3, sizeof(uint16_t));
+    grow((void **)&g_tli, &g_tlicap, (size_t)count * 3, sizeof(uint32_t));
     uint32_t ni = 0;
-#define TLI(i) ((uint16_t)(g_map[i] - (int)lo))
+#define TLI(i) (first + (uint32_t)(g_map[i] - (int)lo))
     if (prim == 3) {
         for (uint32_t i = 0; i + 2 < count; i += 3) { g_tli[ni++] = TLI(i); g_tli[ni++] = TLI(i + 1); g_tli[ni++] = TLI(i + 2); }
     } else if (prim == 4) {
@@ -2192,11 +2238,12 @@ static int tl_draw(const VFmt *fp, uint32_t prim, uint32_t count, const uint8_t 
 #undef TLI
     g_prof_xf += rt_frames_host_us() - xt0;
     if (!ni) return 1;
-    /* the vertex stage's constants */
+    /* the vertex stage's constants: 0-49 the draw's, 50-73 its bones */
     static GpuTL tl;
     float *c = tl.c;
     memset(c, 0, sizeof(tl.c));
     c[0] = f->wt ? 1.0f : 0.0f;
+    c[1] = X.negnrm ? 1.0f : 0.0f;
     c[2] = X.light ? 1.0f : 0.0f;
     c[3] = X.fog ? 1.0f : 0.0f;
     c[4] = (float)X.uvgen;
@@ -2204,9 +2251,10 @@ static int tl_draw(const VFmt *fp, uint32_t prim, uint32_t count, const uint8_t 
     c[6] = X.world_to_clip ? 1.0f : 0.0f;
     c[7] = f->nrm ? 0.0f : 1.0f;  /* a carried normal is skinned already */
     tl_cols43(c + 24, ge.world);
-    c[36] = 1.0f; c[37] = 1.0f;  /* uv scale/offset applied above */
-    memcpy(c + 40, X.posfog, 4 * sizeof(float));
-    tl_cols43(c + 44, ge.tgen);
+    if (X.readuv && X.uvgen == 0) { c[36] = X.uscale; c[37] = X.vscale; c[38] = X.uoff; c[39] = X.voff; }
+    else { c[36] = 1.0f; c[37] = 1.0f; }
+    if (X.fog) memcpy(c + 40, X.posfog, 4 * sizeof(float));
+    if (X.uvgen == 1) tl_cols43(c + 44, ge.tgen);
     if (X.uvgen == 2) {
         uint32_t ls = D(GE_CMD_TEXSHADELS);
         for (int e = 0; e < 2; e++) {
@@ -2217,20 +2265,18 @@ static int tl_draw(const VFmt *fp, uint32_t prim, uint32_t count, const uint8_t 
             memcpy(c + 56 + 4 * e, L, sizeof(L));
         }
     }
-    if (f->wt)
-        for (int j = 0; j < 8; j++) tl_cols43(c + 64 + 12 * j, ge.bone + 12 * j);
     if (X.light) {
-        c[160] = (float)X.from_amb; c[161] = (float)X.from_dif; c[162] = (float)X.from_spe;
-        c[163] = X.add_c1 ? 1.0f : X.set_c1 ? 2.0f : 0.0f;
-        tl_factor(c + 164, X.mat_amb);
-        tl_factor(c + 168, X.mat_dif);
-        tl_factor(c + 172, X.mat_spe);
-        tl_factor(c + 176, X.base_amb);
-        for (int i = 0; i < 3; i++) c[180 + i] = (float)X.emissive[i];
-        c[183] = X.spec_exp > 1e6f ? 1e6f : X.spec_exp;
+        c[64] = (float)X.from_amb; c[65] = (float)X.from_dif; c[66] = (float)X.from_spe;
+        c[67] = X.add_c1 ? 1.0f : X.set_c1 ? 2.0f : 0.0f;
+        tl_factor(c + 68, X.mat_amb);
+        tl_factor(c + 72, X.mat_dif);
+        tl_factor(c + 76, X.mat_spe);
+        tl_factor(c + 80, X.base_amb);
+        for (int i = 0; i < 3; i++) c[84 + i] = (float)X.emissive[i];
+        c[87] = X.spec_exp > 1e6f ? 1e6f : X.spec_exp;
         for (int li = 0; li < 4; li++) {
             const Light *l = &X.l[li];
-            float *o = c + 184 + 28 * li;
+            float *o = c + 88 + 28 * li;
             if (!l->on) continue;
             o[0] = 1.0f; o[1] = (float)l->directional; o[2] = (float)l->spot; o[3] = l->powered ? 2.0f : l->specular ? 1.0f : 0.0f;
             memcpy(o + 4, l->pos, 3 * sizeof(float));
@@ -2243,6 +2289,8 @@ static int tl_draw(const VFmt *fp, uint32_t prim, uint32_t count, const uint8_t 
             tl_factor(o + 24, l->spe);
         }
     }
+    if (f->wt)
+        for (int j = 0; j < 8; j++) tl_cols43(c + 4 * GPU_TL_NONBONE + 12 * j, ge.bone + 12 * j);
     memcpy(tl.m, X.m, sizeof(tl.m));
     for (int i = 0; i < 3; i++) { tl.vp[i] = X.scale[i]; tl.vp[3 + i] = X.add[i]; }
     tl.vp[6] = X.offx / 16.0f;
@@ -2254,7 +2302,7 @@ static int tl_draw(const VFmt *fp, uint32_t prim, uint32_t count, const uint8_t 
     GpuDraw gd;
     gpu_setup(&gd);
     uint64_t st0 = rt_frames_host_us();
-    rt_gpu_draw_tl(&gd, &tl, g_tlv, nv, g_tli, ni);
+    rt_gpu_draw_tl(&gd, &tl, slot, g_tli, ni);
     g_prof_submit += rt_frames_host_us() - st0;
     ge_stats.tris_raster += ni / 3;
     g_tl_draws++;

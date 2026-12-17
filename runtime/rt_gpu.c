@@ -2334,7 +2334,10 @@ void rt_gpu_debug_compare_texture(uint32_t addr, uint32_t pitch, int bpp, int fm
 #ifndef __XSDK__
 /* Hardware transform and lighting is the Xbox 360 renderer's (x360/xenon/rt_gpu_xsdk.inc) */
 int rt_gpu_tl_supported(void) { return 0; }
-void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, const float *verts, uint32_t nverts, const uint16_t *idx, uint32_t nidx) {
-    (void)d; (void)tl; (void)verts; (void)nverts; (void)idx; (void)nidx;
+float *rt_gpu_tl_alloc(uint32_t nverts, uint32_t *first) { (void)nverts; (void)first; return NULL; }
+void rt_gpu_tl_written(uint32_t first, uint32_t nverts) { (void)first; (void)nverts; }
+void rt_gpu_tl_reset(void) {}
+void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, int slot, const uint32_t *idx, uint32_t nidx) {
+    (void)d; (void)tl; (void)slot; (void)idx; (void)nidx;
 }
 #endif
