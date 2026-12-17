@@ -240,6 +240,7 @@ int rt_host_present(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t for
     uint64_t t = now_us();
     if (t - g_title_t >= 5000000) {
         printf("[host] %.1f fps (frame %llu)\n", (frame - g_title_frame) * 1e6 / (double)(t - g_title_t), (unsigned long long)frame);
+        if (rt_gpu_active()) rt_gpu_report();  /* counters so far: write-backs, loads, CPU writes, ... */
         g_title_t = t;
         g_title_frame = frame;
     }
