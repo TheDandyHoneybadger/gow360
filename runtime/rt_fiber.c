@@ -222,6 +222,7 @@ void rt_fiber_switch(RtFiber *from, RtFiber *to) {
     if (from->thr) {
         sem_post(&to->sem);
         sem_wait(&from->sem);
+        if (from->dead) pthread_exit(NULL);  /* deleted while switched away: woken only to end */
         return;
     }
     g_starting = to;  /* read only by a fiber's first entry, before anything else switches */
