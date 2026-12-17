@@ -855,6 +855,7 @@ void rt_gpu_present(uint32_t addr, uint32_t stride, uint32_t fmt) {
         xg_shown_oy = (int)(off / pitch);
         break;
     }
+    xg_cur = -1;  /* the host's pass resolves next, which undoes any target: set ours again at the next draw */
     xg_frame++;
     xg_evict_textures();
 }
