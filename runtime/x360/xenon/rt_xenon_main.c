@@ -74,6 +74,9 @@ int main(int argc, char **argv) {
         fclose(f);
         extra[got] = 0;
         for (char *t = strtok(extra, " \t\r\n"); t && n < 63; t = strtok(NULL, " \t\r\n")) {
+            /* the console's own switches, read here: --no-tl (transform on the CPU), --no-xf (one thread for it) */
+            if (!strcmp(t, "--no-tl")) { setenv("RT_TL", "0", 1); printf("[xenon] hardware T&L off\n"); continue; }
+            if (!strcmp(t, "--no-xf")) { setenv("RT_XF_THREADS", "0", 1); printf("[xenon] vertex threads off\n"); continue; }
             all[n++] = t;
             printf("[xenon] extra argument: %s\n", t);
         }
