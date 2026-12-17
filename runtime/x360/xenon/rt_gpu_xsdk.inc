@@ -45,7 +45,8 @@ typedef struct {
     int used;                 /* a PSP framebuffer is assigned */
     uint32_t addr, pitch;     /* pitch in bytes */
     int bpp, fmt, w, h;       /* w: the stride in pixels; h: rows the target holds */
-    int uh;                   /* rows drawn so far: below them memory is the game's (textures often sit there) */
+    int uh, uw;               /* rows and columns drawn so far: past them memory is the game's (the PSP keeps
+                               * textures beside and below small buffers, in the same rows) */
     int resident;             /* in eDRAM, at tile (colour) and tile + tiles (depth and stencil) */
     int tile, tiles;
     int parked;               /* out of eDRAM, its colour in rtex and depth in dtex: drawn back by restore.frag */
@@ -501,7 +502,7 @@ static int xg_make_resident(int i, int full_clear) {
         xg_st.restores++;
     } else if (!full_clear) {
         xg_st.load_new++;
-        xg_load_rect(i, 0, 0, t->w, t->uh, 1);
+        xg_load_rect(i, 0, 0, t->uw, t->uh, 1);
     } else {
         xg_shadow_rows(t, 0, t->h);
     }
@@ -509,13 +510,19 @@ static int xg_make_resident(int i, int full_clear) {
 }
 
 /* Target i drawn down to row `rows`: the rows newly in it come from memory, if it's in eDRAM. */
-static void xg_grow(int i, int rows) {
+static void xg_grow(int i, int cols, int rows) {
     XgTarget *t = &xg_t[i];
     if (rows > t->h) rows = t->h;
-    if (rows <= t->uh) return;
-    if (t->resident) xg_load_rect(i, 0, t->uh, t->w, rows, 1);
-    else xg_shadow_rows(t, t->uh, rows);
-    t->uh = rows;
+    if (cols > t->w) cols = t->w;
+    if (cols > t->uw) {  /* the new columns of the rows drawn already */
+        if (t->resident && t->uh) xg_load_rect(i, t->uw, 0, cols, t->uh, 1);
+        t->uw = cols;
+    }
+    if (rows > t->uh) {
+        if (t->resident) xg_load_rect(i, 0, t->uh, t->uw, rows, 1);
+        else xg_shadow_rows(t, t->uh, rows);
+        t->uh = rows;
+    }
 }
 
 static void xg_free_target(XgTarget *t) {
@@ -872,14 +879,17 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
     XgTarget *t = &xg_t[ti];
     if (t->last != xg_frame) xg_check_cpu(ti);  /* the frame's first draw here: anything the CPU wrote? */
     {
-        float my = -1e9f;
-        for (uint32_t i = 0; i < n; i++)
+        float mx = -1e9f, my = -1e9f;
+        for (uint32_t i = 0; i < n; i++) {
+            if (v[i].x > mx) mx = v[i].x;
             if (v[i].y > my) my = v[i].y;
-        int bottom = (int)ceilf(my) + 1;
+        }
+        int right = (int)ceilf(mx) + 1, bottom = (int)ceilf(my) + 1;
+        if (right > d->sx2 + 1) right = d->sx2 + 1;
         if (bottom > d->sy2 + 1) bottom = d->sy2 + 1;
-        if (bottom + oy > t->uh) {
+        if (right + ox > t->uw || bottom + oy > t->uh) {
             if (t->resident) xg_flush_batch();
-            xg_grow(ti, bottom + oy);
+            xg_grow(ti, right + ox > t->uw ? right + ox : t->uw, bottom + oy > t->uh ? bottom + oy : t->uh);
         }
     }
     XgTex *tex = NULL;
@@ -964,7 +974,7 @@ int rt_gpu_texture_is_target(uint32_t addr, uint32_t pitch, int bpp) {
     for (int i = 0; i < XG_SLOTS; i++) {
         XgTarget *t = &xg_t[i];
         if (t->used && (t->resident || t->parked) && t->pitch == pitch && t->bpp == bpp && addr >= t->addr &&
-            (addr - t->addr) / pitch < (uint32_t)t->uh) {
+            (addr - t->addr) / pitch < (uint32_t)t->uh && (int)((addr - t->addr) % pitch) / bpp < t->uw) {
             xg_check_cpu(i);
             return 1;
         }
@@ -979,6 +989,37 @@ void rt_gpu_sync_span(uint32_t addr, uint32_t size) {
     if (!xg_active) return;
     for (int i = 0; i < XG_SLOTS; i++)
         if (XG_OVERLAPS(&xg_t[i], addr, addr + size) && xg_t[i].dirty) { xg_st.wb_sync++; xg_write_back(i); }
+}
+
+/* Whether the bytes [s, e) touch columns [x0, x1) of rows [y0, y1) of target t. */
+static int xg_span_hits(const XgTarget *t, uint32_t s, uint32_t e, int x0, int y0, int x1, int y1) {
+    if (x1 <= x0 || y1 <= y0 || e <= s) return 0;
+    uint32_t base = t->addr;
+    if (e <= base + (uint32_t)y0 * t->pitch + (uint32_t)(x0 * t->bpp) ||
+        s >= base + (uint32_t)(y1 - 1) * t->pitch + (uint32_t)(x1 * t->bpp))
+        return 0;
+    int r0 = s < base ? 0 : (int)((s - base) / t->pitch), r1 = (int)((e - 1 - base) / t->pitch);
+    if (r0 < y0) r0 = y0;
+    if (r1 > y1 - 1) r1 = y1 - 1;
+    for (int r = r0; r <= r1; r++) {
+        uint32_t rs = base + (uint32_t)r * t->pitch + (uint32_t)(x0 * t->bpp), re = base + (uint32_t)r * t->pitch + (uint32_t)(x1 * t->bpp);
+        if (s < re && e > rs) return 1;
+    }
+    return 0;
+}
+
+/* Whether the w x h rectangle at (x, y) of the image at addr (pitch bytes a row; 0: one run) touches that part of t. */
+static int xg_rect_hits(const XgTarget *t, uint32_t addr, uint32_t pitch, int x, int y, int w, int h, int bpp,
+                        int x0, int y0, int x1, int y1) {
+    if (!t->used) return 0;
+    if (!pitch) return xg_span_hits(t, addr + (uint32_t)(x * bpp), addr + (uint32_t)((x + w) * bpp), x0, y0, x1, y1);
+    uint32_t first = addr + (uint32_t)y * pitch + (uint32_t)(x * bpp), last = first + (uint32_t)(h - 1) * pitch + (uint32_t)(w * bpp);
+    if (!xg_span_hits(t, first, last, x0, y0, x1, y1)) return 0;  /* the whole extent misses */
+    for (int r = 0; r < h; r++) {
+        uint32_t a = first + (uint32_t)r * pitch;
+        if (xg_span_hits(t, a, a + (uint32_t)(w * bpp), x0, y0, x1, y1)) return 1;
+    }
+    return 0;
 }
 
 static void xg_span(uint32_t base, uint32_t pitch, int x, int y, int w, int h, int bpp, uint32_t *a0, uint32_t *a1) {
@@ -1014,7 +1055,8 @@ static void xg_gpu_copy(void) {
     if (!xg_resolve_color(xg_tx.src)) return;
     int keep = xg_bsrc;
     xg_bsrc = xg_tx.src;  /* not parked away while D comes into eDRAM */
-    xg_grow(xg_tx.dst, xg_tx.dy + xg_tx.h);
+    xg_grow(xg_tx.dst, xg_tx.dx + xg_tx.w > D->uw ? xg_tx.dx + xg_tx.w : D->uw,
+            xg_tx.dy + xg_tx.h > D->uh ? xg_tx.dy + xg_tx.h : D->uh);
     int ok = xg_make_resident(xg_tx.dst, 0);
     xg_bsrc = keep;
     if (!ok) return;
@@ -1097,14 +1139,19 @@ void rt_gpu_transfer_begin(uint32_t src, uint32_t spitch, int sx, int sy, uint32
             return;
         }
     }
-    for (int i = 0; i < XG_SLOTS; i++)
-        if ((XG_OVERLAPS(&xg_t[i], s0, s1) || XG_OVERLAPS(&xg_t[i], d0, d1)) && xg_t[i].dirty) {
+    (void)s0; (void)s1; (void)d0; (void)d1;
+    for (int i = 0; i < XG_SLOTS; i++) {
+        const XgTarget *t = &xg_t[i];
+        if (!t->dirty) continue;
+        if (xg_rect_hits(t, src, spitch, sx, sy, w, h, bpp, t->dx0, t->dy0, t->dx1, t->dy1) ||
+            xg_rect_hits(t, dst, dpitch, dx, dy, w, h, bpp, t->dx0, t->dy0, t->dx1, t->dy1)) {
             xg_st.wb_tx++;
             if (xg_tx_log++ < 24)
                 printf("[gpu] transfer write-back: %08X/%u (%d,%d) -> %08X/%u (%d,%d) %dx%d bpp %d; target %08X/%u rows %d\n",
                        src, spitch, sx, sy, dst, dpitch, dx, dy, w, h, bpp, xg_t[i].addr, xg_t[i].pitch, xg_t[i].uh);
             xg_write_back(i);
         }
+    }
 }
 
 /* memory changed under a target: what is in eDRAM there is drawn again from memory */
@@ -1114,7 +1161,7 @@ static void xg_reload(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int 
     xg_span(dst, dpitch, dx, dy, w, h, bpp, &d0, &d1);
     for (int i = 0; i < XG_SLOTS; i++) {
         XgTarget *t = &xg_t[i];
-        if (!XG_OVERLAPS(t, d0, d1)) continue;
+        if (!XG_OVERLAPS(t, d0, d1) || !xg_rect_hits(t, dst, dpitch, dx, dy, w, h, bpp, 0, 0, t->uw, t->uh)) continue;
         if (t->parked) {  /* memory is newer: drawn from there next time */
             if (t->dirty) xg_write_back(i);
             t->parked = 0;
