@@ -406,18 +406,19 @@ static int project(Vtx *v, int always_check) {
 
 static float g_last_uv[2], g_last_nrm[3];
 
-static void transform_vertex(const VFmt *f, const RawV *r, Vtx *v) {
+/* last_uv and last_nrm: what a vertex without them takes (the previous vertex's, as on the PSP) */
+static void transform_vertex_s(const VFmt *f, const RawV *r, Vtx *v, float *last_uv, float *last_nrm) {
     float uv[2], nrm[3];
     if (X.readuv) {
         uv[0] = r->uv[0]; uv[1] = r->uv[1];
         if (!f->through && X.uvgen == 0) { uv[0] = uv[0] * X.uscale + X.uoff; uv[1] = uv[1] * X.vscale + X.voff; }
-        g_last_uv[0] = uv[0]; g_last_uv[1] = uv[1];
+        last_uv[0] = uv[0]; last_uv[1] = uv[1];
     } else {
-        uv[0] = g_last_uv[0]; uv[1] = g_last_uv[1];
+        uv[0] = last_uv[0]; uv[1] = last_uv[1];
     }
     v->s = uv[0]; v->t = uv[1]; v->q = 0.0f;
-    if (f->nrm) memcpy(g_last_nrm, r->nrm, sizeof(g_last_nrm));
-    memcpy(nrm, g_last_nrm, sizeof(nrm));
+    if (f->nrm) memcpy(last_nrm, r->nrm, 3 * sizeof(float));
+    memcpy(nrm, last_nrm, sizeof(nrm));
     if (X.negnrm) { nrm[0] = -nrm[0]; nrm[1] = -nrm[1]; nrm[2] = -nrm[2]; }
     uint32_t c = f->col >= 4 ? r->color : (D(GE_CMD_MATERIALAMBIENT) & 0xFFFFFF) | (D(GE_CMD_MATERIALALPHA) & 0xFF) << 24;
     for (int i = 0; i < 4; i++) v->c0[i] = (c >> (8 * i)) & 0xFF;
@@ -461,6 +462,8 @@ static void transform_vertex(const VFmt *f, const RawV *r, Vtx *v) {
     }
     if (X.light) do_lighting(v, wp, wn);
 }
+
+static void transform_vertex(const VFmt *f, const RawV *r, Vtx *v) { transform_vertex_s(f, r, v, g_last_uv, g_last_nrm); }
 
 /* --- rasterizer state ------------------------------------------------------------ */
 /* Primitives are queued with a snapshot of this state and drawn at the next flush, in
@@ -1993,6 +1996,91 @@ static int *g_map;
 static size_t g_vcap, g_mapcap;
 
 /* Where the time of drawing goes, for the Xbox 360 log (rt_ge_profile_report): host microseconds. */
+/* Vertices of big draws decoded and transformed on several hardware threads (Xbox 360): each vertex on its own,
+ * the previous vertex's UV and normal (for vertices without them) carried as they stood when the draw began, which
+ * is all such a vertex can take: a draw either has them in every vertex or in none. */
+#if defined(__XSDK__)
+#define XF_WORKERS 3
+#define XF_MIN 96
+#define XF_CHUNK 32
+static struct {
+    const VFmt *f;
+    const uint8_t *vbase;
+    Vtx *out;
+    uint32_t lo, hi;
+    float uv[2], nrm[3];
+    volatile int next;
+} g_xf;
+static sem_t g_xf_go[XF_WORKERS], g_xf_done;
+static int g_xf_ready = -1;
+
+static void xf_run(void) {
+    float uv[2] = { g_xf.uv[0], g_xf.uv[1] }, nrm[3] = { g_xf.nrm[0], g_xf.nrm[1], g_xf.nrm[2] };
+    uint32_t n = g_xf.hi - g_xf.lo + 1;
+    for (;;) {
+        uint32_t c = (uint32_t)__atomic_fetch_add(&g_xf.next, XF_CHUNK, __ATOMIC_RELAXED);
+        if (c >= n) break;
+        uint32_t e = c + XF_CHUNK < n ? c + XF_CHUNK : n;
+        for (uint32_t k = c; k < e; k++) {
+            RawV r;
+            decode_vertex(g_xf.f, g_xf.vbase + (size_t)(g_xf.lo + k) * g_xf.f->size, &r);
+            transform_vertex_s(g_xf.f, &r, &g_xf.out[k], uv, nrm);
+        }
+    }
+}
+
+static void *xf_worker(void *arg) {
+    static const uint32_t hw[XF_WORKERS] = { 2, 3, 1 };  /* the game on 0, audio on 4 and 5 */
+    int id = (int)(intptr_t)arg;
+    xsdk_thread_move(hw[id]);
+    for (;;) {
+        sem_wait(&g_xf_go[id]);
+        xf_run();
+        sem_post(&g_xf_done);
+    }
+    return NULL;
+}
+
+static int xf_start(void) {
+    if (g_xf_ready >= 0) return g_xf_ready;
+    g_xf_ready = 0;
+    const char *e = getenv("RT_XF_THREADS");
+    if (e && atoi(e) == 0) return 0;
+    if (sem_init(&g_xf_done, 0, 0)) return 0;
+    for (int i = 0; i < XF_WORKERS; i++) {
+        pthread_t t;
+        if (sem_init(&g_xf_go[i], 0, 0) || pthread_create(&t, NULL, xf_worker, (void *)(intptr_t)i)) return 0;
+    }
+    g_xf_ready = 1;
+    printf("[ge] vertex transform on %d more hardware threads for draws of %d vertices or more\n", XF_WORKERS, XF_MIN);
+    return 1;
+}
+
+/* 1 when the vertices lo..hi went out to the workers (and are done) */
+static int xf_parallel(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_t hi, Vtx *out) {
+    if (hi - lo + 1 < XF_MIN || !xf_start()) return 0;
+    g_xf.f = f; g_xf.vbase = vbase; g_xf.out = out; g_xf.lo = lo; g_xf.hi = hi;
+    memcpy(g_xf.uv, g_last_uv, sizeof(g_xf.uv));
+    memcpy(g_xf.nrm, g_last_nrm, sizeof(g_xf.nrm));
+    __atomic_store_n(&g_xf.next, 0, __ATOMIC_RELEASE);
+    for (int i = 0; i < XF_WORKERS; i++) sem_post(&g_xf_go[i]);
+    xf_run();
+    for (int i = 0; i < XF_WORKERS; i++) sem_wait(&g_xf_done);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    /* what the next draw carries: the last vertex's, as one thread would leave it */
+    RawV r;
+    Vtx last;
+    decode_vertex(f, vbase + (size_t)hi * f->size, &r);
+    transform_vertex(f, &r, &last);
+    return 1;
+}
+#else
+static int xf_parallel(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_t hi, Vtx *out) {
+    (void)f; (void)vbase; (void)lo; (void)hi; (void)out;
+    return 0;
+}
+#endif
+
 void rt_ge_profile_report(double frames) {
     static uint64_t p0, x0, t0, s0, n0;
     if (frames < 1) frames = 1;
@@ -2058,11 +2146,12 @@ static void ge_draw_prim_inner(uint32_t op) {
     grow((void **)&g_vtx, &g_vcap, hi - lo + 1, sizeof(Vtx));
     ge_stats.verts_xformed += hi - lo + 1;
     uint64_t xt0 = rt_frames_host_us();
-    for (uint32_t i = lo; i <= hi; i++) {
-        RawV r;
-        decode_vertex(&f, vbase + (size_t)i * f.size, &r);
-        transform_vertex(&f, &r, &g_vtx[i - lo]);
-    }
+    if (!xf_parallel(&f, vbase, lo, hi, g_vtx))
+        for (uint32_t i = lo; i <= hi; i++) {
+            RawV r;
+            decode_vertex(&f, vbase + (size_t)i * f.size, &r);
+            transform_vertex(&f, &r, &g_vtx[i - lo]);
+        }
     g_prof_xf += rt_frames_host_us() - xt0;
 #define V(i) (&g_vtx[g_map[i] - (int)lo])
 

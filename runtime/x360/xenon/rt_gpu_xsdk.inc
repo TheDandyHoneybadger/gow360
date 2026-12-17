@@ -381,11 +381,12 @@ static void xg_check_cpu(int i) {
     if (!t->shadow || (!t->resident && !t->parked) || t->checked == xg_frame + 1) return;
     t->checked = xg_frame + 1;
     const uint8_t *mem = rt_ptr(t->addr);
-    size_t size = (size_t)t->uh * t->pitch;
-    if (!size || !memcmp(mem, t->shadow, size)) return;
+    /* the columns drawn only: beside them the rows hold the game's textures, which it rewrites as it likes */
+    size_t cols = (size_t)t->uw * (size_t)t->bpp;
+    if (!t->uh || !cols) return;
     int y0 = -1, y1 = 0;
     for (int y = 0; y < t->uh; y++)
-        if (memcmp(mem + (size_t)y * t->pitch, t->shadow + (size_t)y * t->pitch, t->pitch)) { if (y0 < 0) y0 = y; y1 = y + 1; }
+        if (memcmp(mem + (size_t)y * t->pitch, t->shadow + (size_t)y * t->pitch, cols)) { if (y0 < 0) y0 = y; y1 = y + 1; }
     if (y0 < 0) return;
     size_t rows = (size_t)(y1 - y0) * t->pitch;
     if (t->dirty) {
@@ -402,7 +403,7 @@ static void xg_check_cpu(int i) {
             free(cpu);
         }
     }
-    if (t->resident) xg_load_rect(i, 0, y0, t->w, y1, 0);
+    if (t->resident) xg_load_rect(i, 0, y0, t->uw, y1, 0);
     else { t->parked = 0; xg_shadow_rows(t, y0, y1); }  /* memory has it all now: loaded from there when drawn */
     xg_st.cpu_writes++;
 }
