@@ -260,6 +260,10 @@ static int host_present(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t
             ge0 = rt_ge_total_us;
             pr0 = g_present_us;
         }
+        {
+            extern void rt_ge_profile_report(double frames);  /* rt_gesoft.c */
+            rt_ge_profile_report((double)(frame - g_title_frame));
+        }
         if (rt_gpu_active()) rt_gpu_report();  /* counters so far: write-backs, loads, CPU writes, ... */
         g_title_t = t;
         g_title_frame = frame;

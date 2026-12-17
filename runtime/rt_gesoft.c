@@ -14,6 +14,10 @@
 
 #include "rt_ge_internal.h"
 #include "rt_gpu.h"
+#include "rt_frames.h"  /* rt_frames_host_us: the draw path's timings */
+
+/* Where the time of drawing goes (rt_ge_profile_report): host microseconds. */
+static uint64_t g_prof_prim, g_prof_xf, g_prof_tex, g_prof_submit, g_prof_n;
 
 #ifdef _MSC_VER
 #define HOT_INLINE static __forceinline
@@ -1782,7 +1786,9 @@ static void gpu_setup(GpuDraw *d) {
             d->tex_h = R.th[0];
             d->levels = 1;
         } else {
+            uint64_t tt0 = rt_frames_host_us();
             d->tex_key = gpu_texture(&d->levels);
+            g_prof_tex += rt_frames_host_us() - tt0;
         }
     }
 }
@@ -1986,7 +1992,26 @@ static Vtx *g_vtx;
 static int *g_map;
 static size_t g_vcap, g_mapcap;
 
+/* Where the time of drawing goes, for the Xbox 360 log (rt_ge_profile_report): host microseconds. */
+void rt_ge_profile_report(double frames) {
+    static uint64_t p0, x0, t0, s0, n0;
+    if (frames < 1) frames = 1;
+    printf("[ge] ms per frame: %.2f drawing commands (%.0f each), %.2f vertex decode+transform, %.2f textures "
+           "(hash, decode, upload), %.2f triangles to the GPU renderer (rt_gpu_draw inside)\n",
+           (g_prof_prim - p0) / 1000.0 / frames, (g_prof_n - n0) / frames, (g_prof_xf - x0) / 1000.0 / frames,
+           (g_prof_tex - t0) / 1000.0 / frames, (g_prof_submit - s0) / 1000.0 / frames);
+    p0 = g_prof_prim; x0 = g_prof_xf; t0 = g_prof_tex; s0 = g_prof_submit; n0 = g_prof_n;
+}
+
+static void ge_draw_prim_inner(uint32_t op);
 void ge_draw_prim(uint32_t op) {
+    uint64_t t0 = rt_frames_host_us();
+    ge_draw_prim_inner(op);
+    g_prof_prim += rt_frames_host_us() - t0;
+    g_prof_n++;
+}
+
+static void ge_draw_prim_inner(uint32_t op) {
     uint32_t count = op & 0xFFFF, prim = (op >> 16) & 7;
     if (count == 0) return;
     static VFmt f;
@@ -2032,11 +2057,13 @@ void ge_draw_prim(uint32_t op) {
     }
     grow((void **)&g_vtx, &g_vcap, hi - lo + 1, sizeof(Vtx));
     ge_stats.verts_xformed += hi - lo + 1;
+    uint64_t xt0 = rt_frames_host_us();
     for (uint32_t i = lo; i <= hi; i++) {
         RawV r;
         decode_vertex(&f, vbase + (size_t)i * f.size, &r);
         transform_vertex(&f, &r, &g_vtx[i - lo]);
     }
+    g_prof_xf += rt_frames_host_us() - xt0;
 #define V(i) (&g_vtx[g_map[i] - (int)lo])
 
     /* screen box and texture-coordinate range of the draw, for the hazard check */
@@ -2091,6 +2118,7 @@ void ge_draw_prim(uint32_t op) {
     int cull = CULL_OFF;
     if ((D(GE_CMD_CULLFACEENABLE) & 1) && !R.clear) cull = (D(GE_CMD_CULL) & 1) ? CULL_CCW : CULL_CW;
     uint64_t px_before = ge_stats.px_shaded;
+    uint64_t st0 = rt_frames_host_us();
     switch (prim) {
     case 0: for (uint32_t i = 0; i < count; i++) submit_point(V(i)); break;
     case 1: for (uint32_t i = 0; i + 1 < count; i += 2) submit_line(V(i), V(i + 1)); break;
@@ -2111,6 +2139,7 @@ void ge_draw_prim(uint32_t op) {
         gd.pixel_mapped = g_pm && gd.textured && gd.through;
         rt_gpu_draw(&gd, g_gv, (uint32_t)g_ngv);
     }
+    g_prof_submit += rt_frames_host_us() - st0;
     if (tracing) {
         ge_flush(FLUSH_TRACE);
         printf("[ge-trace] prim %u x%-5u vtype %06X fb %06X/%u fmt %u scissor %u,%u-%u,%u %s%s%s%s tex %u %ux%u @%06X -> %llu px\n",

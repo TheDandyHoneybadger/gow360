@@ -1143,8 +1143,8 @@ void rt_gpu_transfer_begin(uint32_t src, uint32_t spitch, int sx, int sy, uint32
     for (int i = 0; i < XG_SLOTS; i++) {
         const XgTarget *t = &xg_t[i];
         if (!t->dirty) continue;
-        if (xg_rect_hits(t, src, spitch, sx, sy, w, h, bpp, t->dx0, t->dy0, t->dx1, t->dy1) ||
-            xg_rect_hits(t, dst, dpitch, dx, dy, w, h, bpp, t->dx0, t->dy0, t->dx1, t->dy1)) {
+        /* the source only: what the copy writes replaces the GPU's pixels there, and the rest stay newer in eDRAM */
+        if (xg_rect_hits(t, src, spitch, sx, sy, w, h, bpp, t->dx0, t->dy0, t->dx1, t->dy1)) {
             xg_st.wb_tx++;
             if (xg_tx_log++ < 24)
                 printf("[gpu] transfer write-back: %08X/%u (%d,%d) -> %08X/%u (%d,%d) %dx%d bpp %d; target %08X/%u rows %d\n",
@@ -1176,10 +1176,41 @@ static void xg_reload(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int 
             int ty = (int)(off / t->pitch) + dy, tx = (int)(off % t->pitch) / bpp + dx;
             xg_load_rect(i, tx, ty, tx + w, ty + h, 0);
         } else {
-            if (t->dirty) { xg_st.wb_reload++; xg_write_back(i); }  /* whole rows: memory has to have the rest too */
-            int r0 = d0 > t->addr ? (int)((d0 - t->addr) / t->pitch) : 0;
-            int r1 = (int)((d1 - t->addr + t->pitch - 1) / t->pitch);
-            xg_load_rect(i, 0, r0, t->w, r1, 0);
+            /* another layout (a texture's pitch inside a framebuffer's rows): each of its rows touches part of a
+             * target row; those runs, merged by row and then down equal runs, are loaded as rectangles */
+            static uint16_t run0[512], run1[512];
+            int rows_hit = 0, rmin = t->uh, rmax = -1;
+            for (int r = 0; r < t->uh; r++) { run0[r] = 0xFFFF; run1[r] = 0; }
+            for (int r = 0; r < h; r++) {
+                uint32_t a0 = dst + (uint32_t)(dy + r) * (dpitch ? dpitch : 0) + (uint32_t)(dx * bpp), a1 = a0 + (uint32_t)(w * bpp);
+                if (a1 <= t->addr) continue;
+                for (uint32_t pa = a0 < t->addr ? t->addr : a0; pa < a1;) {
+                    uint32_t off = pa - t->addr;
+                    int tr = (int)(off / t->pitch);
+                    if (tr >= t->uh) break;
+                    uint32_t row0 = t->addr + (uint32_t)tr * t->pitch, rowe = row0 + t->pitch;
+                    uint32_t e = a1 < rowe ? a1 : rowe;
+                    int c0 = (int)((pa - row0) / (uint32_t)t->bpp), c1 = (int)((e - row0 + (uint32_t)t->bpp - 1) / (uint32_t)t->bpp);
+                    if (c1 > t->uw) c1 = t->uw;
+                    if (c0 < c1) {
+                        if (c0 < run0[tr]) run0[tr] = (uint16_t)c0;
+                        if (c1 > run1[tr]) run1[tr] = (uint16_t)c1;
+                        if (tr < rmin) rmin = tr;
+                        if (tr > rmax) rmax = tr;
+                        rows_hit++;
+                    }
+                    pa = e;
+                }
+                if (!dpitch) break;
+            }
+            for (int r = rmin; r <= rmax;) {
+                if (run0[r] >= run1[r]) { r++; continue; }
+                int r2 = r + 1;
+                while (r2 <= rmax && run0[r2] == run0[r] && run1[r2] == run1[r]) r2++;
+                xg_load_rect(i, run0[r], r, run1[r], r2, 0);
+                r = r2;
+            }
+            (void)rows_hit;
         }
     }
 }
