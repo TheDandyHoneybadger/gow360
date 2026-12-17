@@ -91,6 +91,20 @@ void rt_gpu_texture_upload(uint64_t key, int w, int h, int levels, const uint32_
 int rt_gpu_texture_is_target(uint32_t addr, uint32_t pitch, int bpp);
 /* records a draw of n vertices (a triangle list) */
 void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n);
+
+/* Hardware transform and lighting (the Xbox 360's renderer; elsewhere rt_gpu_tl_supported says 0): the draw's
+ * vertices decoded but not transformed, GPU_TL_FLOATS floats each (position, colour 0..255, uv, normal, 8 weights:
+ * 4 each), triangles as 16-bit indices into them, and the vertex stage's constants (x360/xenon/ge_tl.vert). */
+#define GPU_TL_FLOATS 24
+#define GPU_TL_CONSTS 74
+typedef struct {
+    float c[GPU_TL_CONSTS * 4];  /* ge_tl.vert's block; 2-5 (the clip matrix for the target) the renderer fills */
+    float m[16];                 /* the PSP's clip matrix: clip_j = x m[j] + y m[4 + j] + z m[8 + j] + m[12 + j] */
+    float vp[8];                 /* viewport scale x, y, z; centre x, y, z; screen offset x, y in pixels */
+    int cull;                    /* 0 none, 1 drop triangles clockwise on screen, 2 counter-clockwise */
+} GpuTL;
+int rt_gpu_tl_supported(void);
+void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, const float *verts, uint32_t nverts, const uint16_t *idx, uint32_t nidx);
 /* GE block transfer of w x h pixels of bpp bytes (pitches in bytes). Call _begin before the
  * copy in PSP memory and _end after it: a source the GPU drew is copied on the GPU when the
  * destination is a GPU target too, or else read back into memory (readback: 1 when only the

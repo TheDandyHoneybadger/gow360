@@ -192,7 +192,7 @@ target_include_directories(gow360 PRIVATE "${{RT}}" "${{RT}}/x360/include" "${{G
 target_compile_options(gow360 PRIVATE -O2 -fno-strict-aliasing -ffp-contract=off -w)
 # blit.vert/blit.frag, ge.vert/ge.frag -> gow360_shaders.h (Xenos microcode, compiled by xost at build time)
 xsdk_add_shaders(gow360 "${{RT}}/x360/xenon/blit.vert" "${{RT}}/x360/xenon/blit.frag"
-                 "${{RT}}/x360/xenon/ge.vert" "${{RT}}/x360/xenon/ge.frag" "${{RT}}/x360/xenon/stencil.frag"
+                 "${{RT}}/x360/xenon/ge.vert" "${{RT}}/x360/xenon/ge.frag" "${{RT}}/x360/xenon/ge_tl.vert" "${{RT}}/x360/xenon/stencil.frag"
                  "${{RT}}/x360/xenon/restore.frag")
 xsdk_add_xex(gow360 TITLE_ID {TITLE_IDS.get(gid, "0x474F5730")} NAME "{TITLE_NAMES.get(gid, "God of War")}" VERSION 1.0.0.0)
 """

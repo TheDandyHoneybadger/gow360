@@ -18,6 +18,7 @@
 
 /* Where the time of drawing goes (rt_ge_profile_report): host microseconds. */
 static uint64_t g_prof_prim, g_prof_xf, g_prof_tex, g_prof_submit, g_prof_n;
+static uint64_t g_tl_draws;  /* draws transformed on the GPU (tl_draw) */
 
 #ifdef _MSC_VER
 #define HOT_INLINE static __forceinline
@@ -146,7 +147,11 @@ static uint32_t read_color(int fmt, const uint8_t *p) {
 }
 
 /* Decodes one vertex (with morphing and skinning) into model-space floats. */
-static void decode_vertex(const VFmt *f, const uint8_t *p, RawV *o) {
+static void decode_vertex_ex(const VFmt *f, const uint8_t *p, RawV *o, float *wout);
+static void decode_vertex(const VFmt *f, const uint8_t *p, RawV *o) { decode_vertex_ex(f, p, o, NULL); }
+
+/* wout: the bone weights (8) out, the skinning left to the GPU (ge_tl.vert); NULL: skinned here */
+static void decode_vertex_ex(const VFmt *f, const uint8_t *p, RawV *o, float *wout) {
     static const float tcscale[4] = { 0, 1.0f / 128.0f, 1.0f / 32768.0f, 1.0f };
     static const float nscale[4] = { 0, 1.0f / 128.0f, 1.0f / 32768.0f, 1.0f };
     float col[4] = { 0, 0, 0, 0 };
@@ -192,6 +197,11 @@ static void decode_vertex(const VFmt *f, const uint8_t *p, RawV *o) {
         uint32_t c = 0;
         for (int i = 0; i < 4; i++) c |= (uint32_t)iclamp((int)(col[i] + 0.5f), 0, 255) << (8 * i);
         o->color = c;
+    }
+    if (wout) {
+        for (int j = 0; j < 8; j++)
+            wout[j] = j < f->nw && f->wt ? (f->wt == 1 ? p[j] / 128.0f : f->wt == 2 ? rd16(p + 2 * j) / 32768.0f : rdf(p + 4 * j)) : 0.0f;
+        return;
     }
     if (f->wt && !f->through) {
         float skin[12] = { 0 };
@@ -2088,7 +2098,167 @@ void rt_ge_profile_report(double frames) {
            "(hash, decode, upload), %.2f triangles to the GPU renderer (rt_gpu_draw inside)\n",
            (g_prof_prim - p0) / 1000.0 / frames, (g_prof_n - n0) / frames, (g_prof_xf - x0) / 1000.0 / frames,
            (g_prof_tex - t0) / 1000.0 / frames, (g_prof_submit - s0) / 1000.0 / frames);
+    static uint64_t tl0;
+    printf("[ge] %.0f draws a frame transformed on the GPU (hardware T&L)\n", (g_tl_draws - tl0) / frames);
+    tl0 = g_tl_draws;
     p0 = g_prof_prim; x0 = g_prof_xf; t0 = g_prof_tex; s0 = g_prof_submit; n0 = g_prof_n;
+}
+
+/* --- hardware transform and lighting --------------------------------------------- */
+/* A 3D draw of triangles on the GPU renderer goes out untransformed: the vertices decoded into floats here (morphs
+ * blended, nothing else), the transform, skinning, lighting, texture coordinates and fog in ge_tl.vert. Through-mode,
+ * flat-shaded, clear-mode draws, sprites, lines and points keep the CPU path. Differences from the CPU path: the GPU
+ * clips triangles at the near and far planes where the PSP drops those crossing them, and nothing is dropped for
+ * leaving the 4096-pixel screen range. RT_TL=0 turns it off. */
+static float *g_tlv;
+static size_t g_tlvcap;
+static uint16_t *g_tli;
+static size_t g_tlicap;
+
+static void tl_cols43(float *o, const float *m) {  /* a 4x3 matrix as 3 columns of 4 */
+    for (int j = 0; j < 3; j++) { o[4 * j] = m[j]; o[4 * j + 1] = m[3 + j]; o[4 * j + 2] = m[6 + j]; o[4 * j + 3] = m[9 + j]; }
+}
+static void tl_factor(float *o, const int *f) { for (int i = 0; i < 4; i++) o[i] = (float)f[i]; }
+
+static int tl_draw(const VFmt *fp, uint32_t prim, uint32_t count, const uint8_t *vbase, const uint8_t *ibase) {
+    static int enabled = -1;
+    if (enabled < 0) { const char *e = getenv("RT_TL"); enabled = !(e && atoi(e) == 0); }
+    const VFmt *f = fp;
+    if (!enabled || !g_gpu || g_soft || f->through || !(prim == 3 || prim == 4 || prim == 5) || !R.gouraud || R.clear ||
+        rtt_tracing() || !rt_gpu_tl_supported())
+        return 0;
+    /* the vertices referenced */
+    uint32_t lo = 0, hi = count - 1;
+    grow((void **)&g_map, &g_mapcap, count, sizeof(int));
+    if (f->idx) {
+        lo = 0xFFFFFFFFu; hi = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t ix = f->idx == 1 ? ibase[i] : f->idx == 2 ? rd16(ibase + 2 * i) : rd32(ibase + 4 * i);
+            g_map[i] = (int)ix;
+            if (ix < lo) lo = ix;
+            if (ix > hi) hi = ix;
+        }
+        if (hi - lo > 65535) return 1;
+    } else {
+        for (uint32_t i = 0; i < count; i++) g_map[i] = (int)i;
+    }
+    uint32_t nv = hi - lo + 1;
+    ge_stats.verts_xformed += nv;
+    uint64_t xt0 = rt_frames_host_us();
+    grow((void **)&g_tlv, &g_tlvcap, (size_t)nv * GPU_TL_FLOATS, sizeof(float));
+    /* what vertices without them take: the last draw's (as transform_vertex carries them) */
+    float cuv[2] = { g_last_uv[0], g_last_uv[1] }, cnrm[3] = { g_last_nrm[0], g_last_nrm[1], g_last_nrm[2] };
+    float sgn = X.negnrm ? -1.0f : 1.0f;
+    uint32_t mcol = (D(GE_CMD_MATERIALAMBIENT) & 0xFFFFFF) | (D(GE_CMD_MATERIALALPHA) & 0xFF) << 24;
+    for (uint32_t i = 0; i < nv; i++) {
+        RawV r;
+        float *o = g_tlv + (size_t)i * GPU_TL_FLOATS;
+        decode_vertex_ex(f, vbase + (size_t)(lo + i) * f->size, &r, o + 16);
+        o[0] = r.pos[0]; o[1] = r.pos[1]; o[2] = r.pos[2]; o[3] = 1.0f;
+        uint32_t c = f->col >= 4 ? r.color : mcol;
+        for (int k = 0; k < 4; k++) o[4 + k] = (float)((c >> (8 * k)) & 0xFF);
+        if (X.readuv) {
+            float u = r.uv[0], v = r.uv[1];
+            if (X.uvgen == 0) { u = u * X.uscale + X.uoff; v = v * X.vscale + X.voff; }
+            o[8] = u; o[9] = v;
+        } else {
+            o[8] = cuv[0]; o[9] = cuv[1];
+        }
+        o[10] = o[11] = 0.0f;
+        const float *n = f->nrm ? r.nrm : cnrm;
+        o[12] = sgn * n[0]; o[13] = sgn * n[1]; o[14] = sgn * n[2]; o[15] = 0.0f;
+    }
+    /* what the next draw carries: the last vertex's, as the CPU path leaves it */
+    {
+        RawV r;
+        decode_vertex(f, vbase + (size_t)hi * f->size, &r);
+        if (X.readuv) { g_last_uv[0] = g_tlv[(size_t)(nv - 1) * GPU_TL_FLOATS + 8]; g_last_uv[1] = g_tlv[(size_t)(nv - 1) * GPU_TL_FLOATS + 9]; }
+        if (f->nrm) memcpy(g_last_nrm, r.nrm, sizeof(g_last_nrm));
+    }
+    /* triangles, each wound as submit_tri sees it */
+    grow((void **)&g_tli, &g_tlicap, (size_t)count * 3, sizeof(uint16_t));
+    uint32_t ni = 0;
+#define TLI(i) ((uint16_t)(g_map[i] - (int)lo))
+    if (prim == 3) {
+        for (uint32_t i = 0; i + 2 < count; i += 3) { g_tli[ni++] = TLI(i); g_tli[ni++] = TLI(i + 1); g_tli[ni++] = TLI(i + 2); }
+    } else if (prim == 4) {
+        for (uint32_t i = 0; i + 2 < count; i++) {
+            if (i & 1) { g_tli[ni++] = TLI(i + 1); g_tli[ni++] = TLI(i); g_tli[ni++] = TLI(i + 2); }
+            else { g_tli[ni++] = TLI(i); g_tli[ni++] = TLI(i + 1); g_tli[ni++] = TLI(i + 2); }
+        }
+    } else {
+        for (uint32_t i = 2; i < count; i++) { g_tli[ni++] = TLI(0); g_tli[ni++] = TLI(i - 1); g_tli[ni++] = TLI(i); }
+    }
+#undef TLI
+    g_prof_xf += rt_frames_host_us() - xt0;
+    if (!ni) return 1;
+    /* the vertex stage's constants */
+    static GpuTL tl;
+    float *c = tl.c;
+    memset(c, 0, sizeof(tl.c));
+    c[0] = f->wt ? 1.0f : 0.0f;
+    c[2] = X.light ? 1.0f : 0.0f;
+    c[3] = X.fog ? 1.0f : 0.0f;
+    c[4] = (float)X.uvgen;
+    c[5] = (float)X.projmode;
+    c[6] = X.world_to_clip ? 1.0f : 0.0f;
+    c[7] = f->nrm ? 0.0f : 1.0f;  /* a carried normal is skinned already */
+    tl_cols43(c + 24, ge.world);
+    c[36] = 1.0f; c[37] = 1.0f;  /* uv scale/offset applied above */
+    memcpy(c + 40, X.posfog, 4 * sizeof(float));
+    tl_cols43(c + 44, ge.tgen);
+    if (X.uvgen == 2) {
+        uint32_t ls = D(GE_CMD_TEXSHADELS);
+        for (int e = 0; e < 2; e++) {
+            float L[3];
+            int li = e ? (int)((ls >> 8) & 3) : (int)(ls & 3);
+            for (int k = 0; k < 3; k++) L[k] = F(GE_CMD_LX0 + 3 * li + k);
+            normalize_or_001(L);
+            memcpy(c + 56 + 4 * e, L, sizeof(L));
+        }
+    }
+    if (f->wt)
+        for (int j = 0; j < 8; j++) tl_cols43(c + 64 + 12 * j, ge.bone + 12 * j);
+    if (X.light) {
+        c[160] = (float)X.from_amb; c[161] = (float)X.from_dif; c[162] = (float)X.from_spe;
+        c[163] = X.add_c1 ? 1.0f : X.set_c1 ? 2.0f : 0.0f;
+        tl_factor(c + 164, X.mat_amb);
+        tl_factor(c + 168, X.mat_dif);
+        tl_factor(c + 172, X.mat_spe);
+        tl_factor(c + 176, X.base_amb);
+        for (int i = 0; i < 3; i++) c[180 + i] = (float)X.emissive[i];
+        c[183] = X.spec_exp > 1e6f ? 1e6f : X.spec_exp;
+        for (int li = 0; li < 4; li++) {
+            const Light *l = &X.l[li];
+            float *o = c + 184 + 28 * li;
+            if (!l->on) continue;
+            o[0] = 1.0f; o[1] = (float)l->directional; o[2] = (float)l->spot; o[3] = l->powered ? 2.0f : l->specular ? 1.0f : 0.0f;
+            memcpy(o + 4, l->pos, 3 * sizeof(float));
+            memcpy(o + 8, l->att, 3 * sizeof(float));
+            o[11] = l->cutoff;
+            memcpy(o + 12, l->dir, 3 * sizeof(float));
+            o[15] = l->exp > 1e6f ? 1e6f : l->exp;
+            tl_factor(o + 16, l->amb);
+            tl_factor(o + 20, l->dif);
+            tl_factor(o + 24, l->spe);
+        }
+    }
+    memcpy(tl.m, X.m, sizeof(tl.m));
+    for (int i = 0; i < 3; i++) { tl.vp[i] = X.scale[i]; tl.vp[3 + i] = X.add[i]; }
+    tl.vp[6] = X.offx / 16.0f;
+    tl.vp[7] = X.offy / 16.0f;
+    int cull = CULL_OFF;
+    if ((D(GE_CMD_CULLFACEENABLE) & 1) && !R.clear) cull = (D(GE_CMD_CULL) & 1) ? CULL_CCW : CULL_CW;
+    /* CULL_CW: submit_tri swaps the corners and keeps what then turns clockwise: the counter-clockwise ones stay */
+    tl.cull = cull == CULL_CW ? 1 : cull == CULL_CCW ? 2 : 0;
+    GpuDraw gd;
+    gpu_setup(&gd);
+    uint64_t st0 = rt_frames_host_us();
+    rt_gpu_draw_tl(&gd, &tl, g_tlv, nv, g_tli, ni);
+    g_prof_submit += rt_frames_host_us() - st0;
+    ge_stats.tris_raster += ni / 3;
+    g_tl_draws++;
+    return 1;
 }
 
 static void ge_draw_prim_inner(uint32_t op);
@@ -2127,6 +2297,8 @@ static void ge_draw_prim_inner(uint32_t op) {
     if (trace_list < 0) { const char *e = getenv("RT_GE_TRACE_LIST"); trace_list = e ? atoi(e) : 0; }
     int tracing = trace_list && (int)ge_stats.lists == trace_list;
     if (tracing) ge_flush(FLUSH_TRACE);
+
+    if (tl_draw(&f, prim, count, vbase, ibase)) return;
 
     /* transform each referenced vertex once */
     grow((void **)&g_map, &g_mapcap, count, sizeof(int));
