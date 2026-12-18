@@ -160,14 +160,44 @@ void rt_ppc_swap(void **save_sp, void *load_sp);
  * thread's stack ("stackpoints") and a stack switched under it overflows that ("Overflowed stackpoints!"). Only one
  * of them runs at a time, as with fibers. */
 int rt_fiber_threads;
+/* Xenia: rounds a thread that handed over spins on its flag before it sleeps on its semaphore (--fiber-spin N,
+ * RT_FIBER_SPIN). The game's script coroutines yield back within microseconds, and a sleeping guest thread costs
+ * an emulated kernel wait plus a wake-up by the host's scheduler on every switch. Default 20000; 0: always the
+ * semaphore. */
+static unsigned g_fiber_spin;
+uint64_t rt_fiber_switches;  /* every switch, both kinds: rt_host_xsdk.inc reports it per frame */
 
-struct RtFiber { void *sp; uint8_t *stack; RtFiberProc proc; void *arg; int thr, dead; sem_t sem; };
+/* go: 0 nothing posted, 1 posted (the fiber may run), 2 asleep on sem (a post must also sem_post) */
+struct RtFiber { void *sp; uint8_t *stack; RtFiberProc proc; void *arg; int thr, dead; sem_t sem; int go; };
+
+static void fiber_post(RtFiber *f) {
+    if (!g_fiber_spin) { sem_post(&f->sem); return; }
+    if (__atomic_exchange_n(&f->go, 1, __ATOMIC_ACQ_REL) == 2) sem_post(&f->sem);
+}
+
+static void fiber_wait(RtFiber *f) {
+    if (!g_fiber_spin) { sem_wait(&f->sem); return; }
+    for (unsigned i = 0; i < g_fiber_spin; i++) {
+        if (__atomic_load_n(&f->go, __ATOMIC_RELAXED) == 1) {
+            int one = 1;
+            if (__atomic_compare_exchange_n(&f->go, &one, 0, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+        }
+        __asm__ volatile("" ::: "memory");
+    }
+    int zero = 0;
+    if (!__atomic_compare_exchange_n(&f->go, &zero, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&f->go, 0, __ATOMIC_RELEASE);  /* posted meanwhile */
+        return;
+    }
+    sem_wait(&f->sem);  /* the post that saw 2 has set go to 1 and posted */
+    __atomic_store_n(&f->go, 0, __ATOMIC_RELEASE);
+}
 
 static RtFiber *volatile g_starting;
 
 static void *fiber_thread(void *arg) {
     RtFiber *f = (RtFiber *)arg;
-    sem_wait(&f->sem);
+    fiber_wait(f);
     if (!f->dead) f->proc(f->arg);
     return NULL;  /* deleted before it ran, or its procedure ended */
 }
@@ -184,7 +214,9 @@ RtFiber *rt_fiber_init_main(void) {
     if (rt_fiber_threads) {
         f->thr = 1;
         sem_init(&f->sem, 0, 0);
-        printf("[fiber] host threads taking turns (Xenia), not stack switches\n");
+        const char *e = getenv("RT_FIBER_SPIN");
+        g_fiber_spin = e ? (unsigned)strtoul(e, NULL, 10) : 20000;  /* ping-pong 40x faster than the semaphore alone */
+        printf("[fiber] host threads taking turns (Xenia), not stack switches; spin %u\n", g_fiber_spin);
     }
     return f;
 }
@@ -219,9 +251,10 @@ RtFiber *rt_fiber_create(size_t stack_size, RtFiberProc proc, void *arg) {
 }
 
 void rt_fiber_switch(RtFiber *from, RtFiber *to) {
+    rt_fiber_switches++;
     if (from->thr) {
-        sem_post(&to->sem);
-        sem_wait(&from->sem);
+        fiber_post(to);
+        fiber_wait(from);
         if (from->dead) pthread_exit(NULL);  /* deleted while switched away: woken only to end */
         return;
     }
@@ -235,7 +268,7 @@ void rt_fiber_delete(RtFiber *f) {
         /* its thread waits on the semaphore: it wakes, sees it is dead and ends (one never started does too);
          * the struct stays, as the thread may still read it */
         f->dead = 1;
-        sem_post(&f->sem);
+        fiber_post(f);
         return;
     }
     free(f->stack);

@@ -73,7 +73,14 @@ int main(int argc, char **argv) {
         size_t got = fread(extra, 1, sizeof(extra) - 1, f);
         fclose(f);
         extra[got] = 0;
+        for (char *c = extra; *c; c++)  /* "# ..." to the end of the line is a comment */
+            if (*c == '#') while (*c && *c != '\n') *c++ = ' ';
         for (char *t = strtok(extra, " \t\r\n"); t && n < 63; t = strtok(NULL, " \t\r\n")) {
+            if (!strcmp(t, "--fiber-spin")) {  /* Xenia: spin before sleeping on a switch (rt_fiber.c) */
+                char *v = strtok(NULL, " \t\r\n");
+                if (v) { setenv("RT_FIBER_SPIN", v, 1); printf("[xenon] fiber spin %s\n", v); }
+                continue;
+            }
             /* the console's own switches, read here: --no-tl (transform on the CPU), --no-xf (one thread for it) */
             if (!strcmp(t, "--no-tl")) { setenv("RT_TL", "0", 1); printf("[xenon] hardware T&L off\n"); continue; }
             if (!strcmp(t, "--no-xf")) { setenv("RT_XF_THREADS", "0", 1); printf("[xenon] vertex threads off\n"); continue; }

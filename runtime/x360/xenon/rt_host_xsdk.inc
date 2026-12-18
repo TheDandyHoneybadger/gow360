@@ -257,6 +257,10 @@ static int host_present(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t
             printf("[host] ms per frame: %.2f display lists (geometry on the CPU + renderer), %.2f present, %.2f the rest "
                    "(game code, waits)\n", (rt_ge_total_us - ge0) / 1000.0 / fr, (g_present_us - pr0) / 1000.0 / fr,
                    (t - g_title_t) / 1000.0 / fr - (rt_ge_total_us - ge0) / 1000.0 / fr - (g_present_us - pr0) / 1000.0 / fr);
+            extern uint64_t rt_fiber_switches;  /* rt_fiber.c: PSP threads and the game's script coroutines */
+            static uint64_t sw0;
+            printf("[host] fiber switches per frame: %.0f\n", (rt_fiber_switches - sw0) / fr);
+            sw0 = rt_fiber_switches;
             ge0 = rt_ge_total_us;
             pr0 = g_present_us;
         }
