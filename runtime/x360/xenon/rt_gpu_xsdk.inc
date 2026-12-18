@@ -61,7 +61,10 @@ typedef struct {
     int dtex_ok;
     uint8_t *shadow;          /* memory as last loaded from or written back to: h * pitch bytes */
     uint64_t checked;         /* frame of the last comparison of memory with the shadow */
+    int npend;                /* rectangles where memory changed under it (transfers), not loaded into eDRAM yet */
+    int16_t pend[32][4];      /* x0, y0, x1, y1: loaded before anything draws to it, samples it or reads it back */
 } XgTarget;
+#define XG_PEND 32
 
 typedef struct {
     uint64_t key;
@@ -120,6 +123,7 @@ static struct {
     uint64_t us_load, us_wb, us_wait, us_draw, us_frame0;
     uint64_t wb_tx, wb_tex, wb_sync, wb_reload, wb_cpu, wb_target;  /* what asked for each write-back */
     uint64_t tl_draws, tl_verts, tl_tris, state_sets, state_kept, vc_regs, tl_batches;
+    uint64_t pend_dropped;    /* memory-change loads inside one already waiting: never drawn */
 } xg_st;
 
 /* the batch being gathered */
@@ -216,8 +220,10 @@ static int xg_tex_for_target(XgTarget *t, XsdkTexture *tex, int *ok, uint32_t fo
 }
 
 /* Target i's colour into its rtex, if something was drawn since the last time (no clears: eDRAM keeps it). */
+static void xg_pend_flush(int i);
 static int xg_resolve_color(int i) {
     XgTarget *t = &xg_t[i];
+    xg_pend_flush(i);  /* memory's newer rectangles into eDRAM first */
     if (!xg_tex_for_target(t, &t->rtex, &t->rtex_ok, XSDK_FORMAT_A8R8G8B8)) return 0;
     if (t->rgen == t->gen) return 1;
     if (!t->resident) return 0;  /* parking resolved it: this doesn't happen */
@@ -398,10 +404,52 @@ static void xg_load_rect(int i, int x0, int y0, int x1, int y1, int init_depth) 
     xg_st.us_load += xg_us() - t0;
 }
 
+/* Memory changed under target i (a transfer into it) in [x0, x1) x [y0, y1): loaded into eDRAM later, at once
+ * before the target is next drawn to, sampled, resolved, read back or compared with memory. A game that streams
+ * textures through VRAM inside a small target's rows writes the same rows many times a frame; each was a load (a
+ * conversion, a draw and all the GPU state set again) and now those inside one already waiting are dropped. Memory
+ * is read when the load happens, so it holds the last of the writes either way. */
+static void xg_pend(int i, int x0, int y0, int x1, int y1) {
+    XgTarget *t = &xg_t[i];
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > t->w) x1 = t->w;
+    if (y1 > t->h) y1 = t->h;
+    if (x1 <= x0 || y1 <= y0) return;
+    if (i == xg_bt || i == xg_bsrc) xg_flush_batch();  /* the draws gathered came before the write */
+    int n = 0;
+    for (int k = 0; k < t->npend; k++) {
+        const int16_t *p = t->pend[k];
+        if (p[0] <= x0 && p[1] <= y0 && p[2] >= x1 && p[3] >= y1) { xg_st.pend_dropped++; return; }
+    }
+    for (int k = 0; k < t->npend; k++) {  /* those inside the new one go */
+        const int16_t *p = t->pend[k];
+        if (p[0] >= x0 && p[1] >= y0 && p[2] <= x1 && p[3] <= y1) { xg_st.pend_dropped++; continue; }
+        if (n != k) memcpy(t->pend[n], p, sizeof(t->pend[0]));
+        n++;
+    }
+    t->npend = n;
+    if (t->npend == XG_PEND) xg_pend_flush(i);
+    int16_t *q = t->pend[t->npend++];
+    q[0] = (int16_t)x0; q[1] = (int16_t)y0; q[2] = (int16_t)x1; q[3] = (int16_t)y1;
+}
+
+static void xg_pend_flush(int i) {
+    XgTarget *t = &xg_t[i];
+    int n = t->npend;
+    if (!n) return;
+    t->npend = 0;
+    if (!t->resident) return;  /* out of eDRAM: comes back from memory, or was parked after these were loaded */
+    int16_t r[XG_PEND][4];
+    memcpy(r, t->pend, (size_t)n * sizeof(r[0]));
+    for (int k = 0; k < n; k++) xg_load_rect(i, r[k][0], r[k][1], r[k][2], r[k][3], 0);
+}
+
 /* What the CPU wrote into target i's memory since the shadow was taken goes into eDRAM; where the GPU had drawn
  * too, the CPU's pixels win (they came later, as far as anything here can tell). */
 static void xg_check_cpu(int i) {
     XgTarget *t = &xg_t[i];
+    xg_pend_flush(i);  /* the shadow up to date where transfers wrote */
     if (!t->shadow || (!t->resident && !t->parked) || t->checked == xg_frame + 1) return;
     t->checked = xg_frame + 1;
     const uint8_t *mem = rt_ptr(t->addr);
@@ -1042,6 +1090,8 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
                              d->sx2 + ox >= t->w - 1 && d->sy2 + oy >= t->uh - 1;
             if (!xg_make_resident(ti, full_clear)) return;
         }
+        xg_pend_flush(ti);
+        if (src >= 0) xg_pend_flush(src);
         memcpy(&xg_bd, d, sizeof(*d));
         xg_bt = ti;
         xg_box = ox;
@@ -1148,6 +1198,8 @@ void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, int slot, const uint32_t 
     if (!join) {
         xg_flush_batch();
         if (!t->resident && !xg_make_resident(ti, 0)) return;
+        xg_pend_flush(ti);
+        if (src >= 0) xg_pend_flush(src);
         memcpy(&xg_bd, d, sizeof(*d));
         memcpy(&xg_tl, tl, sizeof(*tl));
         xg_bt = ti;
@@ -1286,6 +1338,7 @@ static void xg_gpu_copy(void) {
     int ok = xg_make_resident(xg_tx.dst, 0);
     xg_bsrc = keep;
     if (!ok) return;
+    xg_pend_flush(xg_tx.dst);
     xg_set_target(xg_tx.dst);
     int x0 = xg_tx.dx, y0 = xg_tx.dy, x1 = x0 + xg_tx.w, y1 = y0 + xg_tx.h;
     float l = 2.0f * (x0 - 0.5f) / D->w - 1.0f, r = 2.0f * (x1 - 0.5f) / D->w - 1.0f;
@@ -1396,18 +1449,11 @@ static void xg_reload(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int 
         }
         if (!t->resident) continue;
         xg_st.load_reload++;
-        static unsigned logged;
-        if (logged < 16 && xg_frame > 600) {  /* past the intro: what keeps drawing memory into a target */
-            logged++;
-            printf("[gpu] reload %u (frame %llu): %08X/%u (%d,%d) %dx%d bpp %d into target %08X/%u %dx%d used %dx%d%s\n",
-                   logged, (unsigned long long)xg_frame, dst, dpitch, dx, dy, w, h, bpp, t->addr, t->pitch, t->w, t->h,
-                   t->uw, t->uh, dpitch == t->pitch && bpp == t->bpp ? "" : " (another layout)");
-        }
         if (dpitch == t->pitch && bpp == t->bpp && dst >= t->addr) {
             /* just the rectangle, over what eDRAM has: memory has the newest there, eDRAM everywhere else */
             uint32_t off = dst - t->addr;
             int ty = (int)(off / t->pitch) + dy, tx = (int)(off % t->pitch) / bpp + dx;
-            xg_load_rect(i, tx, ty, tx + w, ty + h, 0);
+            xg_pend(i, tx, ty, tx + w, ty + h);
         } else {
             /* another layout (a texture's pitch inside a framebuffer's rows): each of its rows touches part of a
              * target row; those runs, merged by row and then down equal runs, are loaded as rectangles */
@@ -1440,7 +1486,7 @@ static void xg_reload(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int 
                 if (run0[r] >= run1[r]) { r++; continue; }
                 int r2 = r + 1;
                 while (r2 <= rmax && run0[r2] == run0[r] && run1[r2] == run1[r]) r2++;
-                xg_load_rect(i, run0[r], r, run1[r], r2, 0);
+                xg_pend(i, run0[r], r, run1[r], r2);
                 r = r2;
             }
             (void)rows_hit;
@@ -1591,6 +1637,7 @@ void rt_gpu_report(void) {
            xg_st.load_px / 1e6, (unsigned long long)xg_st.parks, (unsigned long long)xg_st.restores,
            (unsigned long long)xg_st.new_targets, (unsigned long long)xg_st.stage_waits,
            (unsigned long long)xg_st.gpu_copies, (unsigned long long)xg_st.tx_targets);
+    printf("[gpu] memory-change loads dropped (inside one waiting to load): %llu\n", (unsigned long long)xg_st.pend_dropped);
     printf("[gpu] hardware T&L: %llu draws in %llu GPU draws, %llu triangles; state set %llu times, kept %llu; %llu "
            "constant registers sent; vertex memory %u of %u KB\n", (unsigned long long)xg_st.tl_draws,
            (unsigned long long)xg_st.tl_batches, (unsigned long long)xg_st.tl_tris, (unsigned long long)xg_st.state_sets,
