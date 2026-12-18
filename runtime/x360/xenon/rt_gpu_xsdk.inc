@@ -947,7 +947,11 @@ static void xg_flush_batch(void) {
             xg_arena_dhi = 0;
         }
         xsdk_gpu_invalidate(xg_ring_addr + xg_tl_ib, xg_tl_nidx * 4u);
-        xsdk_gpu_set_vertices(0, xg_arena_addr, XG_ARENA_BYTES);
+        /* the part in use, at most what the fetch constant's size field holds: 24 bits of dwords, so 64 MB is 0
+         * there. Xenia copies exactly that range of memory to the GPU before the draw: with the whole arena it copied
+         * nothing and the vertices came out as whatever its copy held (geometry blown up across the screen) */
+        uint32_t vbytes = xg_arena_used < 0xFFFFFFu * 4u ? xg_arena_used : 0xFFFFFFu * 4u;
+        xsdk_gpu_set_vertices(0, xg_arena_addr, vbytes);
         xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, xg_ring_addr + xg_tl_ib, xg_tl_nidx, true);
         xg_btl = 0;
         xg_st.tl_batches++;
