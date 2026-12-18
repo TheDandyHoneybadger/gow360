@@ -14,11 +14,13 @@
 
 #include "rt_ge_internal.h"
 #include "rt_gpu.h"
-#include "rt_frames.h"  /* rt_frames_host_us: the draw path's timings */
+#include "rt_frames.h"
+#include "rt_clock.h"  /* rt_prof_us: the draw path's timings, in the frames timed */
 
 /* Where the time of drawing goes (rt_ge_profile_report): host microseconds. */
 static uint64_t g_prof_prim, g_prof_xf, g_prof_tex, g_prof_submit, g_prof_n;
 static uint64_t g_tl_draws;  /* draws transformed on the GPU (tl_draw) */
+static uint64_t g_vmemo_hits, g_vmemo_full;  /* tl_content_hash: kept by address, hashed again */
 static uint64_t g_tl_hits, g_tl_misses, g_tl_resets, g_prof_dec;  /* tl_draw's vertex cache; decoding its misses */
 
 #ifdef _MSC_VER
@@ -1830,9 +1832,9 @@ static void gpu_setup(GpuDraw *d) {
             d->tex_h = R.th[0];
             d->levels = 1;
         } else {
-            uint64_t tt0 = rt_frames_host_us();
+            uint64_t tt0 = rt_prof_us();
             d->tex_key = gpu_texture(&d->levels);
-            g_prof_tex += rt_frames_host_us() - tt0;
+            RT_PROF_ADD(g_prof_tex, tt0);
         }
     }
 }
@@ -2124,21 +2126,28 @@ static int xf_parallel(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
 
 static uint64_t g_prof_setup, g_prof_gsetup, g_prof_nxsetup, g_prof_nrsetup;
 void rt_ge_profile_report(double frames) {
-    static uint64_t p0, x0, t0, s0, n0;
+    static uint64_t p0, x0, t0, s0, n0, lf0;
     if (frames < 1) frames = 1;
+    double counted = frames;  /* counts a frame: every frame; timings: the frames timed (rt_clock.h) */
+    frames = rt_prof_frames - lf0 ? (double)(rt_prof_frames - lf0) : 1;
+    lf0 = rt_prof_frames;
     printf("[ge] ms per frame: %.2f drawing commands (%.0f each), %.2f vertex decode+transform, %.2f textures "
            "(hash, decode, upload), %.2f triangles to the GPU renderer (rt_gpu_draw inside)\n",
-           (g_prof_prim - p0) / 1000.0 / frames, (g_prof_n - n0) / frames, (g_prof_xf - x0) / 1000.0 / frames,
+           (g_prof_prim - p0) / 1000.0 / frames, (g_prof_n - n0) / counted, (g_prof_xf - x0) / 1000.0 / frames,
            (g_prof_tex - t0) / 1000.0 / frames, (g_prof_submit - s0) / 1000.0 / frames);
     static uint64_t tl0;
     static uint64_t h0, m0, dc0;
     printf("[ge] %.0f draws a frame transformed on the GPU (hardware T&L); vertex cache: %.0f hits, %.0f decoded a frame "
-           "(%.2f ms), %llu resets\n", (g_tl_draws - tl0) / frames, (g_tl_hits - h0) / frames, (g_tl_misses - m0) / frames,
+           "(%.2f ms), %llu resets\n", (g_tl_draws - tl0) / counted, (g_tl_hits - h0) / counted, (g_tl_misses - m0) / counted,
            (g_prof_dec - dc0) / 1000.0 / frames, (unsigned long long)g_tl_resets);
     tl0 = g_tl_draws; h0 = g_tl_hits; m0 = g_tl_misses; dc0 = g_prof_dec;
+    static uint64_t vh0, vf0;
+    printf("[ge] vertex bytes hashed again a frame: %.0f, kept by address %.0f\n", (g_vmemo_full - vf0) / counted,
+           (g_vmemo_hits - vh0) / counted);
+    vh0 = g_vmemo_hits; vf0 = g_vmemo_full;
     static uint64_t su0, gs0, nx0, nr0;
     printf("[ge] setups a frame: %.0f transform, %.0f raster (%.2f ms); draw state for the GPU (gpu_setup) %.2f ms\n",
-           (g_prof_nxsetup - nx0) / frames, (g_prof_nrsetup - nr0) / frames, (g_prof_setup - su0) / 1000.0 / frames,
+           (g_prof_nxsetup - nx0) / counted, (g_prof_nrsetup - nr0) / counted, (g_prof_setup - su0) / 1000.0 / frames,
            (g_prof_gsetup - gs0) / 1000.0 / frames);
     su0 = g_prof_setup; gs0 = g_prof_gsetup; nx0 = g_prof_nxsetup; nr0 = g_prof_nrsetup;
     p0 = g_prof_prim; x0 = g_prof_xf; t0 = g_prof_tex; s0 = g_prof_submit; n0 = g_prof_n;
@@ -2169,6 +2178,41 @@ static void tl_cols43(float *o, const float *m) {  /* a 4x3 matrix as 3 columns 
 }
 static void tl_factor(float *o, const int *f) { for (int i = 0; i < 4; i++) o[i] = (float)f[i]; }
 
+/* The hash of a mesh's bytes, kept by address between draws: hashing every mesh at every draw was most of the
+ * vertex time in play (11 000 draws a frame). Taken again when the bytes at three places differ, a transfer wrote its
+ * pages, or it is 8 frames old; always for vertices inside the display list being run (sceGuGetMemory, written again
+ * each frame) and for small ones. A mesh the CPU changes in the middle only shows within 8 frames. RT_TL_MEMO=0: off. */
+static uint32_t g_draw_vaddr;  /* the draw's vertex address (ge_draw_prim_inner) */
+typedef struct { uint32_t addr, bytes, flip, stamp; uint64_t sample, chash; } VMemo;
+#define VMEMO 8192
+static VMemo g_vmemo[VMEMO];
+static uint64_t tl_content_hash(const uint8_t *p, size_t bytes, uint32_t addr) {
+    static int use = -1;
+    if (use < 0) { const char *ev = getenv("RT_TL_MEMO"); use = !(ev && atoi(ev) == 0); }
+    addr &= 0x0FFFFFFF;
+    uint32_t pc = ge_prim_pc & 0x0FFFFFFF, base = ge_list_base & 0x0FFFFFFF;
+    if (!use || bytes < 256 || (addr >= base && addr < pc)) { g_vmemo_full++; return hash_wide(p, bytes, 0x7E1); }
+    uint64_t smp[6];
+    memcpy(smp, p, 16);
+    memcpy(smp + 2, p + (bytes / 2 & ~(size_t)7), 16);
+    memcpy(smp + 4, p + bytes - 16, 16);
+    uint64_t sample = hash_bytes((const uint8_t *)smp, sizeof(smp), bytes);
+    VMemo *m = &g_vmemo[((addr >> 4) ^ (addr >> 17) ^ (uint32_t)bytes * 0x9E37u) & (VMEMO - 1)];
+    if (m->addr == addr && m->bytes == bytes && m->sample == sample && (uint32_t)g_flip - m->flip < 8 &&
+        !pages_written_since(addr, addr + (uint32_t)bytes, m->stamp)) {
+        g_vmemo_hits++;
+        return m->chash;
+    }
+    g_vmemo_full++;
+    m->addr = addr;
+    m->bytes = (uint32_t)bytes;
+    m->sample = sample;
+    m->flip = (uint32_t)g_flip;
+    m->stamp = g_write_stamp;
+    m->chash = hash_wide(p, bytes, 0x7E1);
+    return m->chash;
+}
+
 /* The vertices lo..hi decoded into GPU memory (cached); *slot their bone palette slot. 0: no room. */
 static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_t nv, uint32_t *first, int *slot) {
     const uint8_t *p = vbase + (size_t)lo * f->size;
@@ -2180,7 +2224,7 @@ static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
     static int use_cache = -1;
     if (use_cache < 0) { const char *ev = getenv("RT_TL_CACHE"); use_cache = !(ev && atoi(ev) == 0); }
     carry_resolve();  /* the key and the decode read the carried uv and normal */
-    uint64_t chash = hash_wide(p, bytes, 0x7E1);
+    uint64_t chash = tl_content_hash(p, bytes, g_draw_vaddr + lo * f->size);
     uint64_t key = chash * 0x9E3779B97F4A7C15ull ^ (uint64_t)D(GE_CMD_VERTEXTYPE) << 7 ^ (uint64_t)nv << 40;
     if (f->col < 4) key = hash_bytes((const uint8_t *)&mcol, 4, key);
     if (!X.readuv) key = hash_bytes((const uint8_t *)g_last_uv, sizeof(g_last_uv), key ^ 1);
@@ -2202,7 +2246,7 @@ static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
     TlEnt *e = &set[0];
     memset(e, 0, sizeof(*e));
     g_tl_misses++;
-    uint64_t d0 = rt_frames_host_us();
+    uint64_t d0 = rt_prof_us();
     uint32_t at;
     float *o = rt_gpu_tl_alloc(nv, &at);
     if (!o) {  /* GPU memory full: everything goes, decoded again as drawn */
@@ -2228,7 +2272,7 @@ static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
         for (int k = 0; k < 8; k++) o[16 + k] = w[k];
     }
     rt_gpu_tl_written(at, nv);
-    g_prof_dec += rt_frames_host_us() - d0;
+    RT_PROF_ADD(g_prof_dec, d0);
     e->key = key;
     e->chash = chash;
     e->first = at;
@@ -2265,8 +2309,8 @@ static int tl_draw(const VFmt *f, uint32_t prim, uint32_t count, const uint8_t *
     uint32_t nv = hi - lo + 1, first;
     int slot;
     ge_stats.verts_xformed += nv;
-    uint64_t xt0 = rt_frames_host_us();
-    if (!tl_vertices(f, vbase, lo, nv, &first, &slot)) { g_prof_xf += rt_frames_host_us() - xt0; return 0; }
+    uint64_t xt0 = rt_prof_us();
+    if (!tl_vertices(f, vbase, lo, nv, &first, &slot)) { RT_PROF_ADD(g_prof_xf, xt0); return 0; }
     /* what the next draw carries: the last vertex's, as the CPU path leaves it */
     if (X.readuv || f->nrm) {  /* decoded when something reads it (carry_resolve) */
         g_carry.pending = 1;
@@ -2294,7 +2338,7 @@ static int tl_draw(const VFmt *f, uint32_t prim, uint32_t count, const uint8_t *
         for (uint32_t i = 2; i < count; i++) { g_tli[ni++] = TLI(0); g_tli[ni++] = TLI(i - 1); g_tli[ni++] = TLI(i); }
     }
 #undef TLI
-    g_prof_xf += rt_frames_host_us() - xt0;
+    RT_PROF_ADD(g_prof_xf, xt0);
     if (!ni) return 1;
     /* the vertex stage's constants: 0-49 the draw's, 50-73 its bones */
     /* the constants: built again only when a command changed the state they come from (g_setup_gen); the texture
@@ -2373,7 +2417,15 @@ static int tl_draw(const VFmt *f, uint32_t prim, uint32_t count, const uint8_t *
      * the CPU, a frame), or the CLUT was loaded; otherwise the last draw's (96% of the draws in play) */
     static GpuDraw gd;
     static uint32_t gd_rgen, gd_stamp, gd_mem, gd_clut, gd_id, tl_b, tl_g, tl_combo;
-    uint64_t gs0 = rt_frames_host_us();
+    uint64_t gs0 = rt_prof_us();
+    /* a transfer (hundreds a frame in play, texture streaming) only counts when it wrote the texture's pages */
+    static uint32_t gd_nr, gd_r[8][2];
+    if (gd_id && gd_stamp != g_write_stamp && gd_rgen == g_raster_gen && gd_mem == g_mem_gen && gd_clut == g_clut_version &&
+        !gd.tex_target) {
+        uint32_t k = 0;
+        while (k < gd_nr && !pages_written_since(gd_r[k][0], gd_r[k][1], gd_stamp)) k++;
+        if (k == gd_nr) gd_stamp = g_write_stamp;
+    }
     if (!gd_id || gd_rgen != g_raster_gen || gd_stamp != g_write_stamp || gd_mem != g_mem_gen || gd_clut != g_clut_version) {
         gpu_setup(&gd);
         gd_rgen = g_raster_gen;
@@ -2381,14 +2433,25 @@ static int tl_draw(const VFmt *f, uint32_t prim, uint32_t count, const uint8_t *
         gd_mem = g_mem_gen;
         gd_clut = g_clut_version;
         gd_id++;
+        gd_nr = 0;
+        if (gd.textured && !gd.tex_target) {
+            int bits = tex_bits[R.tfmt];
+            for (int l = 0; l < gd.levels && l < 8; l++) {
+                uint32_t a = (D(GE_CMD_TEXADDR0 + l) & 0xFFFFF0) | ((D(GE_CMD_TEXBUFWIDTH0 + l) << 8) & 0x0F000000);
+                uint32_t pitch = (uint32_t)R.tbufw[l] * (uint32_t)bits / 8, rows = (uint32_t)((R.th[l] + 7) & ~7);
+                gd_r[gd_nr][0] = a;
+                gd_r[gd_nr][1] = a + pitch * rows;
+                gd_nr++;
+            }
+        }
     }
     /* one number for the constants and the draw state together: the renderer joins on it without comparing them */
     if (tl_b != build_id || tl_g != gd_id) { tl_b = build_id; tl_g = gd_id; tl_combo++; }
     tl.gen = tl_combo ? tl_combo : (tl_combo = 1);
-    uint64_t st0 = rt_frames_host_us();
-    g_prof_gsetup += st0 - gs0;
+    uint64_t st0 = rt_prof_us();
+    if (gs0) g_prof_gsetup += st0 - gs0;
     rt_gpu_draw_tl(&gd, &tl, slot, g_tli, ni);
-    g_prof_submit += rt_frames_host_us() - st0;
+    RT_PROF_ADD(g_prof_submit, st0);
     ge_stats.tris_raster += ni / 3;
     g_tl_draws++;
     return 1;
@@ -2396,9 +2459,9 @@ static int tl_draw(const VFmt *f, uint32_t prim, uint32_t count, const uint8_t *
 
 static void ge_draw_prim_inner(uint32_t op);
 void ge_draw_prim(uint32_t op) {
-    uint64_t t0 = rt_frames_host_us();
+    uint64_t t0 = rt_prof_us();
     ge_draw_prim_inner(op);
-    g_prof_prim += rt_frames_host_us() - t0;
+    RT_PROF_ADD(g_prof_prim, t0);
     g_prof_n++;
 }
 
@@ -2410,6 +2473,7 @@ static void ge_draw_prim_inner(uint32_t op) {
     if (D(GE_CMD_VERTEXTYPE) != f_vt) { f_vt = D(GE_CMD_VERTEXTYPE); vfmt_init(&f, f_vt); }
     uint32_t isize = f.idx ? 1u << (f.idx - 1) : 0;
     const uint8_t *vbase = rt_ptr(ge.vaddr), *ibase = f.idx ? rt_ptr(ge.iaddr) : NULL;
+    g_draw_vaddr = ge.vaddr;
     if (f.idx) ge.iaddr += count * isize;
     else ge.vaddr += count * f.size;
     if (rt_ge_skip_draw) return;
@@ -2420,7 +2484,7 @@ static void ge_draw_prim_inner(uint32_t op) {
      * rt_ge.c). They go together: setup_raster reads the transform's uvgen. push_state only
      * rewrites fields of g_cur that it recomputes for every draw anyway. */
     if (ge_setup_dirty) {
-        uint64_t s0 = rt_frames_host_us();
+        uint64_t s0 = rt_prof_us();
         if (ge_setup_dirty & GE_DIRTY_XFORM) {
             setup_transform(&f);
             g_setup_gen++;
@@ -2430,7 +2494,7 @@ static void ge_draw_prim_inner(uint32_t op) {
         g_raster_gen++;
         g_prof_nrsetup++;
         ge_setup_dirty = 0;
-        g_prof_setup += rt_frames_host_us() - s0;
+        RT_PROF_ADD(g_prof_setup, s0);
     } else {
         ge_stats.setups_reused++;
     }
@@ -2459,14 +2523,14 @@ static void ge_draw_prim_inner(uint32_t op) {
     }
     grow((void **)&g_vtx, &g_vcap, hi - lo + 1, sizeof(Vtx));
     ge_stats.verts_xformed += hi - lo + 1;
-    uint64_t xt0 = rt_frames_host_us();
+    uint64_t xt0 = rt_prof_us();
     if (!xf_parallel(&f, vbase, lo, hi, g_vtx))
         for (uint32_t i = lo; i <= hi; i++) {
             RawV r;
             decode_vertex(&f, vbase + (size_t)i * f.size, &r);
             transform_vertex(&f, &r, &g_vtx[i - lo]);
         }
-    g_prof_xf += rt_frames_host_us() - xt0;
+    RT_PROF_ADD(g_prof_xf, xt0);
 #define V(i) (&g_vtx[g_map[i] - (int)lo])
 
     /* screen box and texture-coordinate range of the draw, for the hazard check */
@@ -2521,7 +2585,7 @@ static void ge_draw_prim_inner(uint32_t op) {
     int cull = CULL_OFF;
     if ((D(GE_CMD_CULLFACEENABLE) & 1) && !R.clear) cull = (D(GE_CMD_CULL) & 1) ? CULL_CCW : CULL_CW;
     uint64_t px_before = ge_stats.px_shaded;
-    uint64_t st0 = rt_frames_host_us();
+    uint64_t st0 = rt_prof_us();
     switch (prim) {
     case 0: for (uint32_t i = 0; i < count; i++) submit_point(V(i)); break;
     case 1: for (uint32_t i = 0; i + 1 < count; i += 2) submit_line(V(i), V(i + 1)); break;
@@ -2542,7 +2606,7 @@ static void ge_draw_prim_inner(uint32_t op) {
         gd.pixel_mapped = g_pm && gd.textured && gd.through;
         rt_gpu_draw(&gd, g_gv, (uint32_t)g_ngv);
     }
-    g_prof_submit += rt_frames_host_us() - st0;
+    RT_PROF_ADD(g_prof_submit, st0);
     if (tracing) {
         ge_flush(FLUSH_TRACE);
         printf("[ge-trace] prim %u x%-5u vtype %06X fb %06X/%u fmt %u scissor %u,%u-%u,%u %s%s%s%s tex %u %ux%u @%06X -> %llu px\n",

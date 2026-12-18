@@ -98,6 +98,12 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (!strcmp(t, "--gpu-show-memory")) { setenv("RT_GPU_SHOW_MEM", "1", 1); printf("[xenon] GPU frames shown from memory\n"); continue; }
+            if (!strcmp(t, "--no-tl-memo")) { setenv("RT_TL_MEMO", "0", 1); printf("[xenon] mesh hashes not kept by address\n"); continue; }
+            if (!strcmp(t, "--prof-every")) {  /* --prof-every N: the draw path timed in one frame of N (rt_clock.h) */
+                char *v = strtok(NULL, " \t\r\n");
+                if (v) { setenv("RT_PROF_EVERY", v, 1); printf("[xenon] timings in one frame of %s\n", v); }
+                continue;
+            }
             if (!strcmp(t, "--no-tl-cache")) { setenv("RT_TL_CACHE", "0", 1); printf("[xenon] T&L vertex cache off\n"); continue; }
             all[n++] = t;
             printf("[xenon] extra argument: %s\n", t);

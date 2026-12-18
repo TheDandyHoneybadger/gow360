@@ -187,7 +187,7 @@ static uint32_t xg_ring_take(uint32_t bytes) {
     return pos;
 }
 
-static uint64_t xg_us(void) { return rt_clock_us(); }
+static uint64_t xg_us(void) { return rt_prof_us(); }  /* 0 in the frames not timed (rt_clock.h) */
 
 static inline void xg_put(volatile uint32_t *d, float f) {
     uint32_t u;
@@ -281,7 +281,7 @@ static void xg_write_back(int i) {
     t->dirty = 0;
     t->stencil_used = 0;
     xg_st.writebacks++;
-    xg_st.us_wb += xg_us() - t0;
+    RT_PROF_ADD(xg_st.us_wb, t0);
 }
 
 /* Draws [x0, x1) x [y0, y1) of what PSP memory holds for target i into its eDRAM colour (depth untouched). */
@@ -306,7 +306,7 @@ static void xg_load_rect(int i, int x0, int y0, int x1, int y1, int init_depth) 
         if (xg_stage_fence[xg_stage_ix] && !xsdk_gpu_fence_done(xg_stage_fence[xg_stage_ix])) {
             uint64_t w0 = xg_us();
             xsdk_gpu_wait(xg_stage_fence[xg_stage_ix], XG_WAIT_MS);
-            xg_st.us_wait += xg_us() - w0;
+            RT_PROF_ADD(xg_st.us_wait, w0);
             xg_st.stage_waits++;
         }
     }
@@ -401,7 +401,7 @@ static void xg_load_rect(int i, int x0, int y0, int x1, int y1, int init_depth) 
         }
     }
     xg_st.loads++;
-    xg_st.us_load += xg_us() - t0;
+    RT_PROF_ADD(xg_st.us_load, t0);
 }
 
 /* Memory changed under target i (a transfer into it) in [x0, x1) x [y0, y1): loaded into eDRAM later, at once
@@ -1122,7 +1122,7 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
     t->last = xg_frame;
     xg_st.draws++;
     xg_st.verts += n;
-    xg_st.us_draw += xg_us() - t0;
+    RT_PROF_ADD(xg_st.us_draw, t0);
 }
 
 int rt_gpu_tl_supported(void) { return xg_active && xg_tl_ok; }
@@ -1239,7 +1239,7 @@ void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, int slot, const uint32_t 
     xg_st.draws++;
     xg_st.tl_draws++;
     xg_st.tl_tris += nidx / 3;
-    xg_st.us_draw += xg_us() - t0;
+    RT_PROF_ADD(xg_st.us_draw, t0);
 }
 
 /* ---- memory shared with the CPU ----------------------------------------------------------------------- */
@@ -1630,8 +1630,9 @@ void rt_gpu_debug_compare_texture(uint32_t addr, uint32_t pitch, int bpp, int fm
 
 void rt_gpu_report(void) {
     if (!xg_active) return;
-    static uint64_t last_frame, last_load, last_wb, last_wait, last_draw;
-    uint64_t fr = xg_frame - last_frame ? xg_frame - last_frame : 1;
+    static uint64_t last_load, last_wb, last_wait, last_draw, last_timed;
+    uint64_t fr = rt_prof_frames - last_timed ? rt_prof_frames - last_timed : 1;  /* timings: the frames timed */
+    last_timed = rt_prof_frames;
     printf("[gpu] ms per frame: %.2f in rt_gpu_draw (loads, write-backs inside), %.2f loads, %.2f write-backs, "
            "%.2f waiting for staging\n",
            (xg_st.us_draw - last_draw) / 1000.0 / fr, (xg_st.us_load - last_load) / 1000.0 / fr,
@@ -1639,7 +1640,7 @@ void rt_gpu_report(void) {
     printf("[gpu] write-backs for: %llu transfers, %llu textures, %llu CPU reads, %llu reloads, %llu CPU writes, %llu targets\n",
            (unsigned long long)xg_st.wb_tx, (unsigned long long)xg_st.wb_tex, (unsigned long long)xg_st.wb_sync,
            (unsigned long long)xg_st.wb_reload, (unsigned long long)xg_st.wb_cpu, (unsigned long long)xg_st.wb_target);
-    last_frame = xg_frame; last_load = xg_st.us_load; last_wb = xg_st.us_wb; last_wait = xg_st.us_wait; last_draw = xg_st.us_draw;
+    last_load = xg_st.us_load; last_wb = xg_st.us_wb; last_wait = xg_st.us_wait; last_draw = xg_st.us_draw;
     printf("[gpu] loads: %llu new, %llu format changes, %llu memory changes, %.1f Mpixels; %llu parked, %llu restored, "
            "%llu new targets, %llu staging waits; %llu transfers on the GPU (%llu into new targets)\n",
            (unsigned long long)xg_st.load_new, (unsigned long long)xg_st.load_fmt, (unsigned long long)xg_st.load_reload,

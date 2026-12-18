@@ -108,8 +108,10 @@ static struct { uint32_t pc, op, to; } g_hist[64];
 static unsigned g_nhist;
 static void hist(uint32_t pc, uint32_t op, uint32_t to) { unsigned i = g_nhist++ & 63; g_hist[i].pc = pc; g_hist[i].op = op; g_hist[i].to = to; }
 
+uint32_t ge_list_base, ge_prim_pc;
 static void run_list(uint32_t list, uint32_t stall) {
     uint32_t pc = list & 0x0FFFFFFFu, stack[32], stack_off[32], prev = 0;
+    ge_list_base = pc;
     g_nhist = 0;
     int sp = 0;
     stall &= 0x0FFFFFFFu;
@@ -140,7 +142,7 @@ static void run_list(uint32_t list, uint32_t stall) {
         case GE_CMD_OFFSETADDR: ge.offset = data << 8; hist(pc, op, ge.offset); break;
         case GE_CMD_VADDR: ge.vaddr = ge_rel(data); break;
         case GE_CMD_IADDR: ge.iaddr = ge_rel(data); break;
-        case GE_CMD_PRIM: note_prim(op); ge_draw_prim(op); break;
+        case GE_CMD_PRIM: note_prim(op); ge_prim_pc = pc; ge_draw_prim(op); break;
         case GE_CMD_BEZIER: case GE_CMD_SPLINE: ge_stats.patches++; break;
         case GE_CMD_BOUNDINGBOX: ge.bbox_false = ge_bbox(op) == 0; break;
         case GE_CMD_LOADCLUT: load_clut(op); break;

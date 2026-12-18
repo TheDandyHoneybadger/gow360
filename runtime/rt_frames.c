@@ -64,6 +64,23 @@ static uint64_t host_us(void) {
 uint64_t rt_perf_us[RT_PERF_PARTS];
 uint64_t rt_frames_host_us(void) { return host_us(); }
 
+int rt_prof_live = 1;
+uint64_t rt_prof_frames = 1;  /* the frames timed: the first one counts */
+void rt_prof_next_frame(void) {
+    static unsigned every, n;
+    if (!every) {
+        const char *e = getenv("RT_PROF_EVERY");
+#if defined(__XSDK__)
+        every = e && atoi(e) > 0 ? (unsigned)atoi(e) : 8;
+#else
+        every = e && atoi(e) > 0 ? (unsigned)atoi(e) : 1;
+#endif
+    }
+    n = (n + 1) % every;
+    rt_prof_live = n == 0;
+    if (rt_prof_live) rt_prof_frames++;
+}
+
 /* PSP framebuffer formats: 0 = 565, 1 = 5551, 2 = 4444, 3 = 8888 (red in the low bits) */
 static void to_rgb(uint8_t *out, uint32_t addr, uint32_t stride, uint32_t format) {
     for (int y = 0; y < DISP_H; y++) {

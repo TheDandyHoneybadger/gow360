@@ -41,6 +41,8 @@ precisa da sua própria ISO (UCUS98653 ou UCUS98737).
 | `--no-tl` | transformação de vértices na CPU (sem T&L por hardware) |
 | `--no-tl-join` | não junta draws com a paleta de ossos |
 | `--no-tl-cache` | sem cache de vértices na GPU |
+| `--no-tl-memo` | refaz o hash de todas as malhas a cada draw (se aparecer geometria errada ou atrasada) |
+| `--prof-every N` | mede os tempos do log em 1 de cada N frames (padrão 8; 1 = todo frame, mais lento) |
 | `--no-xf` | transformação na CPU numa thread só |
 | `--mute` | sem áudio |
 | `--ge-hwthread N` | a thread de hardware do Xenon (0-5) onde rodam as listas de desenho (padrão 2: o núcleo 1; o jogo fica no núcleo 0) |

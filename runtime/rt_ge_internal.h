@@ -79,6 +79,7 @@ uint32_t ge_rel(uint32_t data);
 
 /* rt_gesoft.c */
 void ge_draw_prim(uint32_t op);
+extern uint32_t ge_list_base, ge_prim_pc;  /* the list being run, and its PRIM being drawn (rt_ge.c) */
 int ge_bbox(uint32_t op);
 void ge_block_transfer(uint32_t op);
 void ge_flush(int why);       /* draws everything queued */

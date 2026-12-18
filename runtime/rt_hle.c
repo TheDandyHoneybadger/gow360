@@ -8,6 +8,7 @@
 #include <time.h>
 
 #include "rt_frames.h"
+#include "rt_clock.h"
 #include "rt_ge.h"
 #include "rt_host.h"
 #include "rt_kernel.h"
@@ -109,6 +110,7 @@ static int flip(uint64_t frame, uint64_t now, uint32_t addr, uint32_t stride, ui
     int closed = rt_host_present(frame, addr, stride, format);
     rt_frames_after_present(frame, addr, stride, format);
     ge_memory_changed();  /* the CPU may change textures before the next frame */
+    rt_prof_next_frame();  /* between frames, on the thread that draws: whether the next one is timed */
     return closed;
 }
 static void hle_DisplaySetFrameBuf(RtCtx *c) {

@@ -178,6 +178,8 @@ if [ ! -f "$OUT/gow360_args.txt" ]; then
 #--no-tl
 #--no-tl-join
 #--no-tl-cache
+#--no-tl-memo
+#--prof-every 1
 #--no-xf
 #--mute
 EOF

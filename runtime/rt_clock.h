@@ -24,4 +24,20 @@ static inline uint64_t rt_clock_us(void) {
     return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
 #endif
 }
+
+/* The draw path's timings (the per-frame logs): taken in one frame of rt_prof_every (8 on the Xbox 360, RT_PROF_EVERY),
+ * the others untimed. A draw read the clock about 10 times, 100 000 reads a frame in play, each one a call out of the
+ * emulator's code under Xenia. rt_prof_live flips between frames (rt_prof_next_frame, at the flip, on the thread that
+ * draws), never inside a draw. Reports divide timings by the frames timed (rt_prof_frames). */
+extern int rt_prof_live;
+extern uint64_t rt_prof_frames;
+void rt_prof_next_frame(void);
+#if defined(__XSDK__)
+#define RT_PROF_NOW() rt_clock_us()
+#else
+uint64_t rt_frames_host_us(void);
+#define RT_PROF_NOW() rt_frames_host_us()
+#endif
+static inline uint64_t rt_prof_us(void) { return rt_prof_live ? RT_PROF_NOW() : 0; }
+#define RT_PROF_ADD(acc, t0) do { uint64_t t0_ = (t0); if (t0_) (acc) += RT_PROF_NOW() - t0_; } while (0)
 #endif
