@@ -1,4 +1,6 @@
-# Port para Xbox 360 (branch `xbox360`)
+# Port para Xbox 360
+
+O jeito mais simples de compilar é o `xbox360-build/gow360.bat` (Windows + WSL): ver `xbox360-build/LEIA-ME.md`.
 
 God of War: Chains of Olympus / Ghost of Sparta recompilados rodando como `.xex` nativo no
 Xbox 360 com RGH/JTAG. O recompilador é o mesmo do PC; muda só o runtime.
@@ -40,7 +42,7 @@ Dois SDKs são suportados pelo mesmo código:
 - **Shaders** compilados para microcódigo Xenos pelo xost do xsdk.
 - Tudo compila contra os headers reais do xsdk com `-mcpu=cell -mpowerpc64`.
 
-Ainda não rodou em console nem no Xenia.
+Roda no Xenia (ver `xbox360-build/LEIA-ME.md`); ainda não rodou em console.
 
 ## Build com xsdk
 
@@ -68,9 +70,8 @@ clone dentro do WSL.
 ### 3. O projeto do Xbox 360
 
 ```
-git checkout xbox360
 python3 tools/make_x360_project.py --game coo     # ou --game gos
-sh build/xenon/UCUS98653/build.sh                  # UCUS98737 para o GoS
+sh build/xenon/UCUS98653/build.sh rapido           # UCUS98737 para o GoS; perfil: padrao, rapido ou lto
 ```
 
 Sai `build/xenon/<ID>/deploy/`, com `gow360.xex` e `image.bin`.
@@ -117,8 +118,7 @@ Abra `build/x360/<ID>/gow360.sln` no VS2010 com o XDK, **Release | Xbox 360**. S
 ## Limitações
 
 - Sem vídeos (cutscenes em H.264).
-- Só o renderer de software. Um backend de GPU do Xenos no lugar do `rt_gpu` é o próximo ganho
-  de performance.
+- Renderizador na GPU Xenos (`rt_gpu_xsdk.inc`) e T&L por hardware; `--renderer soft` volta ao de software.
 - xsdk: console RGH/JTAG (o `.xex` não é assinado).
 
 ## Arquivos

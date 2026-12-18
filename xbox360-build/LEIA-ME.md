@@ -6,17 +6,29 @@ precisa da sua própria ISO (UCUS98653 ou UCUS98737).
 
 ## O que tem aqui
 
-- A branch principal é o gow-psp-recomp com os commits `xbox360:` por cima (runtime big-endian, host Xbox 360,
+- O repositório é o gow-psp-recomp com os commits `xbox360:` por cima (runtime big-endian, host Xbox 360,
   renderizador na GPU Xenos, T&L por hardware, áudio, fibers).
-- `xbox360-build/gow360.bat` + `gow360_build.sh`: fazem tudo no Windows (via WSL/Debian): toolchain do xsdk, glslang,
-  libxsdk, aplicação dos patches, recompilação e o `.xex` em `saida_xbox360\<ID>`.
-- `xbox360-build/patches/`: os mesmos commits em forma de patch, que o script aplica sobre o repositório original.
+- `xbox360-build/gow360.bat` + `gow360_build.sh`: fazem tudo no Windows (via WSL): toolchain do xsdk, glslang,
+  libxsdk, recompilação do jogo e o `.xex` em `saida_xbox360\<ID>`. O código vem do próprio repositório onde esta
+  pasta está (só o que está commitado), espelhado em `~/gow-psp-recomp` no disco do Linux, que compila bem mais
+  rápido que `/mnt/c`. Não há mais patches para manter em dia.
 
 ## Como compilar
 
 1. Coloque a ISO ao lado do `gow360.bat` (ou arraste-a sobre ele).
-2. Rode o `gow360.bat`. Na primeira vez ele instala o WSL/Debian e compila o toolchain (demora).
-3. O resultado sai em `xbox360-build\saida_xbox360\UCUS98653\` (o `.xex`, o `image.bin` e a ISO).
+2. Escolha o perfil (ou passe como segundo argumento: `gow360.bat jogo.iso rapido`):
+
+   | Perfil | O que muda |
+   |---|---|
+   | `padrao` | `-O2` em tudo: o build de sempre |
+   | `rapido` | `-O3` no runtime e nos decodificadores (renderizador, vértices, áudio); o jogo fica em `-O2` |
+   | `lto` | `rapido` + otimização no link (inlining entre arquivos); compila mais devagar e usa mais RAM |
+
+   Cada perfil tem sua pasta de build (`build-<perfil>`): trocar de perfil e voltar não recompila nada.
+3. Na primeira vez ele instala o WSL/Debian e compila o toolchain (demora). Depois, só recompila o que mudou; o
+   jogo (MIPS → C) só é recompilado quando o recompilador, a análise do Ghidra ou o EBOOT mudam.
+4. O resultado sai em `xbox360-build\saida_xbox360\UCUS98653\`: `gow360.xex` (o último build),
+   `gow360_<perfil>.xex` (para comparar perfis), `image.bin`, a ISO e um `gow360_args.txt` de modelo.
 
 ## Opções de teste (`gow360_args.txt` ao lado do .xex)
 
@@ -28,10 +40,29 @@ precisa da sua própria ISO (UCUS98653 ou UCUS98737).
 | `--no-tl-cache` | sem cache de vértices na GPU |
 | `--no-xf` | transformação na CPU numa thread só |
 | `--mute` | sem áudio |
+| `--fiber-spin N` | Xenia: voltas de espera ativa numa troca de thread antes de dormir no semáforo (padrão 20000; `0` = o comportamento antigo) |
+
+No `gow360_args.txt`, `#` começa um comentário.
 
 O log vai para `gow360.log` ao lado do .xex (ou `cache:\gow360.log` no Xenia).
 
+## Desempenho
+
+A cada 5 s o log mostra o FPS e onde vai o tempo de cada frame (números de exemplo):
+
+```
+[host] 28.7 fps (frame 1234)
+[host] ms per frame: 9.10 display lists (geometry on the CPU + renderer), 2.30 present, 23.40 the rest (game code, waits)
+[host] fiber switches per frame: 850
+```
+
+- **display lists** alto: geometria e renderizador (teste `--no-tl`, `--no-tl-join`, `--no-tl-cache`).
+- **the rest** alto: código do jogo ou trocas de thread. No Xenia, as fibers são threads do host que se revezam,
+  e cada troca custava um semáforo emulado; com `--fiber-spin` (ligado por padrão) uma troca de ida e volta fica
+  ~40x mais barata. Compare com `--fiber-spin 0` olhando o "fiber switches per frame".
+- O Xenia não mede o console: o desempenho final tem que ser visto num Xbox 360 de verdade.
+
 ## Estado
 
-Roda no Xenia: intro a 60 FPS, menu a ~50 FPS com T&L por hardware. Há erros de desenho com o T&L ainda sendo
-isolados (ver opções acima). Ainda não testado em console real.
+Roda no Xenia: intro a 60 FPS, menu a ~50 FPS com T&L por hardware; no jogo, abaixo de 30 FPS. Há erros de
+desenho com o T&L ainda sendo isolados (ver opções acima). Ainda não testado em console real.

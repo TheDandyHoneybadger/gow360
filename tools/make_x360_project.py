@@ -91,9 +91,35 @@ def fetch_pinned(name: str, dst: Path) -> None:
         print(f"  baixado {name.lower()}: {fname}")
 
 
-def copy_at3(src: Path, dst: Path) -> list[Path]:
+def write_if_changed(p: Path, data: bytes) -> None:
+    """Writes p only when its bytes change, so an incremental build recompiles only what changed."""
+    if p.exists() and p.read_bytes() == data:
+        return
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+
+
+def sync_tree(src: Path, dst: Path) -> None:
+    """dst becomes a copy of src; files already the same are left alone (their times too)."""
+    want = {f.relative_to(src) for f in src.rglob("*") if f.is_file()}
     if dst.exists():
-        shutil.rmtree(dst)
+        for f in [f for f in dst.rglob("*") if f.is_file()]:
+            if f.relative_to(dst) not in want:
+                f.unlink()
+    for rel in want:
+        write_if_changed(dst / rel, (src / rel).read_bytes())
+
+
+def copy_at3(src: Path, dst: Path) -> list[Path]:
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp) / "at3"
+        _copy_at3(src, t)
+        sync_tree(t, dst)
+    return sorted(dst.glob("*.cpp"))
+
+
+def _copy_at3(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst)
     shutil.copy2(ROOT / "runtime" / "x360" / "at3" / "intreadwrite.h", dst / "intreadwrite.h")
     # compat.h's big-endian-to-native swap is fixed to a little-endian host (ATRAC3 descrambling)
@@ -104,12 +130,18 @@ def copy_at3(src: Path, dst: Path) -> list[Path]:
         s = s.replace(old, "#if defined(_XBOX) || (defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)\n"
                            "#define av_be2ne32(x) (x)\n#else\n" + old + "\n#endif")
         c.write_text(s, encoding="latin-1")
-    return sorted(dst.glob("*.cpp"))
 
 
 def copy_kirk(src: Path, dst: Path) -> list[Path]:
-    if dst.exists():
-        shutil.rmtree(dst)
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp) / "kirk"
+        _copy_kirk(src, t)
+        sync_tree(t, dst)
+    return sorted(dst.glob("*.c"))
+
+
+def _copy_kirk(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst)
     p = dst / "amctrl.c"
     s = p.read_text(encoding="latin-1")
@@ -120,7 +152,6 @@ def copy_kirk(src: Path, dst: Path) -> list[Path]:
     first_fn = s.index("static int do_kirk4")
     s = s[:first_fn] + KIRK_LE + "\n" + s[first_fn:]
     p.write_text(s, encoding="latin-1")
-    return sorted(dst.glob("*.c"))
 
 
 def item_group(files: list[Path], base: Path) -> str:
@@ -190,37 +221,59 @@ target_include_directories(gow360 PRIVATE "${{RT}}" "${{RT}}/x360/include" "${{G
 # as the PC build: no strict aliasing, no fused multiply-add (the PSP rounds each step), and
 # no warnings from the generated code or the decoders
 target_compile_options(gow360 PRIVATE -O2 -fno-strict-aliasing -ffp-contract=off -w)
+# Build profiles (-DGOW360_PERFIL=..., build.sh's first argument), each in its own build folder:
+#   padrao  -O2 everywhere (the build as it always was)
+#   rapido  -O3 for the runtime and the decoders (renderer, vertex work, audio); the game's code
+#           stays -O2: it is far bigger than the Xenon's 32 KB instruction cache, and -O3 grows it
+#   lto     rapido + link-time optimization (inlines across files; needs a few GB of RAM to link)
+set(GOW360_PERFIL "padrao" CACHE STRING "padrao, rapido or lto")
+set_property(CACHE GOW360_PERFIL PROPERTY STRINGS padrao rapido lto)
+if(GOW360_PERFIL STREQUAL "rapido" OR GOW360_PERFIL STREQUAL "lto")
+	set_source_files_properties(${{RT_SOURCES}} "${{RT}}/rt_at3dec.cpp" "${{RT}}/x360/xenon/rt_xenon_main.c"
+		${{AT3_SOURCES}} PROPERTIES COMPILE_OPTIONS "-O3")
+elseif(NOT GOW360_PERFIL STREQUAL "padrao")
+	message(FATAL_ERROR "GOW360_PERFIL: ${{GOW360_PERFIL}} (padrao, rapido or lto)")
+endif()
+if(GOW360_PERFIL STREQUAL "lto")
+	target_compile_options(gow360 PRIVATE -flto=auto -fno-fat-lto-objects)
+	target_link_options(gow360 PRIVATE -flto=auto -O2 -fno-strict-aliasing -ffp-contract=off -w)
+endif()
+message(STATUS "gow360: perfil ${{GOW360_PERFIL}}")
 # blit.vert/blit.frag, ge.vert/ge.frag -> gow360_shaders.h (Xenos microcode, compiled by xost at build time)
 xsdk_add_shaders(gow360 "${{RT}}/x360/xenon/blit.vert" "${{RT}}/x360/xenon/blit.frag"
                  "${{RT}}/x360/xenon/ge.vert" "${{RT}}/x360/xenon/ge.frag" "${{RT}}/x360/xenon/ge_tl.vert" "${{RT}}/x360/xenon/stencil.frag"
                  "${{RT}}/x360/xenon/restore.frag")
 xsdk_add_xex(gow360 TITLE_ID {TITLE_IDS.get(gid, "0x474F5730")} NAME "{TITLE_NAMES.get(gid, "God of War")}" VERSION 1.0.0.0)
 """
-    (out / "CMakeLists.txt").write_text(cm, encoding="utf-8")
-    (out / "build.sh").write_text(
+    write_if_changed(out / "CMakeLists.txt", cm.encode("utf-8"))
+    write_if_changed(out / "build.sh", (
         "#!/bin/sh\n"
-        "# Builds gow360.xex with xsdk (XSDK: where xsdk is, default ~/xsdk; XSDK_GCC: its toolchain, default ~/xsdk-gcc)\n"
+        "# Builds gow360.xex with xsdk: sh build.sh [padrao|rapido|lto] (default padrao)\n"
+        "# XSDK: where xsdk is (default ~/xsdk); XSDK_GCC: its toolchain (default ~/xsdk-gcc)\n"
         "set -e\n"
         "cd \"$(dirname \"$0\")\"\n"
+        "PERFIL=${1:-padrao}\n"
+        "case \"$PERFIL\" in padrao|rapido|lto) ;; *) echo \"perfil desconhecido: $PERFIL (padrao, rapido, lto)\" >&2; exit 1 ;; esac\n"
         "XSDK=${XSDK:-$HOME/xsdk}\n"
-        "cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=\"$XSDK/cmake/xsdk.cmake\" -DCMAKE_BUILD_TYPE=Release \\\n"
-        "  -DXSDK_TOOLCHAIN=\"${XSDK_GCC:-$HOME/xsdk-gcc}\"\n"
-        "cmake --build build\n"
-        "cp build/gow360.xex deploy/gow360.xex\n"
-        "echo \"pronto: deploy/ (gow360.xex + image.bin; junte a ISO)\"\n", encoding="utf-8")
+        "B=build-$PERFIL  # one folder per profile: switching back rebuilds nothing\n"
+        "cmake -S . -B \"$B\" -G Ninja -DCMAKE_TOOLCHAIN_FILE=\"$XSDK/cmake/xsdk.cmake\" -DCMAKE_BUILD_TYPE=Release \\\n"
+        "  -DXSDK_TOOLCHAIN=\"${XSDK_GCC:-$HOME/xsdk-gcc}\" -DGOW360_PERFIL=\"$PERFIL\"\n"
+        "cmake --build \"$B\"\n"
+        "cp \"$B/gow360.xex\" deploy/gow360.xex\n"
+        "cp \"$B/gow360.xex\" \"deploy/gow360_$PERFIL.xex\"\n"
+        "echo \"pronto ($PERFIL): deploy/gow360.xex (e gow360_$PERFIL.xex); junte a ISO\"\n").encode("utf-8"))
     (out / "build.sh").chmod(0o755)
     deploy = out / "deploy"
     deploy.mkdir(exist_ok=True)
-    shutil.copy2(gen / "image.bin", deploy / "image.bin")
-    (deploy / "LEIA-ME.txt").write_text(
+    write_if_changed(deploy / "image.bin", (gen / "image.bin").read_bytes())
+    write_if_changed(deploy / "LEIA-ME.txt", (
         "Copie esta pasta inteira para o HDD do Xbox 360 (ex.: Hdd1:\\Games\\GoW360\\) e junte:\n"
         f"  {gid}.iso  <- a ISO do seu UMD (ou game.iso)\n"
-        "gow360.xex entra aqui sozinho pelo build.sh.\n"
+        "gow360.xex entra aqui sozinho pelo build.sh (gow360_<perfil>.xex: o mesmo, com o nome do perfil).\n"
         "Saves: ms0\\PSP\\SAVEDATA (criada sozinha). Log: gow360.log.\n"
-        "Rode pelo Aurora/FSD/XeXMenu (RGH/JTAG). Para sair: segure Back+Start+LB+RB por 2 s.\n",
-        encoding="utf-8")
+        "Rode pelo Aurora/FSD/XeXMenu (RGH/JTAG). Para sair: segure Back+Start+LB+RB por 2 s.\n").encode("utf-8"))
     print(f"projeto xsdk: {out / 'CMakeLists.txt'}")
-    print(f"  compile:  sh {out / 'build.sh'}   (Linux/WSL com o xsdk)")
+    print(f"  compile:  sh {out / 'build.sh'} [padrao|rapido|lto]   (Linux/WSL com o xsdk)")
     print(f"deploy:    {deploy}  (image.bin + LEIA-ME.txt; o build.sh poe o gow360.xex; junte a ISO)")
 
 

@@ -1,23 +1,35 @@
 #!/bin/bash
 # God of War (PSP) -> Xbox 360, tudo de uma vez, dentro do WSL/Linux. Chamado pelo gow360.bat:
-#   gow360_build.sh <ISO ou CHD do UMD> <pasta do .bat>
-# Rodando de novo, pula o que ja esta pronto (toolchain, glslang, xsdk, recompilacao).
+#   gow360_build.sh <ISO ou CHD do UMD> [pasta do .bat] [perfil]
+# perfil: padrao (-O2, o build de sempre), rapido (-O3 no runtime) ou lto (rapido + LTO); cada um tem sua
+# pasta de build, entao trocar de perfil e voltar nao recompila nada. Tambem pela variavel GOW360_PERFIL.
+# Rodando de novo, pula o que ja esta pronto (toolchain, glslang, xsdk, recompilacao do jogo).
+#
+# O codigo vem do repositorio onde esta pasta xbox360-build esta (o gow360, com os commits "xbox360:"),
+# espelhado em ~/gow-psp-recomp: no disco do Linux o build e muitas vezes mais rapido que em /mnt/c.
+# Fora de um clone, ele clona o gow360 do GitHub.
 set -euo pipefail
 
-DISC="$1"
+DISC="${1:-}"
 HERE="${2:-$(cd "$(dirname "$0")" && pwd)}"
-GOW="$HOME/gow-psp-recomp"
+PERFIL="${3:-${GOW360_PERFIL:-padrao}}"
+GOW="$HOME/gow-psp-recomp"  # o mesmo nome de antes: aproveita o jogo ja recompilado (build/gen)
 XSDK="$HOME/xsdk"
 XGCC="$HOME/xsdk-gcc"
 GLS="$HOME/glslang-xenon"
-BASE=63f16a04065bf21ac1d444fda1324af38a0194f9   # o commit em que os patches foram feitos
+REPO_URL=https://github.com/TheDandyHoneybadger/gow360.git
 JOBS=$(nproc)
+T0=$(date +%s)
 
-step() { printf '\n\033[1;36m==== %s\033[0m\n' "$*"; }
+step() { printf '\n\033[1;36m==== %s\033[0m  (%ds)\n' "$*" $(( $(date +%s) - T0 )); }
+warn() { printf '\033[1;33maviso: %s\033[0m\n' "$*"; }
 die() { printf '\n\033[1;31mERRO: %s\033[0m\n' "$*" >&2; exit 1; }
+[ -n "$DISC" ] || die "uso: gow360_build.sh <ISO ou CHD> [pasta do .bat] [padrao|rapido|lto]"
 [ -f "$DISC" ] || die "disco nao encontrado: $DISC"
+case "$PERFIL" in padrao|rapido|lto) ;; *) die "perfil desconhecido: $PERFIL (padrao, rapido ou lto)" ;; esac
+echo "perfil: $PERFIL"
 
-step "1/8 Pacotes do Linux (pede a senha do Debian uma vez)"
+step "1/8 Pacotes do Linux (pede a senha do Linux uma vez)"
 PKGS="build-essential bison flex texinfo libgmp-dev libmpfr-dev libmpc-dev curl xz-utils patch python3 cmake ninja-build git mame-tools"
 MISSING=$(for p in $PKGS; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" || echo "$p"; done)
 if [ -n "$MISSING" ]; then
@@ -70,24 +82,27 @@ if old in s:
 PYEOF
 make -C "$XSDK" -j"$JOBS" TOOLCHAIN="$XGCC/bin/powerpc-xsdk-elf-"
 
-step "6/8 gow-psp-recomp com os patches do Xbox 360"
-[ -d "$GOW/.git" ] || git clone https://github.com/DrummingBird1/gow-psp-recomp "$GOW"
-cd "$GOW"
-git config user.name gow360; git config user.email gow360@local  # git am precisa de uma identidade
-git am --abort >/dev/null 2>&1 || true  # um "git am" que ficou pela metade numa execucao anterior
-if git rev-parse -q --verify xbox360 >/dev/null; then
-	git checkout -q xbox360
+step "6/8 Codigo do gow360"
+# o repositorio desta pasta (o .bat dentro de um clone do gow360), senao o do GitHub. safe.directory: o git do WSL
+# recusa um repositorio em /mnt/c (dono: o Windows) por "dubious ownership"
+G="git -c safe.directory=*"
+SRC=$($G -C "$HERE" rev-parse --show-toplevel 2>/dev/null || true)
+if [ -n "$SRC" ] && [ -f "$SRC/tools/make_x360_project.py" ]; then
+	echo "fonte: $SRC ($($G -C "$SRC" log -1 --format='%h %s'))"
+	[ -z "$($G -C "$SRC" status --porcelain --untracked-files=no)" ] \
+		|| warn "ha mudancas nao commitadas em $SRC: o build usa so o que esta commitado"
+	FROM="$SRC"
 else
-	git checkout -q -b xbox360 "$BASE"
+	echo "fonte: $REPO_URL"
+	FROM="$REPO_URL"
 fi
-ls "$HERE"/patches/[0-9][0-9][0-9][0-9]-*.patch >/dev/null 2>&1 || die "faltam os patches em $HERE/patches"
-for p in "$HERE"/patches/[0-9][0-9][0-9][0-9]-*.patch; do  # so os que ainda nao entraram (pacotes novos trazem correcoes)
-	subj=$(sed -n 's/^Subject: \[PATCH[^]]*\] //p' "$p" | head -n1)
-	DONE=$(git log --format=%s)  # numa variavel: "git log | grep -q" falha com pipefail (SIGPIPE)
-	if grep -qF -- "$subj" <<<"$DONE"; then continue; fi
-	echo "aplicando $(basename "$p")"
-	git am -q "$p" || { git am --abort; die "patch $(basename "$p") nao aplicou"; }
-done
+[ -d "$GOW/.git" ] || git init -q "$GOW"
+cd "$GOW"
+git am --abort >/dev/null 2>&1 || true  # sobra do script antigo, que aplicava patches
+$G fetch -q "$FROM" HEAD || die "nao consegui buscar o codigo de $FROM"
+# espelho: o que estiver nele e substituido (o build/ fica: e ignorado pelo git)
+git checkout -q -f --detach FETCH_HEAD
+echo "espelho em $GOW: $(git log -1 --format='%h %s')"
 
 step "7/8 Disco, EBOOT e recompilacao"
 case "$DISC" in
@@ -102,10 +117,8 @@ case "$DISC" in
 *) ISO="$DISC" ;;
 esac
 TOOLS=build/cmake_tools_linux
-if [ ! -x "$TOOLS/gow_disc" ]; then
-	cmake -S . -B "$TOOLS" -G Ninja -DGOW_TOOLS_ONLY=ON -DCMAKE_BUILD_TYPE=Release
-	cmake --build "$TOOLS" --target gow_disc
-fi
+cmake -S . -B "$TOOLS" -G Ninja -DGOW_TOOLS_ONLY=ON -DCMAKE_BUILD_TYPE=Release >/dev/null
+cmake --build "$TOOLS" --target gow_disc  # incremental: so recompila se o codigo dele mudou
 ID=$("$TOOLS/gow_disc" --disc "$ISO" --id | head -n1 | tr -d '\r')
 case "$ID" in
 UCUS98653|UCES00842) US=UCUS98653 ;;
@@ -117,21 +130,44 @@ mkdir -p build/eboot
 EBOOT="build/eboot/${ID}_EBOOT.BIN"
 "$TOOLS/gow_disc" --disc "$ISO" --id --decrypt-eboot "$EBOOT" >/dev/null
 GEN="build/gen/${ID}_full"
-if [ ! -f "$GEN/image.bin" ]; then
+# recompila quando o recompilador, a analise do Ghidra ou o EBOOT mudam (antes: so se faltasse o image.bin)
+STAMP=$(cat recomp/*.py recomp/*.json "re/out/recomp/${US}_EBOOT.BIN.recomp.json" re/out/psp_nids_ppsspp.tsv "$EBOOT" \
+	| sha256sum | cut -c1-16)
+if [ ! -f "$GEN/image.bin" ] || [ "$(cat "$GEN/.gow360_stamp" 2>/dev/null)" != "$STAMP" ]; then
+	echo "recompilando o jogo (MIPS -> C)..."
 	python3 -I recomp/recomp.py --elf "$EBOOT" --ghidra "re/out/recomp/${US}_EBOOT.BIN.recomp.json" \
 		--nids re/out/psp_nids_ppsspp.tsv --out "$GEN" --difftest 0 --boot 0 --all
+	echo "$STAMP" > "$GEN/.gow360_stamp"
+else
+	echo "jogo ja recompilado (nada mudou)"
 fi
 
-step "8/8 Compilando o .xex"
+step "8/8 Compilando o .xex (perfil $PERFIL)"
 python3 tools/make_x360_project.py --id "$ID"
-XSDK="$XSDK" XSDK_GCC="$XGCC" sh "build/xenon/$ID/build.sh"
+XSDK="$XSDK" XSDK_GCC="$XGCC" sh "build/xenon/$ID/build.sh" "$PERFIL"
 
 OUT="$HERE/saida_xbox360/$ID"
 mkdir -p "$OUT"
-cp "build/xenon/$ID/deploy/"* "$OUT/"
+for f in "build/xenon/$ID/deploy/"*; do  # so o que mudou (o image.bin e grande)
+	cmp -s "$f" "$OUT/$(basename "$f")" || cp "$f" "$OUT/"
+done
+if [ ! -f "$OUT/gow360_args.txt" ]; then
+	cat > "$OUT/gow360_args.txt" <<'EOF'
+# Opcoes extras do gow360 (uma por linha; "#" comeca um comentario). Tire o "#" da frente para ligar.
+# Desempenho no Xenia: espera ativa antes de dormir numa troca de thread (padrao 20000; 0 = so o semaforo)
+#--fiber-spin 20000
+# Para isolar erros de desenho:
+#--no-tl
+#--no-tl-join
+#--no-tl-cache
+#--no-xf
+#--mute
+EOF
+fi
 if [ ! -f "$OUT/$ID.iso" ] || [ "$(stat -c %s "$ISO")" != "$(stat -c %s "$OUT/$ID.iso")" ]; then
 	echo "copiando a ISO..."
 	cp "$ISO" "$OUT/$ID.iso"
 fi
-printf '\n\033[1;32mPRONTO: %s\033[0m\n' "$OUT"
-echo "Copie essa pasta para o HDD do Xbox 360 (RGH/JTAG) e rode o gow360.xex pelo Aurora."
+printf '\n\033[1;32mPRONTO (%s, %d s): %s\033[0m\n' "$PERFIL" $(( $(date +%s) - T0 )) "$OUT"
+echo "gow360.xex e o ultimo build; gow360_$PERFIL.xex fica para comparar perfis."
+echo "Xbox 360 (RGH/JTAG): copie a pasta para o HDD e rode pelo Aurora. Xenia: abra o .xex."
