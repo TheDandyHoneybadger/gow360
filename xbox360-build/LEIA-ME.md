@@ -43,6 +43,7 @@ precisa da sua própria ISO (UCUS98653 ou UCUS98737).
 | `--no-tl-cache` | sem cache de vértices na GPU |
 | `--no-xf` | transformação na CPU numa thread só |
 | `--mute` | sem áudio |
+| `--ge-hwthread N` | a thread de hardware do Xenon (0-5) onde rodam as listas de desenho (padrão 2: o núcleo 1; o jogo fica no núcleo 0) |
 | `--ge-sync` | as listas de desenho rodam na thread do jogo (por padrão rodam numa thread própria, ao lado do jogo, como a GE do PSP) |
 | `--fiber-spin N` | Xenia: voltas de espera ativa numa troca de thread antes de dormir no semáforo (padrão 20000; `0` = o comportamento antigo) |
 

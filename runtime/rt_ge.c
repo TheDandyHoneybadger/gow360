@@ -180,6 +180,7 @@ int rt_ge_closed(void) { return g_ge_closed; }
 #if defined(__XSDK__)
 #include <pthread.h>
 #include <stdlib.h>
+#include "xsdk/thread.h"
 
 #define GEQ 64
 typedef struct {
@@ -196,8 +197,18 @@ static pthread_mutex_t g_gm = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_gwork = PTHREAD_COND_INITIALIZER, g_gdone = PTHREAD_COND_INITIALIZER;
 static int g_ge_started;
 
+static uint32_t g_game_hw;  /* the hardware thread the game's thread was on */
 static void *ge_thread(void *arg) {
     (void)arg;
+    /* a core of its own: the Xenon's two hardware threads on a core share its one in-order pipeline, and the game
+     * runs on core 0 (hardware threads 0 and 1). RT_GE_HWTHREAD picks another (0-5). */
+    const char *e = getenv("RT_GE_HWTHREAD");
+    int hw = e ? atoi(e) : 2;
+    uint32_t was = xsdk_thread_hardware_thread();
+    if (hw >= 0 && hw < 6 && NT_SUCCESS(xsdk_thread_move((uint32_t)hw)))
+        printf("[ge] thread on hardware thread %u (was %u; the game's is %u)\n", xsdk_thread_hardware_thread(), was, g_game_hw);
+    else
+        printf("[ge] thread stays on hardware thread %u\n", was);
     for (;;) {
         pthread_mutex_lock(&g_gm);
         while (g_qout == g_qin) pthread_cond_wait(&g_gwork, &g_gm);
@@ -221,6 +232,7 @@ static void *ge_thread(void *arg) {
 static int ge_async_on(void) {
     if (!g_ge_started) {
         g_ge_started = 1;
+        g_game_hw = xsdk_thread_hardware_thread();
         const char *e = getenv("RT_GE_ASYNC");
         rt_ge_async = !(e && atoi(e) == 0);
         if (rt_ge_async) {

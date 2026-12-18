@@ -1192,9 +1192,11 @@ void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, int slot, const uint32_t 
     if (use_join < 0) { const char *ev = getenv("RT_TL_JOIN"); use_join = !(ev && atoi(ev) == 0); }
     int join = use_join && xg_btl && xg_bt == ti && xg_box == ox && xg_boy == oy && xg_btex == tex && xg_bsrc == src && src != ti &&
                xg_tl_nidx + nidx <= xg_tl_icap && (!skinned || !(xg_pal_used & (1u << slot))) && tl->cull == xg_tl.cull &&
-               !memcmp(&xg_bd, d, sizeof(*d)) && !memcmp(tl->c, xg_tl.c, 8 * sizeof(float)) &&
-               !memcmp(tl->c + 24, xg_tl.c + 24, (GPU_TL_NONBONE * 4 - 24) * sizeof(float)) &&
-               !memcmp(tl->m, xg_tl.m, sizeof(tl->m)) && !memcmp(tl->vp, xg_tl.vp, sizeof(tl->vp));
+               !memcmp(&xg_bd, d, sizeof(*d)) &&
+               ((tl->gen && tl->gen == xg_tl.gen) ||  /* the same constants, as rt_gesoft.c built them */
+                (!memcmp(tl->c, xg_tl.c, 8 * sizeof(float)) &&
+                 !memcmp(tl->c + 24, xg_tl.c + 24, (GPU_TL_NONBONE * 4 - 24) * sizeof(float)) &&
+                 !memcmp(tl->m, xg_tl.m, sizeof(tl->m)) && !memcmp(tl->vp, xg_tl.vp, sizeof(tl->vp))));
     if (!join) {
         xg_flush_batch();
         if (!t->resident && !xg_make_resident(ti, 0)) return;

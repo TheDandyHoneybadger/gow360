@@ -2119,7 +2119,12 @@ static uint32_t *g_tli;
 static size_t g_tlicap;
 
 typedef struct { uint64_t key, chash; uint32_t first, nv; int slot; } TlEnt;
-#define TL_CACHE 16384
+/* 4 ways a set, the last used first. It was one way of 16384: a frame of play draws about 11 000 different meshes,
+ * and a third of them shared a place with another and were decoded again every frame (13% of the menu's 2 400: the
+ * share the birthday sum gives). */
+#define TL_WAYS 4
+#define TL_SETS 16384
+#define TL_CACHE (TL_SETS * TL_WAYS)
 static TlEnt g_tlc[TL_CACHE];
 static uint32_t g_tl_next_slot;
 
@@ -2145,13 +2150,20 @@ static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
     if (!f->nrm) key = hash_bytes((const uint8_t *)g_last_nrm, sizeof(g_last_nrm), key ^ 2);
     if (f->morph > 1) key = hash_bytes((const uint8_t *)ge.morph, sizeof(float) * (size_t)f->morph, key ^ 3);
     key |= 1;
-    TlEnt *e = &g_tlc[(key >> 11) & (TL_CACHE - 1)];
-    if (use_cache && e->key == key && e->chash == chash && e->nv == nv) {
-        g_tl_hits++;
-        *first = e->first;
-        *slot = e->slot;
-        return 1;
+    TlEnt *set = &g_tlc[((key >> 11) & (TL_SETS - 1)) * TL_WAYS];
+    for (int w = 0; use_cache && w < TL_WAYS; w++) {
+        TlEnt *h = &set[w];
+        if (h->key == key && h->chash == chash && h->nv == nv) {
+            g_tl_hits++;
+            *first = h->first;
+            *slot = h->slot;
+            if (w) { TlEnt k = *h; memmove(set + 1, set, (size_t)w * sizeof(TlEnt)); set[0] = k; }
+            return 1;
+        }
     }
+    memmove(set + 1, set, (TL_WAYS - 1) * sizeof(TlEnt));  /* the least used goes */
+    TlEnt *e = &set[0];
+    memset(e, 0, sizeof(*e));
     g_tl_misses++;
     uint64_t d0 = rt_frames_host_us();
     uint32_t at;
@@ -2190,6 +2202,7 @@ static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
     return 1;
 }
 
+static uint32_t g_setup_gen = 1;  /* setup_transform and setup_raster ran again: the T&L constants are built again */
 static int tl_draw(const VFmt *f, uint32_t prim, uint32_t count, const uint8_t *vbase, const uint8_t *ibase) {
     static int enabled = -1;
     if (enabled < 0) { const char *e = getenv("RT_TL"); enabled = !(e && atoi(e) == 0); }
@@ -2245,56 +2258,69 @@ static int tl_draw(const VFmt *f, uint32_t prim, uint32_t count, const uint8_t *
     g_prof_xf += rt_frames_host_us() - xt0;
     if (!ni) return 1;
     /* the vertex stage's constants: 0-49 the draw's, 50-73 its bones */
+    /* the constants: built again only when a command changed the state they come from (g_setup_gen); the texture
+     * matrix (whose commands leave the setup alone) and the bones each draw. tl.gen tells the renderer they are the
+     * same as the last draw's, for joining draws without comparing 200 floats. */
     static GpuTL tl;
+    static uint32_t built_gen, build_id;
     float *c = tl.c;
-    memset(c, 0, sizeof(tl.c));
-    c[0] = f->wt ? 1.0f : 0.0f;
-    c[1] = X.negnrm ? 1.0f : 0.0f;
-    c[2] = X.light ? 1.0f : 0.0f;
-    c[3] = X.fog ? 1.0f : 0.0f;
-    c[4] = (float)X.uvgen;
-    c[5] = (float)X.projmode;
-    c[6] = X.world_to_clip ? 1.0f : 0.0f;
-    c[7] = f->nrm ? 0.0f : 1.0f;  /* a carried normal is skinned already */
-    tl_cols43(c + 24, ge.world);
-    if (X.readuv && X.uvgen == 0) { c[36] = X.uscale; c[37] = X.vscale; c[38] = X.uoff; c[39] = X.voff; }
-    else { c[36] = 1.0f; c[37] = 1.0f; }
-    if (X.fog) memcpy(c + 40, X.posfog, 4 * sizeof(float));
-    if (X.uvgen == 1) tl_cols43(c + 44, ge.tgen);
-    if (X.uvgen == 2) {
-        uint32_t ls = D(GE_CMD_TEXSHADELS);
-        for (int e = 0; e < 2; e++) {
-            float L[3];
-            int li = e ? (int)((ls >> 8) & 3) : (int)(ls & 3);
-            for (int k = 0; k < 3; k++) L[k] = F(GE_CMD_LX0 + 3 * li + k);
-            normalize_or_001(L);
-            memcpy(c + 56 + 4 * e, L, sizeof(L));
+    if (built_gen != g_setup_gen) {
+        built_gen = g_setup_gen;
+        build_id++;
+        memset(c, 0, sizeof(tl.c));
+        c[0] = f->wt ? 1.0f : 0.0f;
+        c[1] = X.negnrm ? 1.0f : 0.0f;
+        c[2] = X.light ? 1.0f : 0.0f;
+        c[3] = X.fog ? 1.0f : 0.0f;
+        c[4] = (float)X.uvgen;
+        c[5] = (float)X.projmode;
+        c[6] = X.world_to_clip ? 1.0f : 0.0f;
+        c[7] = f->nrm ? 0.0f : 1.0f;  /* a carried normal is skinned already */
+        tl_cols43(c + 24, ge.world);
+        if (X.readuv && X.uvgen == 0) { c[36] = X.uscale; c[37] = X.vscale; c[38] = X.uoff; c[39] = X.voff; }
+        else { c[36] = 1.0f; c[37] = 1.0f; }
+        if (X.fog) memcpy(c + 40, X.posfog, 4 * sizeof(float));
+        if (X.uvgen == 2) {
+            uint32_t ls = D(GE_CMD_TEXSHADELS);
+            for (int e = 0; e < 2; e++) {
+                float L[3];
+                int li = e ? (int)((ls >> 8) & 3) : (int)(ls & 3);
+                for (int k = 0; k < 3; k++) L[k] = F(GE_CMD_LX0 + 3 * li + k);
+                normalize_or_001(L);
+                memcpy(c + 56 + 4 * e, L, sizeof(L));
+            }
+        }
+        if (X.light) {
+            c[64] = (float)X.from_amb; c[65] = (float)X.from_dif; c[66] = (float)X.from_spe;
+            c[67] = X.add_c1 ? 1.0f : X.set_c1 ? 2.0f : 0.0f;
+            tl_factor(c + 68, X.mat_amb);
+            tl_factor(c + 72, X.mat_dif);
+            tl_factor(c + 76, X.mat_spe);
+            tl_factor(c + 80, X.base_amb);
+            for (int i = 0; i < 3; i++) c[84 + i] = (float)X.emissive[i];
+            c[87] = X.spec_exp > 1e6f ? 1e6f : X.spec_exp;
+            for (int li = 0; li < 4; li++) {
+                const Light *l = &X.l[li];
+                float *o = c + 88 + 28 * li;
+                if (!l->on) continue;
+                o[0] = 1.0f; o[1] = (float)l->directional; o[2] = (float)l->spot; o[3] = l->powered ? 2.0f : l->specular ? 1.0f : 0.0f;
+                memcpy(o + 4, l->pos, 3 * sizeof(float));
+                memcpy(o + 8, l->att, 3 * sizeof(float));
+                o[11] = l->cutoff;
+                memcpy(o + 12, l->dir, 3 * sizeof(float));
+                o[15] = l->exp > 1e6f ? 1e6f : l->exp;
+                tl_factor(o + 16, l->amb);
+                tl_factor(o + 20, l->dif);
+                tl_factor(o + 24, l->spe);
+            }
         }
     }
-    if (X.light) {
-        c[64] = (float)X.from_amb; c[65] = (float)X.from_dif; c[66] = (float)X.from_spe;
-        c[67] = X.add_c1 ? 1.0f : X.set_c1 ? 2.0f : 0.0f;
-        tl_factor(c + 68, X.mat_amb);
-        tl_factor(c + 72, X.mat_dif);
-        tl_factor(c + 76, X.mat_spe);
-        tl_factor(c + 80, X.base_amb);
-        for (int i = 0; i < 3; i++) c[84 + i] = (float)X.emissive[i];
-        c[87] = X.spec_exp > 1e6f ? 1e6f : X.spec_exp;
-        for (int li = 0; li < 4; li++) {
-            const Light *l = &X.l[li];
-            float *o = c + 88 + 28 * li;
-            if (!l->on) continue;
-            o[0] = 1.0f; o[1] = (float)l->directional; o[2] = (float)l->spot; o[3] = l->powered ? 2.0f : l->specular ? 1.0f : 0.0f;
-            memcpy(o + 4, l->pos, 3 * sizeof(float));
-            memcpy(o + 8, l->att, 3 * sizeof(float));
-            o[11] = l->cutoff;
-            memcpy(o + 12, l->dir, 3 * sizeof(float));
-            o[15] = l->exp > 1e6f ? 1e6f : l->exp;
-            tl_factor(o + 16, l->amb);
-            tl_factor(o + 20, l->dif);
-            tl_factor(o + 24, l->spe);
-        }
+    if (X.uvgen == 1) {
+        float m[12];
+        tl_cols43(m, ge.tgen);
+        if (memcmp(m, c + 44, sizeof(m))) { memcpy(c + 44, m, sizeof(m)); build_id++; }
     }
+    tl.gen = build_id ? build_id : (build_id = 1);
     if (f->wt)
         for (int j = 0; j < 8; j++) tl_cols43(c + 4 * GPU_TL_NONBONE + 12 * j, ge.bone + 12 * j);
     memcpy(tl.m, X.m, sizeof(tl.m));
@@ -2344,6 +2370,7 @@ static void ge_draw_prim_inner(uint32_t op) {
         setup_transform(&f);
         setup_raster(&g_cur, f.through);
         ge_setup_dirty = 0;
+        g_setup_gen++;
     } else {
         ge_stats.setups_reused++;
     }

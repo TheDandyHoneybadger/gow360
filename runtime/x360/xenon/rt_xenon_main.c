@@ -81,6 +81,11 @@ int main(int argc, char **argv) {
                 if (v) { setenv("RT_FIBER_SPIN", v, 1); printf("[xenon] fiber spin %s\n", v); }
                 continue;
             }
+            if (!strcmp(t, "--ge-hwthread")) {  /* the Xenon hardware thread (0-5) the display lists run on (rt_ge.c) */
+                char *v = strtok(NULL, " \t\r\n");
+                if (v) { setenv("RT_GE_HWTHREAD", v, 1); printf("[xenon] GE on hardware thread %s\n", v); }
+                continue;
+            }
             /* the console's own switches, read here: --no-tl (transform on the CPU), --no-xf (one thread for it) */
             if (!strcmp(t, "--ge-sync")) { setenv("RT_GE_ASYNC", "0", 1); printf("[xenon] display lists on the game's thread\n"); continue; }
             if (!strcmp(t, "--no-tl")) { setenv("RT_TL", "0", 1); printf("[xenon] hardware T&L off\n"); continue; }
