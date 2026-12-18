@@ -168,6 +168,8 @@ if [ ! -f "$OUT/gow360_args.txt" ]; then
 # Desempenho no Xenia: espera ativa antes de dormir numa troca de thread (padrao 20000; 0 = so o semaforo)
 #--fiber-spin 20000
 # Para isolar erros de desenho:
+#--renderer soft
+#--gpu-show-memory
 #--no-tl
 #--no-tl-join
 #--no-tl-cache

@@ -1465,6 +1465,13 @@ void rt_gpu_present(uint32_t addr, uint32_t stride, uint32_t fmt) {
         if (off % pitch || (int)(off / pitch) + 272 > t->h) continue;
         xg_check_cpu(i);  /* a frame the CPU drew into */
         if (!t->dirty) break;  /* memory has it all: the host reads it from there */
+        static int show_mem = -1;  /* --gpu-show-memory: the frame back into memory, shown from there (diagnosis) */
+        if (show_mem < 0) {
+            const char *e = getenv("RT_GPU_SHOW_MEM");
+            show_mem = e && atoi(e) != 0;
+            if (show_mem) printf("[gpu] frames written back to memory and shown from there\n");
+        }
+        if (show_mem) { xg_write_back(i); break; }
         if (!xg_resolve_color(i)) break;
         xg_shown = i;
         xg_shown_oy = (int)(off / pitch);
