@@ -476,6 +476,36 @@ static void transform_vertex_s(const VFmt *f, const RawV *r, Vtx *v, float *last
 
 static void transform_vertex(const VFmt *f, const RawV *r, Vtx *v) { transform_vertex_s(f, r, v, g_last_uv, g_last_nrm); }
 
+/* What a T&L draw's last vertex leaves in g_last_uv and g_last_nrm, decoded only when a later draw reads them (one
+ * without texture coordinates or normals, or the CPU path): decoding it, its skinning done on the CPU, was work at
+ * every draw. The vertex's place and what decoding it read then (morph weights, bones, the uv transform) are kept. */
+static struct {
+    int pending, readuv, uvx;
+    VFmt f;
+    const uint8_t *p;
+    float us, vs, uo, vo;
+    float morph[8], bone[96];
+} g_carry;
+
+static void carry_resolve(void) {
+    if (!g_carry.pending) return;
+    g_carry.pending = 0;
+    const VFmt *f = &g_carry.f;
+    float morph[8], bone[96];
+    if (f->morph > 1) { memcpy(morph, ge.morph, sizeof(morph)); memcpy(ge.morph, g_carry.morph, sizeof(morph)); }
+    if (f->wt) { memcpy(bone, ge.bone, sizeof(bone)); memcpy(ge.bone, g_carry.bone, sizeof(bone)); }
+    RawV r;
+    decode_vertex(f, g_carry.p, &r);
+    if (f->morph > 1) memcpy(ge.morph, morph, sizeof(morph));
+    if (f->wt) memcpy(ge.bone, bone, sizeof(bone));
+    if (g_carry.readuv) {
+        float u = r.uv[0], v = r.uv[1];
+        if (g_carry.uvx) { u = u * g_carry.us + g_carry.uo; v = v * g_carry.vs + g_carry.vo; }
+        g_last_uv[0] = u; g_last_uv[1] = v;
+    }
+    if (f->nrm) memcpy(g_last_nrm, r.nrm, sizeof(g_last_nrm));
+}
+
 /* --- rasterizer state ------------------------------------------------------------ */
 /* Primitives are queued with a snapshot of this state and drawn at the next flush, in
  * parallel: the rows are cut into bands, each thread takes the next free band and draws
@@ -2149,6 +2179,7 @@ static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
      * place in the other of two lists, the same vertices */
     static int use_cache = -1;
     if (use_cache < 0) { const char *ev = getenv("RT_TL_CACHE"); use_cache = !(ev && atoi(ev) == 0); }
+    carry_resolve();  /* the key and the decode read the carried uv and normal */
     uint64_t chash = hash_wide(p, bytes, 0x7E1);
     uint64_t key = chash * 0x9E3779B97F4A7C15ull ^ (uint64_t)D(GE_CMD_VERTEXTYPE) << 7 ^ (uint64_t)nv << 40;
     if (f->col < 4) key = hash_bytes((const uint8_t *)&mcol, 4, key);
@@ -2208,7 +2239,8 @@ static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
     return 1;
 }
 
-static uint32_t g_setup_gen = 1;  /* setup_transform and setup_raster ran again: the T&L constants are built again */
+static uint32_t g_setup_gen = 1;  /* setup_transform ran again: the T&L constants are built again */
+static uint32_t g_raster_gen = 1; /* setup_raster ran again: gpu_setup's draw state is made again */
 static int tl_draw(const VFmt *f, uint32_t prim, uint32_t count, const uint8_t *vbase, const uint8_t *ibase) {
     static int enabled = -1;
     if (enabled < 0) { const char *e = getenv("RT_TL"); enabled = !(e && atoi(e) == 0); }
@@ -2236,15 +2268,16 @@ static int tl_draw(const VFmt *f, uint32_t prim, uint32_t count, const uint8_t *
     uint64_t xt0 = rt_frames_host_us();
     if (!tl_vertices(f, vbase, lo, nv, &first, &slot)) { g_prof_xf += rt_frames_host_us() - xt0; return 0; }
     /* what the next draw carries: the last vertex's, as the CPU path leaves it */
-    {
-        RawV r;
-        decode_vertex(f, vbase + (size_t)hi * f->size, &r);
-        if (X.readuv) {
-            float u = r.uv[0], v = r.uv[1];
-            if (X.uvgen == 0) { u = u * X.uscale + X.uoff; v = v * X.vscale + X.voff; }
-            g_last_uv[0] = u; g_last_uv[1] = v;
-        }
-        if (f->nrm) memcpy(g_last_nrm, r.nrm, sizeof(g_last_nrm));
+    if (X.readuv || f->nrm) {  /* decoded when something reads it (carry_resolve) */
+        g_carry.pending = 1;
+        g_carry.f = *f;
+        g_carry.p = vbase + (size_t)hi * f->size;
+        g_carry.readuv = X.readuv;
+        g_carry.uvx = X.uvgen == 0;
+        g_carry.us = X.uscale; g_carry.vs = X.vscale; g_carry.uo = X.uoff; g_carry.vo = X.voff;
+        if (f->morph > 1) memcpy(g_carry.morph, ge.morph, sizeof(g_carry.morph));
+        if (f->wt && f->nrm) memcpy(g_carry.bone, ge.bone, sizeof(g_carry.bone));
+        else if (f->wt) g_carry.f.wt = 0;  /* the uv alone: no skinning needed (the offsets are kept) */
     }
     /* triangles, each wound as submit_tri sees it */
     grow((void **)&g_tli, &g_tlicap, (size_t)count * 3, sizeof(uint32_t));
@@ -2326,7 +2359,6 @@ static int tl_draw(const VFmt *f, uint32_t prim, uint32_t count, const uint8_t *
         tl_cols43(m, ge.tgen);
         if (memcmp(m, c + 44, sizeof(m))) { memcpy(c + 44, m, sizeof(m)); build_id++; }
     }
-    tl.gen = build_id ? build_id : (build_id = 1);
     if (f->wt)
         for (int j = 0; j < 8; j++) tl_cols43(c + 4 * GPU_TL_NONBONE + 12 * j, ge.bone + 12 * j);
     memcpy(tl.m, X.m, sizeof(tl.m));
@@ -2337,9 +2369,22 @@ static int tl_draw(const VFmt *f, uint32_t prim, uint32_t count, const uint8_t *
     if ((D(GE_CMD_CULLFACEENABLE) & 1) && !R.clear) cull = (D(GE_CMD_CULL) & 1) ? CULL_CCW : CULL_CW;
     /* CULL_CW: submit_tri swaps the corners and keeps what then turns clockwise: the counter-clockwise ones stay */
     tl.cull = cull == CULL_CW ? 1 : cull == CULL_CCW ? 2 : 0;
-    GpuDraw gd;
+    /* the draw state: made again when the raster setup ran, or memory a texture may come from changed (a transfer,
+     * the CPU, a frame), or the CLUT was loaded; otherwise the last draw's (96% of the draws in play) */
+    static GpuDraw gd;
+    static uint32_t gd_rgen, gd_stamp, gd_mem, gd_clut, gd_id, tl_b, tl_g, tl_combo;
     uint64_t gs0 = rt_frames_host_us();
-    gpu_setup(&gd);
+    if (!gd_id || gd_rgen != g_raster_gen || gd_stamp != g_write_stamp || gd_mem != g_mem_gen || gd_clut != g_clut_version) {
+        gpu_setup(&gd);
+        gd_rgen = g_raster_gen;
+        gd_stamp = g_write_stamp;
+        gd_mem = g_mem_gen;
+        gd_clut = g_clut_version;
+        gd_id++;
+    }
+    /* one number for the constants and the draw state together: the renderer joins on it without comparing them */
+    if (tl_b != build_id || tl_g != gd_id) { tl_b = build_id; tl_g = gd_id; tl_combo++; }
+    tl.gen = tl_combo ? tl_combo : (tl_combo = 1);
     uint64_t st0 = rt_frames_host_us();
     g_prof_gsetup += st0 - gs0;
     rt_gpu_draw_tl(&gd, &tl, slot, g_tli, ni);
@@ -2382,6 +2427,7 @@ static void ge_draw_prim_inner(uint32_t op) {
             g_prof_nxsetup++;
         }
         setup_raster(&g_cur, f.through);
+        g_raster_gen++;
         g_prof_nrsetup++;
         ge_setup_dirty = 0;
         g_prof_setup += rt_frames_host_us() - s0;
@@ -2394,6 +2440,7 @@ static void ge_draw_prim_inner(uint32_t op) {
     if (tracing) ge_flush(FLUSH_TRACE);
 
     if (tl_draw(&f, prim, count, vbase, ibase)) return;
+    carry_resolve();  /* the CPU path reads (and leaves) the carried uv and normal */
 
     /* transform each referenced vertex once */
     grow((void **)&g_map, &g_mapcap, count, sizeof(int));

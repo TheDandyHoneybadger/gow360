@@ -106,7 +106,8 @@ typedef struct {
     float m[16];                 /* the PSP's clip matrix: clip_j = x m[j] + y m[4 + j] + z m[8 + j] + m[12 + j] */
     float vp[8];                 /* viewport scale x, y, z; centre x, y, z; screen offset x, y in pixels */
     int cull;                    /* 0 none, 1 drop triangles clockwise on screen, 2 counter-clockwise */
-    uint32_t gen;                /* not 0: c (but the bones), m and vp are the same as in every GpuTL with this gen */
+    uint32_t gen;                /* not 0: c (but the bones), m, vp and the draw's GpuDraw are the same as in every
+                                  * GpuTL with this gen */
 } GpuTL;
 int rt_gpu_tl_supported(void);
 /* Room for nverts vertices in GPU memory, *first the index of the first; NULL when full: rt_gpu_tl_reset (which waits

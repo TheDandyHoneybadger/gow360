@@ -1156,34 +1156,42 @@ void rt_gpu_tl_reset(void) {
 void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, int slot, const uint32_t *idx, uint32_t nidx) {
     if (!xg_active || !nidx) return;
     uint64_t t0 = xg_us();
-    int bpp = d->fb_fmt == 3 ? 4 : 2, ox, oy;
-    uint32_t pitch = (d->fb_stride ? d->fb_stride : 512) * (uint32_t)bpp;
-    int ti = xg_target_for(d->fb_addr, pitch, bpp, (int)d->fb_fmt, &ox, &oy);
-    XgTarget *t = &xg_t[ti];
-    if (t->last != xg_frame) xg_check_cpu(ti);
-    if (d->sx2 + 1 + ox > t->uw || d->sy2 + 1 + oy > t->uh) {
-        xg_flush_batch();
-        xg_grow(ti, d->sx2 + 1 + ox > t->uw ? d->sx2 + 1 + ox : t->uw, d->sy2 + 1 + oy > t->uh ? d->sy2 + 1 + oy : t->uh);
-    }
+    int ox, oy, ti, src = -1;
     XgTex *tex = NULL;
-    int src = -1;
     float xf[4] = { 1, 1, 0, 0 };
-    if (d->textured && d->tex_target) {
-        for (int i = 0; i < XG_SLOTS; i++) {
-            XgTarget *s2 = &xg_t[i];
-            if (!s2->used || (!s2->resident && !s2->parked) || s2->pitch != d->tex_pitch || s2->bpp != d->tex_bpp || d->tex_addr < s2->addr) continue;
-            uint32_t off = d->tex_addr - s2->addr;
-            if (off / s2->pitch >= (uint32_t)s2->uh) continue;
-            src = i;
-            xf[0] = (float)d->tex_w / (float)s2->w;
-            xf[1] = (float)d->tex_h / (float)s2->h;
-            xf[2] = (float)((off % s2->pitch) / (uint32_t)s2->bpp) / (float)s2->w;
-            xf[3] = (float)(off / s2->pitch) / (float)s2->h;
-            break;
+    XgTarget *t;
+    if (tl->gen && tl->gen == xg_tl.gen && xg_bt >= 0 && xg_btl) {
+        /* the batch's draw state (rt_gesoft.c's gen): its target, offset, texture; nothing to grow or check */
+        ti = xg_bt; ox = xg_box; oy = xg_boy; tex = xg_btex; src = xg_bsrc;
+        memcpy(xf, xg_bxf, sizeof(xf));
+        t = &xg_t[ti];
+    } else {
+        int bpp = d->fb_fmt == 3 ? 4 : 2;
+        uint32_t pitch = (d->fb_stride ? d->fb_stride : 512) * (uint32_t)bpp;
+        ti = xg_target_for(d->fb_addr, pitch, bpp, (int)d->fb_fmt, &ox, &oy);
+        t = &xg_t[ti];
+        if (t->last != xg_frame) xg_check_cpu(ti);
+        if (d->sx2 + 1 + ox > t->uw || d->sy2 + 1 + oy > t->uh) {
+            xg_flush_batch();
+            xg_grow(ti, d->sx2 + 1 + ox > t->uw ? d->sx2 + 1 + ox : t->uw, d->sy2 + 1 + oy > t->uh ? d->sy2 + 1 + oy : t->uh);
         }
-    } else if (d->textured) {
-        XgTex *e = xg_tex_slot(d->tex_key | 1);
-        if (e->key) { tex = e; e->used = xg_frame; }
+        if (d->textured && d->tex_target) {
+            for (int i = 0; i < XG_SLOTS; i++) {
+                XgTarget *s2 = &xg_t[i];
+                if (!s2->used || (!s2->resident && !s2->parked) || s2->pitch != d->tex_pitch || s2->bpp != d->tex_bpp || d->tex_addr < s2->addr) continue;
+                uint32_t off = d->tex_addr - s2->addr;
+                if (off / s2->pitch >= (uint32_t)s2->uh) continue;
+                src = i;
+                xf[0] = (float)d->tex_w / (float)s2->w;
+                xf[1] = (float)d->tex_h / (float)s2->h;
+                xf[2] = (float)((off % s2->pitch) / (uint32_t)s2->bpp) / (float)s2->w;
+                xf[3] = (float)(off / s2->pitch) / (float)s2->h;
+                break;
+            }
+        } else if (d->textured) {
+            XgTex *e = xg_tex_slot(d->tex_key | 1);
+            if (e->key) { tex = e; e->used = xg_frame; }
+        }
     }
     int skinned = tl->c[0] > 0.5f;
     if (slot < 0 || slot >= GPU_TL_SLOTS) slot = 0;
@@ -1192,9 +1200,8 @@ void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, int slot, const uint32_t 
     if (use_join < 0) { const char *ev = getenv("RT_TL_JOIN"); use_join = !(ev && atoi(ev) == 0); }
     int join = use_join && xg_btl && xg_bt == ti && xg_box == ox && xg_boy == oy && xg_btex == tex && xg_bsrc == src && src != ti &&
                xg_tl_nidx + nidx <= xg_tl_icap && (!skinned || !(xg_pal_used & (1u << slot))) && tl->cull == xg_tl.cull &&
-               !memcmp(&xg_bd, d, sizeof(*d)) &&
-               ((tl->gen && tl->gen == xg_tl.gen) ||  /* the same constants, as rt_gesoft.c built them */
-                (!memcmp(tl->c, xg_tl.c, 8 * sizeof(float)) &&
+               ((tl->gen && tl->gen == xg_tl.gen) ||  /* the same draw state and constants, as rt_gesoft.c made them */
+                (!memcmp(&xg_bd, d, sizeof(*d)) && !memcmp(tl->c, xg_tl.c, 8 * sizeof(float)) &&
                  !memcmp(tl->c + 24, xg_tl.c + 24, (GPU_TL_NONBONE * 4 - 24) * sizeof(float)) &&
                  !memcmp(tl->m, xg_tl.m, sizeof(tl->m)) && !memcmp(tl->vp, xg_tl.vp, sizeof(tl->vp))));
     if (!join) {
