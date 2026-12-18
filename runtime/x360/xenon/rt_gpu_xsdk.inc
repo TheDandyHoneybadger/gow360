@@ -25,6 +25,7 @@
  *   at each frame's first draw there and at present, and drawn into eDRAM over what the GPU had.
  * Not done: two different fixed blend colours (the source one is applied in the pixel shader, as on the PC). */
 #include <time.h>
+#include "rt_clock.h"
 
 #include "gow360_shaders.h"  /* xsdk_add_shaders: ge_vert, ge_frag, blit_vert, blit_frag */
 #include "xsdk/gpu.h"
@@ -182,11 +183,7 @@ static uint32_t xg_ring_take(uint32_t bytes) {
     return pos;
 }
 
-static uint64_t xg_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
-}
+static uint64_t xg_us(void) { return rt_clock_us(); }
 
 static inline void xg_put(volatile uint32_t *d, float f) {
     uint32_t u;
@@ -1399,6 +1396,13 @@ static void xg_reload(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int 
         }
         if (!t->resident) continue;
         xg_st.load_reload++;
+        static unsigned logged;
+        if (logged < 16 && xg_frame > 600) {  /* past the intro: what keeps drawing memory into a target */
+            logged++;
+            printf("[gpu] reload %u (frame %llu): %08X/%u (%d,%d) %dx%d bpp %d into target %08X/%u %dx%d used %dx%d%s\n",
+                   logged, (unsigned long long)xg_frame, dst, dpitch, dx, dy, w, h, bpp, t->addr, t->pitch, t->w, t->h,
+                   t->uw, t->uh, dpitch == t->pitch && bpp == t->bpp ? "" : " (another layout)");
+        }
         if (dpitch == t->pitch && bpp == t->bpp && dst >= t->addr) {
             /* just the rectangle, over what eDRAM has: memory has the newest there, eDRAM everywhere else */
             uint32_t off = dst - t->addr;

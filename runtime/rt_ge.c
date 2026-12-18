@@ -3,6 +3,7 @@
  * Drawing is done by rt_gesoft.c. */
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 #include "rt_ge_internal.h"
 #include "rt_frames.h"
@@ -44,11 +45,23 @@ static void count_u32(GeCount *t, int n, uint32_t key) {
     }
 }
 
+/* the per-draw tables of the end-of-run report (vertex types, texture formats, blend modes, framebuffers): four
+ * searches a draw, off on the console unless RT_GE_STATS=1 */
+static int g_ge_tables = -1;
 static void note_prim(uint32_t op) {
     uint32_t vt = ge.cmd[GE_CMD_VERTEXTYPE] & 0xFFFFFF, prim = (op >> 16) & 7;
     ge_stats.prims++;
     ge_stats.prim_type[prim]++;
     ge_stats.vertices += op & 0xFFFF;
+    if (g_ge_tables < 0) {
+        const char *e = getenv("RT_GE_STATS");
+#if defined(__XSDK__)
+        g_ge_tables = e && atoi(e) != 0;
+#else
+        g_ge_tables = !(e && atoi(e) == 0);
+#endif
+    }
+    if (!g_ge_tables) return;
     count_u32(ge_stats.vtypes, GE_STAT_SLOTS, vt);
     if (vt & (1u << 23)) ge_stats.through++;
     if (ge.cmd[GE_CMD_CLEARMODE] & 1) ge_stats.clears++;

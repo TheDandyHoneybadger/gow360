@@ -12,6 +12,7 @@
  * Back + Start + LB + RB for two seconds to quit. A movie is skipped with Start or A. */
 
 #include <time.h>
+#include "rt_clock.h"
 
 #include "gow360_shaders.h"  /* xsdk_add_shaders: blit_vert, blit_frag */
 #include "xsdk/gpu.h"
@@ -47,11 +48,7 @@ static uint64_t g_quit_combo_since;
 static uint64_t g_rumble_end;
 static int g_rumbling;
 
-static uint64_t now_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
-}
+static uint64_t now_us(void) { return rt_clock_us(); }
 
 /* nanosleep is about a millisecond late on the console: sleep most of it, spin the rest */
 static void precise_sleep_us(uint64_t us) {

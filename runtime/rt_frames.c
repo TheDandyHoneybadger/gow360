@@ -25,6 +25,7 @@
 #include "rt_frames.h"
 #include "rt_gpu.h"
 #include "rt_ge_internal.h"
+#include "rt_clock.h"
 
 #define DISP_W 480
 #define DISP_H 272
@@ -56,9 +57,7 @@ static uint64_t host_us(void) {
     QueryPerformanceCounter(&c);
     return (uint64_t)(c.QuadPart * 1000000.0 / f.QuadPart);
 #else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+    return rt_clock_us();
 #endif
 }
 
