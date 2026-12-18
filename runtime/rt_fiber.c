@@ -165,7 +165,18 @@ int rt_fiber_threads;
  * an emulated kernel wait plus a wake-up by the host's scheduler on every switch. Default 20000; 0: always the
  * semaphore. */
 static unsigned g_fiber_spin;
-uint64_t rt_fiber_switches;  /* every switch, both kinds: rt_host_xsdk.inc reports it per frame */
+uint64_t rt_fiber_switches;
+
+/* Read once, before the first fiber of either kind: module_start's fiber is created before the scheduler's
+ * rt_fiber_init_main, and a thread already asleep on the semaphore is never woken by a spin post. */
+static void fiber_setup(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    const char *e = getenv("RT_FIBER_SPIN");
+    g_fiber_spin = e ? (unsigned)strtoul(e, NULL, 10) : 20000;  /* ping-pong 40x faster than the semaphore alone */
+    printf("[fiber] host threads taking turns (Xenia), not stack switches; spin %u\n", g_fiber_spin);
+}  /* every switch, both kinds: rt_host_xsdk.inc reports it per frame */
 
 /* go: 0 nothing posted, 1 posted (the fiber may run), 2 asleep on sem (a post must also sem_post) */
 struct RtFiber { void *sp; uint8_t *stack; RtFiberProc proc; void *arg; int thr, dead; sem_t sem; int go; };
@@ -214,9 +225,7 @@ RtFiber *rt_fiber_init_main(void) {
     if (rt_fiber_threads) {
         f->thr = 1;
         sem_init(&f->sem, 0, 0);
-        const char *e = getenv("RT_FIBER_SPIN");
-        g_fiber_spin = e ? (unsigned)strtoul(e, NULL, 10) : 20000;  /* ping-pong 40x faster than the semaphore alone */
-        printf("[fiber] host threads taking turns (Xenia), not stack switches; spin %u\n", g_fiber_spin);
+        fiber_setup();
     }
     return f;
 }
@@ -226,6 +235,7 @@ RtFiber *rt_fiber_create(size_t stack_size, RtFiberProc proc, void *arg) {
     f->proc = proc;
     f->arg = arg;
     if (rt_fiber_threads) {
+        fiber_setup();
         f->thr = 1;
         sem_init(&f->sem, 0, 0);
         pthread_attr_t at;
