@@ -1,0 +1,104 @@
+# Builds GoWLauncher.exe on Windows and uploads it as a workflow artifact.
+# No game data is used or available here: the launcher bundles only git-tracked sources and asks the player for
+# their own disc image. Releases are created manually by the maintainer, so this workflow publishes
+# nothing.
+name: launcher
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write      # build provenance, on tags only (below)
+      attestations: write
+    env:
+      # Artifact names can't contain "/", and a pull request's ref_name is "<number>/merge": name those "pr<number>".
+      ARTIFACT_REF: ${{ github.event_name == 'pull_request' && format('pr{0}', github.event.pull_request.number) || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # Same Python as the local build (3.15.0): the exe runs recomp.py in-process, and the byte-identical recomp
+      # output was verified with this version.
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15.0"
+
+      - name: Install build requirements
+        run: python -m pip install -r tools/requirements-dev.txt
+
+      # Every language table complete, every text of the window fits in every language, the bug-report zip
+      # (the window is laid out without being shown; no game data)
+      - name: Launcher check
+        run: python tools/check_launcher.py
+
+      - name: Build GoWLauncher.exe
+        run: python tools/build_launcher.py
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          # The exe is a windowed (GUI-subsystem) app, so `& $exe` does not wait and leaves $LASTEXITCODE unset:
+          # wait for each run and take its exit code from the process.
+          $exe = "build/launcher_dist/GoWLauncher.exe"
+          Start-Process $exe -ArgumentList "--check-tools" -Wait -NoNewWindow
+          $p = Start-Process $exe -ArgumentList "--print-command coo" -Wait -NoNewWindow -PassThru
+          if ($p.ExitCode -ne 0) { exit 1 }
+          Get-FileHash $exe -Algorithm SHA256 | Format-List
+
+      # The players' default toolchain: download llvm-mingw, CMake and Ninja (pinned SHA-256) like the launcher does
+      # and build gow_disc with it (the game itself needs the recompiled C from a disc, which CI never has).
+      - name: Portable toolchain check
+        run: python tools/check_portable_toolchain.py
+
+      # Players have no Git: fail if a Git fetch comes back (static scan + configure of both builds with Git hidden).
+      - name: No-Git check
+        run: python tools/check_no_git.py --full
+
+      # SHA256SUMS.txt for the release: the ZIP and the exe inside it (sha256sum format; check with `sha256sum -c`
+      # next to the ZIP, or compare with PowerShell's Get-FileHash)
+      - name: SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $zip = Get-Item build/launcher_dist/GoW_PSP_Launcher-v*.zip
+          Expand-Archive $zip.FullName build/sums_check -Force
+          $exe = Get-Item build/sums_check/GoW_PSP/GoWLauncher.exe
+          $lines = @("$((Get-FileHash $zip.FullName).Hash.ToLower())  $($zip.Name)",
+                     "$((Get-FileHash $exe.FullName).Hash.ToLower())  GoW_PSP/GoWLauncher.exe")
+          Set-Content build/launcher_dist/SHA256SUMS.txt ($lines -join "`n") -NoNewline -Encoding ascii
+          Get-Content build/launcher_dist/SHA256SUMS.txt
+
+      # For a release tag: a signed statement that this run built the ZIP and the exe from this commit, so anyone can
+      # check a download with `gh attestation verify <file> --repo DrummingBird1/gow-psp-recomp`
+      # (docs/troubleshooting.md). Publishes nothing else.
+      - name: Build provenance
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            build/launcher_dist/GoW_PSP_Launcher-v*.zip
+            build/sums_check/GoW_PSP/GoWLauncher.exe
+
+      # The release download: GoW_PSP_Launcher-v<VERSION>.zip (one GoW_PSP/ folder with the exe and README.txt)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: GoW_PSP_Launcher-${{ env.ARTIFACT_REF }}-${{ github.sha }}
+          path: |
+            build/launcher_dist/GoW_PSP_Launcher-v*.zip
+            build/launcher_dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: GoWLauncher-${{ env.ARTIFACT_REF }}-${{ github.sha }}
+          path: build/launcher_dist/GoWLauncher.exe
+          if-no-files-found: error
