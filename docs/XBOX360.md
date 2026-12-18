@@ -15,6 +15,7 @@ Dois SDKs são suportados pelo mesmo código:
 | Vídeo | GPU do xsdk (quad texturizado, shaders GLSL → microcódigo Xenos) | Direct3D 9 |
 | Áudio | `xsdk_audio` (6 canais float, 48 kHz) com reamostragem | XAudio2 |
 | Fibers | troca de contexto em assembly PowerPC (`rt_fiber.c`) | `CreateFiber` |
+| GE (listas de desenho) | thread própria (`rt_ge.c`, fila de listas e flips; `--ge-sync` desliga) | síncrona |
 
 ## O que o port muda no runtime
 

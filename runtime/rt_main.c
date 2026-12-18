@@ -344,6 +344,7 @@ static int run_boot(const BootOptions *o) {
     k_run_scheduler(cpu_ms);
     g_case_running = 0;
     g_stall_watch = 0;
+    rt_ge_wait_idle();
     rt_frames_close(k_now);
     rt_audio_shutdown(k_now);
     rt_gpu_report();  /* before the host shuts the device down */

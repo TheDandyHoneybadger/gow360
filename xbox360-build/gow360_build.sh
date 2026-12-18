@@ -167,6 +167,8 @@ if [ ! -f "$OUT/gow360_args.txt" ]; then
 # Opcoes extras do gow360 (uma por linha; "#" comeca um comentario). Tire o "#" da frente para ligar.
 # Desempenho no Xenia: espera ativa antes de dormir numa troca de thread (padrao 20000; 0 = so o semaforo)
 #--fiber-spin 20000
+# Listas de desenho na thread do jogo (o padrao e numa thread propria, ao lado do jogo)
+#--ge-sync
 # Para isolar erros de desenho:
 #--renderer soft
 #--gpu-show-memory

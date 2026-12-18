@@ -43,6 +43,7 @@ precisa da sua própria ISO (UCUS98653 ou UCUS98737).
 | `--no-tl-cache` | sem cache de vértices na GPU |
 | `--no-xf` | transformação na CPU numa thread só |
 | `--mute` | sem áudio |
+| `--ge-sync` | as listas de desenho rodam na thread do jogo (por padrão rodam numa thread própria, ao lado do jogo, como a GE do PSP) |
 | `--fiber-spin N` | Xenia: voltas de espera ativa numa troca de thread antes de dormir no semáforo (padrão 20000; `0` = o comportamento antigo) |
 
 No `gow360_args.txt`, `#` começa um comentário.
@@ -58,6 +59,10 @@ A cada 5 s o log mostra o FPS e onde vai o tempo de cada frame (números de exem
 [host] ms per frame: 9.10 display lists (geometry on the CPU + renderer), 2.30 present, 23.40 the rest (game code, waits)
 [host] fiber switches per frame: 850
 ```
+
+Com a GE na thread própria (o padrão), a segunda linha fica
+`ms per frame: GE thread X display lists + Y present; game thread waits Z for the GE`. O frame dura o maior dos
+dois lados: a thread da GE (X + Y) ou a do jogo (o frame menos Z). Z alto quer dizer que a GE é o gargalo.
 
 - **display lists** alto: geometria e renderizador (teste `--no-tl`, `--no-tl-join`, `--no-tl-cache`).
 - **the rest** alto: código do jogo ou trocas de thread. No Xenia, as fibers são threads do host que se revezam,

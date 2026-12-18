@@ -252,11 +252,20 @@ static int host_present(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t
         printf("[host] %.1f fps (frame %llu)\n", (frame - g_title_frame) * 1e6 / (double)(t - g_title_t), (unsigned long long)frame);
         {
             extern uint64_t rt_ge_total_us;  /* rt_ge.c: display lists, the renderer's work inside */
+            extern uint64_t rt_ge_wait_us;
+            extern int rt_ge_async;
             static uint64_t ge0, pr0;
             double fr = (double)(frame - g_title_frame ? frame - g_title_frame : 1);
-            printf("[host] ms per frame: %.2f display lists (geometry on the CPU + renderer), %.2f present, %.2f the rest "
-                   "(game code, waits)\n", (rt_ge_total_us - ge0) / 1000.0 / fr, (g_present_us - pr0) / 1000.0 / fr,
-                   (t - g_title_t) / 1000.0 / fr - (rt_ge_total_us - ge0) / 1000.0 / fr - (g_present_us - pr0) / 1000.0 / fr);
+            static uint64_t gw0;
+            if (rt_ge_async)  /* the GE's thread: lists + present; the game's: everything else, and its waits for the GE */
+                printf("[host] ms per frame: GE thread %.2f display lists + %.2f present; game thread waits %.2f for the GE "
+                       "(the frame is the longer of the two threads)\n", (rt_ge_total_us - ge0) / 1000.0 / fr,
+                       (g_present_us - pr0) / 1000.0 / fr, (rt_ge_wait_us - gw0) / 1000.0 / fr);
+            else
+                printf("[host] ms per frame: %.2f display lists (geometry on the CPU + renderer), %.2f present, %.2f the rest "
+                       "(game code, waits)\n", (rt_ge_total_us - ge0) / 1000.0 / fr, (g_present_us - pr0) / 1000.0 / fr,
+                       (t - g_title_t) / 1000.0 / fr - (rt_ge_total_us - ge0) / 1000.0 / fr - (g_present_us - pr0) / 1000.0 / fr);
+            gw0 = rt_ge_wait_us;
             extern uint64_t rt_fiber_switches;  /* rt_fiber.c: PSP threads and the game's script coroutines */
             static uint64_t sw0;
             printf("[host] fiber switches per frame: %.0f\n", (rt_fiber_switches - sw0) / fr);

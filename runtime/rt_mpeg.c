@@ -675,6 +675,7 @@ static void hle_MpegAvcDecode(RtCtx *c) {
         int bpp = m->pixel_mode == PIX_8888 ? 4 : 2, w = pic.width < (int)fw ? pic.width : (int)fw;
         uint32_t pitch = fw * (uint32_t)bpp;
         if (fw <= 2048 && valid_range(buffer, pitch * (uint32_t)pic.height)) {
+            rt_ge_wait_idle();  /* the GE's thread may still draw from there (rt_ge.h) */
             for (int y = 0; y < pic.height; y++) yuv_row(&pic, y, w, m->pixel_mode, rt_ptr(buffer + (uint32_t)y * pitch));
             rt_ge_cpu_wrote(buffer, pitch, w, pic.height, bpp);
         }

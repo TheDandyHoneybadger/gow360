@@ -156,6 +156,165 @@ void rt_ge_run(uint32_t list, uint32_t stall) {
     rt_ge_total_us += dt;
 }
 
+/* ---- the GE on its own thread (rt_ge.h) ---------------------------------------------------------------- */
+uint64_t rt_ge_wait_us;
+int rt_ge_async;
+static volatile int g_ge_closed;
+static uint32_t g_ge_submitted;  /* the last list id given (the caller's thread) */
+
+int rt_ge_closed(void) { return g_ge_closed; }
+
+#if defined(__XSDK__)
+#include <pthread.h>
+#include <stdlib.h>
+
+#define GEQ 64
+typedef struct {
+    int present;
+    uint32_t id, list, stall, addr, stride, format;
+    uint64_t frame, now;
+    RtGePresentFn fn;
+} GeItem;
+static GeItem g_q[GEQ];
+static uint32_t g_qin, g_qout;              /* items given, items done */
+static volatile uint32_t g_ge_done;          /* the last list id run */
+static uint32_t g_flip_in, g_flip_done;      /* flips given, flips done */
+static pthread_mutex_t g_gm = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_gwork = PTHREAD_COND_INITIALIZER, g_gdone = PTHREAD_COND_INITIALIZER;
+static int g_ge_started;
+
+static void *ge_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_gm);
+        while (g_qout == g_qin) pthread_cond_wait(&g_gwork, &g_gm);
+        GeItem it = g_q[g_qout % GEQ];
+        pthread_mutex_unlock(&g_gm);
+        if (it.present) {
+            if (it.fn(it.frame, it.now, it.addr, it.stride, it.format)) g_ge_closed = 1;
+        } else {
+            rt_ge_run(it.list, it.stall);
+        }
+        pthread_mutex_lock(&g_gm);
+        g_qout++;
+        if (it.present) g_flip_done++;
+        else g_ge_done = it.id;
+        pthread_cond_broadcast(&g_gdone);
+        pthread_mutex_unlock(&g_gm);
+    }
+    return NULL;
+}
+
+static int ge_async_on(void) {
+    if (!g_ge_started) {
+        g_ge_started = 1;
+        const char *e = getenv("RT_GE_ASYNC");
+        rt_ge_async = !(e && atoi(e) == 0);
+        if (rt_ge_async) {
+            pthread_attr_t at;
+            pthread_attr_init(&at);
+            pthread_attr_setstacksize(&at, 1u << 20);
+            pthread_t t;
+            if (pthread_create(&t, &at, ge_thread, NULL)) rt_ge_async = 0;
+            else pthread_detach(t);
+            pthread_attr_destroy(&at);
+        }
+        printf("[ge] display lists %s\n", rt_ge_async ? "on their own hardware thread (beside the game's)" : "on the game's thread");
+    }
+    return rt_ge_async;
+}
+
+/* waits, timed, with the lock held, until done() */
+#define GE_WAIT_UNTIL(cond) do {                                                    \
+        uint64_t w0_ = rt_frames_host_us();                                        \
+        while (!(cond)) pthread_cond_wait(&g_gdone, &g_gm);                        \
+        rt_ge_wait_us += rt_frames_host_us() - w0_;                                \
+    } while (0)
+
+static void ge_push(const GeItem *it) {
+    pthread_mutex_lock(&g_gm);
+    GE_WAIT_UNTIL(g_qin - g_qout < GEQ);
+    g_q[g_qin % GEQ] = *it;
+    g_qin++;
+    pthread_cond_signal(&g_gwork);
+    pthread_mutex_unlock(&g_gm);
+}
+
+void rt_ge_wait_idle(void) {
+    if (!g_ge_started || !rt_ge_async) return;
+    pthread_mutex_lock(&g_gm);
+    GE_WAIT_UNTIL(g_qout == g_qin);
+    pthread_mutex_unlock(&g_gm);
+}
+
+/* an id never given counts as the last one given */
+static uint32_t ge_clamp(uint32_t id) { return (int32_t)(id - g_ge_submitted) > 0 ? g_ge_submitted : id; }
+
+void rt_ge_wait_list(uint32_t id) {
+    if (!g_ge_started || !rt_ge_async) return;
+    id = ge_clamp(id);
+    pthread_mutex_lock(&g_gm);
+    GE_WAIT_UNTIL((int32_t)(g_ge_done - id) >= 0);
+    pthread_mutex_unlock(&g_gm);
+}
+
+int rt_ge_list_done(uint32_t id) {
+    if (!g_ge_started || !rt_ge_async) return 1;
+    return (int32_t)(g_ge_done - ge_clamp(id)) >= 0;
+}
+
+void rt_ge_submit_list(uint32_t id, uint32_t list, uint32_t stall) {
+    g_ge_submitted = id;
+    if (!ge_async_on() || stall) {
+        rt_ge_wait_idle();
+        rt_ge_run(list, stall);
+        if (rt_ge_async) {
+            pthread_mutex_lock(&g_gm);
+            g_ge_done = id;
+            pthread_mutex_unlock(&g_gm);
+        }
+        return;
+    }
+    GeItem it;
+    memset(&it, 0, sizeof(it));
+    it.id = id;
+    it.list = list;
+    it.stall = stall;
+    ge_push(&it);
+}
+
+void rt_ge_submit_present(RtGePresentFn present, uint64_t frame, uint64_t now_us, uint32_t addr, uint32_t stride,
+                          uint32_t format) {
+    if (!ge_async_on()) {
+        if (present(frame, now_us, addr, stride, format)) g_ge_closed = 1;
+        return;
+    }
+    pthread_mutex_lock(&g_gm);
+    GE_WAIT_UNTIL(g_flip_done == g_flip_in);  /* one flip in flight: the game runs at most a frame ahead */
+    g_flip_in++;
+    pthread_mutex_unlock(&g_gm);
+    GeItem it;
+    memset(&it, 0, sizeof(it));
+    it.present = 1;
+    it.fn = present;
+    it.frame = frame;
+    it.now = now_us;
+    it.addr = addr;
+    it.stride = stride;
+    it.format = format;
+    ge_push(&it);
+}
+#else
+void rt_ge_submit_list(uint32_t id, uint32_t list, uint32_t stall) { g_ge_submitted = id; rt_ge_run(list, stall); }
+void rt_ge_submit_present(RtGePresentFn present, uint64_t frame, uint64_t now_us, uint32_t addr, uint32_t stride,
+                          uint32_t format) {
+    if (present(frame, now_us, addr, stride, format)) g_ge_closed = 1;
+}
+int rt_ge_list_done(uint32_t id) { (void)id; return 1; }
+void rt_ge_wait_list(uint32_t id) { (void)id; }
+void rt_ge_wait_idle(void) {}
+#endif
+
 static const char *prim_names[8] = { "points", "lines", "line strip", "triangles", "tri strip", "tri fan", "sprites", "keep" };
 
 static void print_table(const char *title, const GeCount *t, int n, const char *fmt) {
@@ -165,6 +324,7 @@ static void print_table(const char *title, const GeCount *t, int n, const char *
 }
 
 void rt_ge_report(void) {
+    rt_ge_wait_idle();
     printf("[ge] %u lists, %u prims (%llu vertices), %u through-mode, %u clears, %u lit, %u skinned, %u morphed, %u patches, %u transfers, %u stalls, %u runaway\n",
            ge_stats.lists, ge_stats.prims, (unsigned long long)ge_stats.vertices, ge_stats.through, ge_stats.clears, ge_stats.lit,
            ge_stats.skinned, ge_stats.morphed, ge_stats.patches, ge_stats.transfers, ge_stats.stalls, ge_stats.runaway);

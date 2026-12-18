@@ -104,6 +104,13 @@ static void hle_DisplaySetMode(RtCtx *c) { RET(0); }
  * itself; like PPSSPP's ForceMax60FPS compat flag (set for these games), a flip to a new
  * framebuffer that comes early delays the calling thread until the next frame slot. */
 static uint64_t g_next_flip;
+static int flip(uint64_t frame, uint64_t now, uint32_t addr, uint32_t stride, uint32_t format) {
+    rt_frames_present(frame, now, addr, stride, format);
+    int closed = rt_host_present(frame, addr, stride, format);
+    rt_frames_after_present(frame, addr, stride, format);
+    ge_memory_changed();  /* the CPU may change textures before the next frame */
+    return closed;
+}
 static void hle_DisplaySetFrameBuf(RtCtx *c) {
     uint32_t prev = g_fb_addr;
     g_frames++;
@@ -112,11 +119,9 @@ static void hle_DisplaySetFrameBuf(RtCtx *c) {
         rt_log("[display] frame %llu: framebuffer %08X width %u format %u\n", (unsigned long long)g_frames, A0, A1, A2);
     rt_ge_skip_draw = g_frames + 1 < rt_fast_forward;  /* the next frame's drawing */
     if (rt_fast_forward && g_frames + 1 == rt_fast_forward) rt_log("[display] fast-forward over: drawing from frame %u\n", rt_fast_forward);
-    rt_frames_present(g_frames, k_now, A0, A1, A2);
-    int closed = rt_host_present(g_frames, A0, A1, A2);
-    rt_frames_after_present(g_frames, A0, A1, A2);
-    ge_memory_changed();  /* the CPU may change textures before the next frame */
-    if (closed) k_stop(RT_ABORT_HLE, 0, (uint32_t)g_frames, "window closed");
+    /* on the GE's thread when it has one, after the lists before this flip (rt_ge.h) */
+    rt_ge_submit_present(flip, g_frames, k_now, A0, A1, A2);
+    if (rt_ge_closed()) k_stop(RT_ABORT_HLE, 0, (uint32_t)g_frames, "window closed");
     if (rt_max_frames && g_frames >= rt_max_frames) k_stop(RT_ABORT_BUDGET, 0, (uint32_t)g_frames, "frame limit reached");
     if (A0 && prev && A0 != prev) {
         uint64_t now = k_now, wait = g_next_flip > now ? g_next_flip - now : 0;
@@ -140,12 +145,17 @@ static void hle_GeEdramGetSize(RtCtx *c) { RET(0x00200000u); }
 static void hle_GeEdramSetAddrTranslation(RtCtx *c) { RET(0x400u); }
 static void hle_GeListEnQueue(RtCtx *c) {
     g_ge_lists++;
-    rt_ge_run(A0, A1);
+    rt_ge_submit_list(g_ge_lists, A0, A1);
     if (g_ge_lists <= 3 || (g_ge_lists & (g_ge_lists - 1)) == 0)
         rt_log("[ge] display list #%u enqueued: list %08X stall %08X cb %d\n", g_ge_lists, A0, A1, (int)A2);
     RET(g_ge_lists);
 }
-static void hle_GeListSync(RtCtx *c) { RET(0); }  /* PSP_GE_LIST_COMPLETED */
+/* (id, mode): 0 waits for the list, 1 asks; PSP_GE_LIST_COMPLETED 0, PSP_GE_LIST_DRAWING 2 */
+static void hle_GeListSync(RtCtx *c) {
+    if (A1 == 1) { RET(rt_ge_list_done(A0) ? 0 : 2); return; }
+    rt_ge_wait_list(A0);
+    RET(0);
+}
 
 /* --- controller --------------------------------------------------------------- */
 /* SceCtrlData: TimeStamp, Buttons, Lx, Ly, 6 reserved bytes. Every entry gets the current
