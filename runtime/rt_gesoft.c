@@ -2136,6 +2136,8 @@ static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
     uint32_t mcol = (D(GE_CMD_MATERIALAMBIENT) & 0xFFFFFF) | (D(GE_CMD_MATERIALALPHA) & 0xFF) << 24;
     /* by content, not address: games copy vertices into the display list each frame (sceGuGetMemory), at another
      * place in the other of two lists, the same vertices */
+    static int use_cache = -1;
+    if (use_cache < 0) { const char *ev = getenv("RT_TL_CACHE"); use_cache = !(ev && atoi(ev) == 0); }
     uint64_t chash = hash_wide(p, bytes, 0x7E1);
     uint64_t key = chash * 0x9E3779B97F4A7C15ull ^ (uint64_t)D(GE_CMD_VERTEXTYPE) << 7 ^ (uint64_t)nv << 40;
     if (f->col < 4) key = hash_bytes((const uint8_t *)&mcol, 4, key);
@@ -2144,7 +2146,7 @@ static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
     if (f->morph > 1) key = hash_bytes((const uint8_t *)ge.morph, sizeof(float) * (size_t)f->morph, key ^ 3);
     key |= 1;
     TlEnt *e = &g_tlc[(key >> 11) & (TL_CACHE - 1)];
-    if (e->key == key && e->chash == chash && e->nv == nv) {
+    if (use_cache && e->key == key && e->chash == chash && e->nv == nv) {
         g_tl_hits++;
         *first = e->first;
         *slot = e->slot;

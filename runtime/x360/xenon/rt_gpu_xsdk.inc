@@ -1137,7 +1137,9 @@ void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, int slot, const uint32_t 
     int skinned = tl->c[0] > 0.5f;
     if (slot < 0 || slot >= GPU_TL_SLOTS) slot = 0;
     /* the batch before: the same everything but the bones, room for the indices, the slot free */
-    int join = xg_btl && xg_bt == ti && xg_box == ox && xg_boy == oy && xg_btex == tex && xg_bsrc == src && src != ti &&
+    static int use_join = -1;
+    if (use_join < 0) { const char *ev = getenv("RT_TL_JOIN"); use_join = !(ev && atoi(ev) == 0); }
+    int join = use_join && xg_btl && xg_bt == ti && xg_box == ox && xg_boy == oy && xg_btex == tex && xg_bsrc == src && src != ti &&
                xg_tl_nidx + nidx <= xg_tl_icap && (!skinned || !(xg_pal_used & (1u << slot))) && tl->cull == xg_tl.cull &&
                !memcmp(&xg_bd, d, sizeof(*d)) && !memcmp(tl->c, xg_tl.c, 8 * sizeof(float)) &&
                !memcmp(tl->c + 24, xg_tl.c + 24, (GPU_TL_NONBONE * 4 - 24) * sizeof(float)) &&

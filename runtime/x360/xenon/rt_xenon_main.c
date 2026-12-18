@@ -77,6 +77,8 @@ int main(int argc, char **argv) {
             /* the console's own switches, read here: --no-tl (transform on the CPU), --no-xf (one thread for it) */
             if (!strcmp(t, "--no-tl")) { setenv("RT_TL", "0", 1); printf("[xenon] hardware T&L off\n"); continue; }
             if (!strcmp(t, "--no-xf")) { setenv("RT_XF_THREADS", "0", 1); printf("[xenon] vertex threads off\n"); continue; }
+            if (!strcmp(t, "--no-tl-join")) { setenv("RT_TL_JOIN", "0", 1); printf("[xenon] T&L draws not joined\n"); continue; }
+            if (!strcmp(t, "--no-tl-cache")) { setenv("RT_TL_CACHE", "0", 1); printf("[xenon] T&L vertex cache off\n"); continue; }
             all[n++] = t;
             printf("[xenon] extra argument: %s\n", t);
         }
