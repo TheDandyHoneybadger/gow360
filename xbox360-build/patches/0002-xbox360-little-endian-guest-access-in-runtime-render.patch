@@ -1,0 +1,416 @@
+From 2f8974270370c2579df82bad3b23e2e8739a4919 Mon Sep 17 00:00:00 2001
+From: Isac <isac@local>
+Date: Sat, 12 Dec 2026 15:33:41 -0300
+Subject: [PATCH 02/29] xbox360: little-endian guest access in runtime
+ (renderer, audio, ATRAC, SAS, MPEG, kernel structs, SFO/savedata)
+
+---
+ runtime/psp_rt.h      | 18 ++++++++++++++++++
+ runtime/rt_atrac.c    | 11 +++++++----
+ runtime/rt_audio.c    |  6 ++++--
+ runtime/rt_debug.c    |  6 +++---
+ runtime/rt_gesoft.c   | 18 +++++++++---------
+ runtime/rt_gpu.c      |  4 ++--
+ runtime/rt_hle.c      |  2 +-
+ runtime/rt_mpeg.c     |  2 +-
+ runtime/rt_sas.c      | 22 ++++++++++++----------
+ runtime/rt_savedata.c | 16 ++++++++--------
+ runtime/rt_thread.c   |  8 ++++----
+ 11 files changed, 69 insertions(+), 44 deletions(-)
+
+diff --git a/runtime/psp_rt.h b/runtime/psp_rt.h
+index 7beb0cf..745201c 100644
+--- a/runtime/psp_rt.h
++++ b/runtime/psp_rt.h
+@@ -78,6 +78,24 @@ static inline void rt_w16(uint32_t a, uint16_t v) { memcpy(rt_ptr(a), &v, 2); }
+ static inline void rt_w8(uint32_t a, uint8_t v) { *rt_ptr(a) = v; }
+ #endif
+ 
++/* Little-endian access to guest bytes through a host pointer (rt_ptr result, decoded
++ * file data, SFO buffers). On x86 these are plain loads; on the 360 byte-reversed. */
++#if defined(_XBOX)
++static __forceinline uint32_t rt_ld16(const void *p) { return __loadshortbytereverse(0, p); }
++static __forceinline uint32_t rt_ld32(const void *p) { return __loadwordbytereverse(0, p); }
++static __forceinline void rt_st16(void *p, uint32_t v) { __storeshortbytereverse((unsigned short)v, 0, p); }
++static __forceinline void rt_st32(void *p, uint32_t v) { __storewordbytereverse(v, 0, p); }
++#else
++static inline uint32_t rt_ld16(const void *p) { uint16_t v; memcpy(&v, p, 2); return v; }
++static inline uint32_t rt_ld32(const void *p) { uint32_t v; memcpy(&v, p, 4); return v; }
++static inline void rt_st16(void *p, uint32_t v) { uint16_t t = (uint16_t)v; memcpy(p, &t, 2); }
++static inline void rt_st32(void *p, uint32_t v) { memcpy(p, &v, 4); }
++#endif
++static inline float rt_ldf(const void *p) { uint32_t u = rt_ld32(p); float f; memcpy(&f, &u, 4); return f; }
++/* Host arrays <-> guest memory, element by element. */
++static inline void rt_w16n(uint32_t a, const int16_t *s, size_t n) { size_t i; for (i = 0; i < n; i++) rt_w16(a + 2u * (uint32_t)i, (uint16_t)s[i]); }
++static inline void rt_w32n(uint32_t a, const uint32_t *s, size_t n) { size_t i; for (i = 0; i < n; i++) rt_w32(a + 4u * (uint32_t)i, s[i]); }
++
+ static inline uint32_t rt_lwl(uint32_t a, uint32_t rt) {
+     uint32_t shift = (a & 3) * 8, mem = rt_r32(a & ~3u);
+     return (rt & (0x00ffffffu >> shift)) | (mem << (24 - shift));
+diff --git a/runtime/rt_atrac.c b/runtime/rt_atrac.c
+index 9463945..26b6281 100644
+--- a/runtime/rt_atrac.c
++++ b/runtime/rt_atrac.c
+@@ -81,7 +81,7 @@ static int iclamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v;
+ 
+ /* --- file headers (PPSSPP Core/Util/AtracTrack.cpp) ----------------------------------------- */
+ static uint32_t rd16(const uint8_t *p, int *o) { uint32_t v = p[*o] | p[*o + 1] << 8; *o += 2; return v; }
+-static uint32_t rd32(const uint8_t *p, int *o) { uint32_t v; memcpy(&v, p + *o, 4); *o += 4; return v; }
++static uint32_t rd32(const uint8_t *p, int *o) { uint32_t v = rt_ld32(p + *o); *o += 4; return v; }
+ 
+ static const uint8_t g_at3plus_guid_tail[16] = {
+     0xBF, 0xAA, 0x23, 0xE9, 0x58, 0xCB, 0x71, 0x44, 0xA1, 0x19, 0xFF, 0xFA, 0x01, 0xE4, 0xCE, 0x62,
+@@ -352,13 +352,16 @@ static uint32_t decode_internal(Atrac *a, uint32_t out_addr, int *num_samples, i
+     else in = i->secondBuffer + (uint32_t)i->secondStreamOff;
+ 
+     int got = 0;
+-    int16_t *dst = out_addr && i->numSkipFrames == 0 && n == spf ? (int16_t *)rt_ptr(out_addr) : a->temp;
++    /* always decode to host memory: the samples must be stored little-endian in the guest */
++    const int direct = out_addr && i->numSkipFrames == 0 && n == spf;
++    int16_t *dst = a->temp;
+     if (!a->dec || rt_at3dec_decode(a->dec, rt_ptr(in), dst, a->outChannels, &got) < 0) {
+         *finish = 0;
+         a->codecErr = 0x20B;
+         g_decode_errors++;
+         return ERR_API_FAIL;
+     }
++    if (direct) rt_w16n(out_addr, a->temp, (size_t)spf * a->outChannels);
+     a->codecErr = 0;
+     a->frames++;
+     g_decoded_frames++;
+@@ -372,7 +375,7 @@ static uint32_t decode_internal(Atrac *a, uint32_t out_addr, int *num_samples, i
+              * the frame's first n samples; we take them from the decode position on, so playback
+              * stays continuous across the cut */
+             const int from = i->decodePos & frame_mask(i);
+-            memcpy(rt_ptr(out_addr), a->temp + from * a->outChannels, (size_t)n * a->outChannels * 2);
++            rt_w16n(out_addr, a->temp + from * a->outChannels, (size_t)n * a->outChannels);
+         }
+         i->decodePos += n;
+         if (i->loopEnd != 0 && i->loopNum != 0 && i->decodePos > i->loopEnd) {
+@@ -763,7 +766,7 @@ static void hle_AtracGetBufferInfoForResetting(RtCtx *c) {
+     ResetInfo r;
+     reset_info(i, pos, &r);
+     uint32_t w[8] = { r.ptr, r.writable, r.min, r.file_pos, i->buffer, 0, 0, 0 };
+-    memcpy(rt_ptr(A2), w, sizeof(w));
++    rt_w32n(A2, w, 8);
+     int skipped;
+     uint32_t ret = skip_frames(a, &skipped);  /* yes, this skips frames (PPSSPP, hardware tests) */
+     if (skipped) delay_ret(c, ret, 300);
+diff --git a/runtime/rt_audio.c b/runtime/rt_audio.c
+index 731288e..f63f256 100644
+--- a/runtime/rt_audio.c
++++ b/runtime/rt_audio.c
+@@ -245,14 +245,16 @@ static uint64_t ch_queue(AudioCh *ch, uint32_t addr) {
+         }
+         int vol = ch->music ? g_music_vol : g_sfx_vol;
+         if (vol != 100) { lv = lv * vol / 100; rv = rv * vol / 100; }
+-        const int16_t *s = (const int16_t *)rt_ptr(addr);
++        const uint8_t *s = rt_ptr(addr);
++#define S16(k) ((int32_t)(int16_t)rt_ld16(s + 2 * (k)))
+         if (start + n > g_flushed + RING) n = (uint32_t)(g_flushed + RING - start);
+         for (uint32_t i = 0; i < n; i++) {
+             int32_t *m = g_ring + ((start + i) & (RING - 1)) * 2;
+-            int32_t l = mono ? s[i] : s[i * 2], r = mono ? s[i] : s[i * 2 + 1];
++            int32_t l = mono ? S16(i) : S16(i * 2), r = mono ? S16(i) : S16(i * 2 + 1);
+             m[0] += (int32_t)((l * lv) >> 15);
+             m[1] += (int32_t)((r * rv) >> 15);
+         }
++#undef S16
+         ch->end = start + ch->samples;
+         ch->blocks++;
+     }
+diff --git a/runtime/rt_debug.c b/runtime/rt_debug.c
+index 984e9eb..62ed45e 100644
+--- a/runtime/rt_debug.c
++++ b/runtime/rt_debug.c
+@@ -266,7 +266,7 @@ static void warp_coo(void) {
+ static uint32_t gos_find_menu(void) {
+     const uint32_t *p = (const uint32_t *)rt_ptr(0x08800000u);
+     for (uint32_t k = 3; k < 0x01800000u / 4; k++)
+-        if (p[k] == GOS_MENU_VTABLE) return 0x08800000u + 4 * (k - 3);
++        if (rt_ld32(&p[k]) == GOS_MENU_VTABLE) return 0x08800000u + 4 * (k - 3);
+     return 0;
+ }
+ 
+@@ -390,7 +390,7 @@ static void god(void) {
+     float cur = rt_rf(c + g->health_cur), max = rt_rf(c + g->health_max);
+     if (cur <= 0.0f && max > 0.0f && !g_deaths++) rt_log("[debug] Kratos died (health %.1f) despite --god\n", cur);
+     if (max > 0.0f && cur < max) {
+-        memcpy(rt_ptr(c + g->health_cur), &max, 4);
++        { uint32_t u; memcpy(&u, &max, 4); rt_w32(c + g->health_cur, u); }
+         if (!g_god_refills++) rt_log("[debug] god mode: health %.1f -> %.1f (component %08X)\n", cur, max, c);
+     }
+ }
+@@ -488,7 +488,7 @@ static void qte_sweep(void) {
+     uint32_t left = 0x0A000000u - g_qte_sweep;
+     uint32_t words = (left < 0x100000u ? left : 0x100000u) / 4;  /* 1 MB a frame: all of user RAM in 21 frames */
+     for (uint32_t k = 0; k < words; k++) {
+-        if (p[k] != g_qte_vt) continue;
++        if (rt_ld32(&p[k]) != g_qte_vt) continue;
+         uint32_t obj = g_qte_sweep + 4 * k - 0xCu, seen = 0;
+         for (int j = 0; j < g_qte_n; j++) seen |= g_qte_obj[j] == obj;
+         if (!seen && g_qte_n < QTE_MAX) g_qte_obj[g_qte_n++] = obj;
+diff --git a/runtime/rt_gesoft.c b/runtime/rt_gesoft.c
+index ceea167..f2e1969 100644
+--- a/runtime/rt_gesoft.c
++++ b/runtime/rt_gesoft.c
+@@ -33,8 +33,8 @@ static inline int imin(int a, int b) { return a < b ? a : b; }
+ static inline int imax(int a, int b) { return a > b ? a : b; }
+ static inline int iclamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+ static inline uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | (p[1] << 8)); }
+-static inline uint32_t rd32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+-static inline float rdf(const uint8_t *p) { float v; memcpy(&v, p, 4); return v; }
++static inline uint32_t rd32(const uint8_t *p) { return rt_ld32(p); }
++static inline float rdf(const uint8_t *p) { return rt_ldf(p); }
+ 
+ HOT_INLINE int cmp(int func, int a, int b) {
+     switch (func) {
+@@ -813,14 +813,14 @@ static void write_fb(const Raster *rs, uint8_t *p, uint32_t c, uint32_t raw_old,
+     case 0: { uint32_t m = to565(mask), v = (to565(c) & ~m) | (raw_old & m); p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); break; }
+     case 1: { uint32_t m = to5551(mask), v = (to5551(c) & ~m) | (raw_old & m); p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); break; }
+     case 2: { uint32_t m = to4444(mask), v = (to4444(c) & ~m) | (raw_old & m); p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); break; }
+-    default: { uint32_t v = (c & ~mask) | (raw_old & mask); memcpy(p, &v, 4); break; }
++    default: { uint32_t v = (c & ~mask) | (raw_old & mask); rt_st32(p, v); break; }
+     }
+ }
+ 
+ static void write_stencil(const Raster *rs, uint8_t *p, uint32_t raw_old, int st) {
+     if (R.fmt == 3) {
+         uint32_t m = R.wmask | 0x00FFFFFF, v = (raw_old & m) | (((uint32_t)st << 24) & ~m);
+-        memcpy(p, &v, 4);
++        rt_st32(p, v);
+     } else if (R.fmt == 1) {
+         if (to5551(R.wmask) & 0x8000) return;
+         uint32_t v = (raw_old & 0x7FFF) | ((st & 0x80) << 8);
+@@ -887,26 +887,26 @@ static void put_pixel(Ctx *cx, int x, int y, int z, int fog, const int cin[4]) {
+         }
+     }
+     uint8_t *fp = R.fb + ((size_t)y * R.fbstride + x) * R.bpp;
+-    uint16_t *zp = (uint16_t *)(R.zb + ((size_t)y * R.zbstride + x) * 2);
++    uint8_t *zp = R.zb + ((size_t)y * R.zbstride + x) * 2;
+     uint32_t raw_old, old = read_fb(rs, fp, &raw_old);
+     int st = R.clear ? c[3] : stencil_of(rs, old);
+     if (R.clear) {
+-        if (R.clear_depth) *zp = (uint16_t)z;
++        if (R.clear_depth) rt_st16(zp, (uint32_t)z);
+     } else if (R.stest) {
+         int sv = R.smask != 0xFF ? st & R.smask : st, ref = R.sref & R.smask;
+         if (!cmp(R.sfunc, ref, sv)) {
+             write_stencil(rs, fp, raw_old, stencil_op(rs, R.sfail, st));
+             return;
+         }
+-        if (R.zfunc != CMP_ALWAYS && !cmp(R.zfunc, z, *zp)) {
++        if (R.zfunc != CMP_ALWAYS && !cmp(R.zfunc, z, (int)rt_ld16(zp))) {
+             write_stencil(rs, fp, raw_old, stencil_op(rs, R.zfail, st));
+             return;
+         }
+         st = stencil_op(rs, R.zpass, st);
+-    } else if (R.zfunc != CMP_ALWAYS && !cmp(R.zfunc, z, *zp)) {
++    } else if (R.zfunc != CMP_ALWAYS && !cmp(R.zfunc, z, (int)rt_ld16(zp))) {
+         return;
+     }
+-    if (R.zwrite) *zp = (uint16_t)z;
++    if (R.zwrite) rt_st16(zp, (uint32_t)z);
+     uint32_t nc;
+     if (R.blend) {
+         int d[4] = { (int)(old & 0xFF), (int)((old >> 8) & 0xFF), (int)((old >> 16) & 0xFF), (int)(old >> 24) }, o[3];
+diff --git a/runtime/rt_gpu.c b/runtime/rt_gpu.c
+index 7b83b1e..506b1c1 100644
+--- a/runtime/rt_gpu.c
++++ b/runtime/rt_gpu.c
+@@ -241,7 +241,7 @@ static uint32_t pixel_in(const uint8_t *p, int fmt) {
+     case 2:
+         r = v & 15; g = (v >> 4) & 15; b = (v >> 8) & 15; a = v >> 12;
+         return r * 17 | (g * 17) << 8 | (b * 17) << 16 | (a * 17) << 24;
+-    default: { uint32_t c; memcpy(&c, p, 4); return c; }
++    default: return rt_ld32(p);
+     }
+ }
+ 
+@@ -251,7 +251,7 @@ static void pixel_out(uint8_t *p, uint32_t c, int fmt) {
+     case 0: v = ((c >> 3) & 0x1F) | (((c >> 10) & 0x3F) << 5) | (((c >> 19) & 0x1F) << 11); break;
+     case 1: v = ((c >> 3) & 0x1F) | (((c >> 11) & 0x1F) << 5) | (((c >> 19) & 0x1F) << 10) | ((c >> 31) << 15); break;
+     case 2: v = ((c >> 4) & 0xF) | (((c >> 12) & 0xF) << 4) | (((c >> 20) & 0xF) << 8) | (((c >> 28) & 0xF) << 12); break;
+-    default: memcpy(p, &c, 4); return;
++    default: rt_st32(p, c); return;
+     }
+     p[0] = (uint8_t)v;
+     p[1] = (uint8_t)(v >> 8);
+diff --git a/runtime/rt_hle.c b/runtime/rt_hle.c
+index ea1ca59..af01457 100644
+--- a/runtime/rt_hle.c
++++ b/runtime/rt_hle.c
+@@ -188,7 +188,7 @@ static void hle_RtcGetCurrentClockLocalTime(RtCtx *c) {
+     struct tm *tm = localtime(&now);
+     uint16_t v[6] = { (uint16_t)(tm->tm_year + 1900), (uint16_t)(tm->tm_mon + 1), (uint16_t)tm->tm_mday,
+                       (uint16_t)tm->tm_hour, (uint16_t)tm->tm_min, (uint16_t)tm->tm_sec };
+-    memcpy(rt_ptr(A0), v, sizeof(v));
++    { int k; for (k = 0; k < 6; k++) rt_w16(A0 + 2u * (uint32_t)k, v[k]); }
+     rt_w32(A0 + 12, (uint32_t)(us % 1000000u));
+     RET(0);
+ }
+diff --git a/runtime/rt_mpeg.c b/runtime/rt_mpeg.c
+index c764e28..183d451 100644
+--- a/runtime/rt_mpeg.c
++++ b/runtime/rt_mpeg.c
+@@ -707,7 +707,7 @@ static void hle_MpegAtracDecode(RtCtx *c) {
+         int16_t pcm[4096 * 2];
+         int n = decode_audio(m, pcm);
+         if (n > 2048) n = 2048;
+-        memcpy(rt_ptr(A2), pcm, (size_t)n * 4);
++        rt_w16n(A2, pcm, (size_t)n * 2);
+     }
+     delay_us(DELAY_ATRAC_DECODE);
+     RET(0);
+diff --git a/runtime/rt_sas.c b/runtime/rt_sas.c
+index be6ff57..8ae135a 100644
+--- a/runtime/rt_sas.c
++++ b/runtime/rt_sas.c
+@@ -255,7 +255,7 @@ static void pcm_get(Voice *v, int16_t *out, int n) {
+     while (n > 0) {
+         uint32_t size = v->pcm_size - v->pcm_index < (uint32_t)n ? v->pcm_size - v->pcm_index : (uint32_t)n;
+         if (!v->on) { v->pcm_index = 0; break; }
+-        memcpy(out, rt_ptr(v->pcm_addr + v->pcm_index * 2), size * 2);
++        { const uint8_t *src = rt_ptr(v->pcm_addr + v->pcm_index * 2); uint32_t k; for (k = 0; k < size; k++) out[k] = (int16_t)rt_ld16(src + 2 * k); }
+         v->pcm_index += size;
+         n -= (int)size;
+         out += size;
+@@ -424,7 +424,8 @@ static void sas_mix(Sas *s, uint32_t out_addr, uint32_t in_addr, int lvol, int r
+         memset(s->mix, 0, sizeof(int32_t) * (size_t)g * 2);
+         memset(s->send, 0, sizeof(int32_t) * (size_t)g * 2);
+     }
+-    int16_t *out = (int16_t *)rt_ptr(out_addr);
++    uint8_t *out = rt_ptr(out_addr);
++#define OUT16(k, v) rt_st16(out + 2 * (k), (uint16_t)(v))
+     if (s->output_mode == 0) {
+         const int dry = s->dry_on, wet = s->wet_on;
+         if (wet) {
+@@ -434,23 +435,24 @@ static void sas_mix(Sas *s, uint32_t out_addr, uint32_t in_addr, int lvol, int r
+             }
+             rev_process(s, s->wet, s->send22, g / 2, s->rev_vol_l << 3, s->rev_vol_r << 3);
+         }
+-        const int16_t *in = in_addr ? (const int16_t *)rt_ptr(in_addr) : NULL;
++        const uint8_t *in = in_addr ? rt_ptr(in_addr) : NULL;
+         for (int i = 0; i < g * 2; i += 2) {
+             int l = 0, r = 0;
+-            if (in) { l = in[i] * lvol >> 12; r = in[i + 1] * rvol >> 12; }
++            if (in) { l = (int16_t)rt_ld16(in + 2 * i) * lvol >> 12; r = (int16_t)rt_ld16(in + 2 * (i + 1)) * rvol >> 12; }
+             if (dry) { l += s->mix[i]; r += s->mix[i + 1]; }
+             if (wet) { l += s->wet[i]; r += s->wet[i + 1]; }
+-            out[i] = clamp16(l);
+-            out[i + 1] = clamp16(r);
++            OUT16(i, clamp16(l));
++            OUT16(i + 1, clamp16(r));
+         }
+     } else {  /* raw: dry L, dry R, send L, send R planes */
+         for (int i = 0; i < g; i++) {
+-            out[i] = clamp16(s->mix[i * 2]);
+-            out[g + i] = clamp16(s->mix[i * 2 + 1]);
+-            out[g * 2 + i] = clamp16(s->send[i * 2]);
+-            out[g * 3 + i] = clamp16(s->send[i * 2 + 1]);
++            OUT16(i, clamp16(s->mix[i * 2]));
++            OUT16(g + i, clamp16(s->mix[i * 2 + 1]));
++            OUT16(g * 2 + i, clamp16(s->send[i * 2]));
++            OUT16(g * 3 + i, clamp16(s->send[i * 2 + 1]));
+         }
+     }
++#undef OUT16
+     memset(s->mix, 0, sizeof(int32_t) * (size_t)g * 2);
+     memset(s->send, 0, sizeof(int32_t) * (size_t)g * 2);
+     s->mixes++;
+diff --git a/runtime/rt_savedata.c b/runtime/rt_savedata.c
+index 9bffa7c..366808e 100644
+--- a/runtime/rt_savedata.c
++++ b/runtime/rt_savedata.c
+@@ -269,12 +269,12 @@ static int sfo_read(Sfo *s, const char *path) {
+     uint8_t *b = host_read(path, &n);
+     if (!b) return 0;
+     uint32_t h[5];
+-    if (n < 20 || (memcpy(h, b, 20), h[0] != 0x46535000u) || h[2] > n || h[3] > n) { free(b); return 0; }
++    if (n < 20 || (h[0] = rt_ld32(b), h[1] = rt_ld32(b + 4), h[2] = rt_ld32(b + 8), h[3] = rt_ld32(b + 12), h[4] = rt_ld32(b + 16), h[0] != 0x46535000u) || h[2] > n || h[3] > n) { free(b); return 0; }
+     for (uint32_t i = 0; i < h[4] && 20 + i * 16 + 16 <= n; i++) {
+         const uint8_t *ix = b + 20 + i * 16;
+         uint16_t koff, fmt;
+         uint32_t len, max, doff;
+-        memcpy(&koff, ix, 2); memcpy(&fmt, ix + 2, 2); memcpy(&len, ix + 4, 4); memcpy(&max, ix + 8, 4); memcpy(&doff, ix + 12, 4);
++        koff = (uint16_t)rt_ld16(ix); fmt = (uint16_t)rt_ld16(ix + 2); len = rt_ld32(ix + 4); max = rt_ld32(ix + 8); doff = rt_ld32(ix + 12);
+         size_t k = h[2] + koff, d = h[3] + doff;
+         if (k >= n || d >= n) break;
+         char key[32];
+@@ -282,7 +282,7 @@ static int sfo_read(Sfo *s, const char *path) {
+         while (k + kl < n && b[k + kl] && kl < sizeof(key) - 1) { key[kl] = (char)b[k + kl]; kl++; }
+         key[kl] = 0;
+         if (!kl) continue;
+-        if (fmt == 0x0404 && d + 4 <= n) { uint32_t v; memcpy(&v, b + d, 4); sfo_set_int(s, key, v, max); }
++        if (fmt == 0x0404 && d + 4 <= n) { uint32_t v = rt_ld32(b + d); sfo_set_int(s, key, v, max); }
+         else if (fmt == 0x0004 && d + len <= n) sfo_set_bin(s, key, b + d, len, max);
+         else if (fmt == 0x0204) sfo_set_str(s, key, (const char *)b + d, n - d < max ? n - d : max, max ? max : 1);
+     }
+@@ -297,16 +297,16 @@ static int sfo_write(const Sfo *s, const char *path) {
+     uint32_t ktab = 20 + 16 * (uint32_t)s->n, dtab = ktab + keys, total = dtab + data;
+     uint8_t *b = (uint8_t *)calloc(1, total);
+     uint32_t h[5] = { 0x46535000u, 0x00000101u, ktab, dtab, (uint32_t)s->n };
+-    memcpy(b, h, 20);
++    { int k; for (k = 0; k < 5; k++) rt_st32(b + 4 * k, h[k]); }
+     uint32_t ko = 0, dof = 0;
+     for (int i = 0; i < s->n; i++) {
+         const SfoVal *e = &s->v[i];
+         uint16_t koff = (uint16_t)ko, fmt = e->type == SFO_INT ? 0x0404 : e->type == SFO_UTF8 ? 0x0204 : 0x0004;
+         uint32_t len = e->type == SFO_INT ? 4 : e->len;
+         uint8_t *ix = b + 20 + i * 16;
+-        memcpy(ix, &koff, 2); memcpy(ix + 2, &fmt, 2); memcpy(ix + 4, &len, 4); memcpy(ix + 8, &e->max, 4); memcpy(ix + 12, &dof, 4);
++        rt_st16(ix, koff); rt_st16(ix + 2, fmt); rt_st32(ix + 4, len); rt_st32(ix + 8, e->max); rt_st32(ix + 12, dof);
+         memcpy(b + ktab + ko, e->key, strlen(e->key) + 1);
+-        if (e->type == SFO_INT) memcpy(b + dtab + dof, &e->i, 4);
++        if (e->type == SFO_INT) rt_st32(b + dtab + dof, e->i);
+         else memcpy(b + dtab + dof, e->data, len < e->max ? len : e->max);
+         ko += (uint32_t)strlen(e->key) + 1;
+         dof += e->max;
+@@ -324,8 +324,8 @@ static uint64_t g_pending_at;
+ static int g_action, g_io_done;
+ static uint64_t g_loads, g_saves, g_inits;
+ 
+-static uint32_t rq32(uint32_t off) { uint32_t v; memcpy(&v, g_rq + off, 4); return v; }
+-static void wq32(uint32_t off, uint32_t v) { memcpy(g_rq + off, &v, 4); }
++static uint32_t rq32(uint32_t off) { return rt_ld32(g_rq + off); }
++static void wq32(uint32_t off, uint32_t v) { rt_st32(g_rq + off, v); }
+ static void rq_str(uint32_t off, size_t field, char *out, size_t outsz) {
+     size_t n = 0;
+     while (n < field && n + 1 < outsz && g_rq[off + n]) { out[n] = (char)g_rq[off + n]; n++; }
+diff --git a/runtime/rt_thread.c b/runtime/rt_thread.c
+index 2414a6f..a088db2 100644
+--- a/runtime/rt_thread.c
++++ b/runtime/rt_thread.c
+@@ -420,9 +420,9 @@ static void hle_ReferThreadStatus(RtCtx *c) {
+     memset(info, 0, sizeof(info));
+     uint32_t v[] = { t->attr, (uint32_t)t->status, t->entry, t->stack_addr, t->stack_size, t->gp, (uint32_t)t->init_prio,
+                      (uint32_t)t->prio, (uint32_t)t->wait_type, (uint32_t)t->wait_id, 0, (uint32_t)t->exit_status };
+-    memcpy(info, &size, 4);
++    rt_st32(info, size);
+     memcpy(info + 4, t->name, 32);
+-    memcpy(info + 36, v, sizeof(v));
++    { size_t k; for (k = 0; k < sizeof(v) / 4; k++) rt_st32(info + 36 + 4 * k, v[k]); }
+     memcpy(rt_ptr(A1), info, size < sizeof(info) ? size : sizeof(info));
+     RET(0);
+ }
+@@ -520,7 +520,7 @@ static void hle_ReferSemaStatus(RtCtx *c) {
+     KThread *w[MAX_WAITERS];
+     uint32_t v[] = { s->attr, 0, (uint32_t)s->count, (uint32_t)s->max, (uint32_t)k_waiters(WT_SEMA, s->uid, 0, w, MAX_WAITERS) };
+     memcpy(rt_ptr(A1 + 4), s->name, 32);
+-    memcpy(rt_ptr(A1 + 36), v, sizeof(v));
++    rt_w32n(A1 + 36, v, sizeof(v) / 4);
+     RET(0);
+ }
+ 
+@@ -605,7 +605,7 @@ static void hle_ReferEventFlagStatus(RtCtx *c) {
+     KThread *w[MAX_WAITERS];
+     uint32_t v[] = { e->attr, e->init, e->bits, (uint32_t)k_waiters(WT_EVF, e->uid, 0, w, MAX_WAITERS) };
+     memcpy(rt_ptr(A1 + 4), e->name, 32);
+-    memcpy(rt_ptr(A1 + 36), v, sizeof(v));
++    rt_w32n(A1 + 36, v, sizeof(v) / 4);
+     RET(0);
+ }
+ 
+-- 
+2.43.0
+

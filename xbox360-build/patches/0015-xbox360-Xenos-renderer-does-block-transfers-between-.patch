@@ -1,0 +1,182 @@
+From d5ba6440c6df553bcba19a54ac52aecdeea08caf Mon Sep 17 00:00:00 2001
+From: gow360 <gow360@local>
+Date: Thu, 17 Dec 2026 03:34:36 -0300
+Subject: [PATCH 15/29] xbox360: Xenos renderer does block transfers between
+ targets on the GPU
+
+---
+ runtime/x360/xenon/rt_gpu_xsdk.inc | 116 ++++++++++++++++++++++++++++-
+ 1 file changed, 112 insertions(+), 4 deletions(-)
+
+diff --git a/runtime/x360/xenon/rt_gpu_xsdk.inc b/runtime/x360/xenon/rt_gpu_xsdk.inc
+index 470b437..3a40d10 100644
+--- a/runtime/x360/xenon/rt_gpu_xsdk.inc
++++ b/runtime/x360/xenon/rt_gpu_xsdk.inc
+@@ -86,7 +86,7 @@ static int xg_nsamp;
+ static XsdkSamplerState xg_point;
+ static struct {
+     uint64_t draws, batches, verts, writebacks, loads, tex_uploads, target_switches, rtt, cpu_writes, logic;
+-    uint64_t parks, restores, load_new, load_fmt, load_reload, load_px, new_targets, stage_waits;
++    uint64_t parks, restores, load_new, load_fmt, load_reload, load_px, new_targets, stage_waits, gpu_copies, tx_targets;
+ } xg_st;
+ 
+ /* the batch being gathered */
+@@ -927,13 +927,114 @@ static void xg_span(uint32_t base, uint32_t pitch, int x, int y, int w, int h, i
+     *a1 = base + (uint32_t)(y + h - 1) * pitch + (uint32_t)((x + w) * bpp);
+ }
+ 
++/* The target holding a w x h rectangle at (x, y) of the image at addr (pitch bytes a row), and the rectangle's place
++ * in it; -1 if none holds it whole. */
++static int xg_find(uint32_t addr, uint32_t pitch, int bpp, int x, int y, int w, int h, int *tx, int *ty) {
++    for (int i = 0; i < XG_SLOTS; i++) {
++        const XgTarget *t = &xg_t[i];
++        if (!t->used || t->pitch != pitch || t->bpp != bpp || addr < t->addr) continue;
++        uint32_t off = addr - t->addr;
++        if (off / pitch >= (uint32_t)t->h) continue;
++        int x0 = (int)(off % pitch) / bpp + x, y0 = (int)(off / pitch) + y;
++        if (x0 + w > t->w || y0 + h > t->h) continue;
++        *tx = x0;
++        *ty = y0;
++        return i;
++    }
++    return -1;
++}
++
++/* A block transfer between targets, drawn on the GPU: what xg_tx says, set by rt_gpu_transfer_begin. */
++static struct { int on, src, sx, sy, dst, dx, dy, w, h; } xg_tx;
++
++static void xg_gpu_copy(void) {
++    XgTarget *S = &xg_t[xg_tx.src], *D = &xg_t[xg_tx.dst];
++    xg_flush_batch();
++    if (!xg_resolve_color(xg_tx.src)) return;
++    int keep = xg_bsrc;
++    xg_bsrc = xg_tx.src;  /* not parked away while D comes into eDRAM */
++    int ok = xg_make_resident(xg_tx.dst, 0);
++    xg_bsrc = keep;
++    if (!ok) return;
++    xg_set_target(xg_tx.dst);
++    int x0 = xg_tx.dx, y0 = xg_tx.dy, x1 = x0 + xg_tx.w, y1 = y0 + xg_tx.h;
++    float l = 2.0f * (x0 - 0.5f) / D->w - 1.0f, r = 2.0f * (x1 - 0.5f) / D->w - 1.0f;
++    float tp = 1.0f - 2.0f * (y0 - 0.5f) / D->h, bt = 1.0f - 2.0f * (y1 - 0.5f) / D->h;
++    float u0 = (float)xg_tx.sx / S->w, u1 = (float)(xg_tx.sx + xg_tx.w) / S->w;
++    float v0 = (float)xg_tx.sy / S->h, v1 = (float)(xg_tx.sy + xg_tx.h) / S->h;
++    const float q[16] = { l, tp, u0, v0,   r, tp, u1, v0,   l, bt, u0, v1,   r, bt, u1, v1 };
++    uint32_t off = xg_ring_take(sizeof(q));
++    volatile uint32_t *d = xg_ring + off / 4;
++    for (int k = 0; k < 16; k++) xg_put(d + k, q[k]);
++    xsdk_gpu_invalidate(xg_ring_addr + off, sizeof(q));
++    static const XsdkBlend b = { XSDK_BLEND_ONE, XSDK_BLEND_ZERO, XSDK_BLEND_OP_ADD, XSDK_BLEND_ONE, XSDK_BLEND_ZERO,
++                                 XSDK_BLEND_OP_ADD, XSDK_WRITE_ALL, false };
++    XsdkBlendState bs;
++    xsdk_gpu_blend_state(&bs, &b);
++    xsdk_gpu_set_blend(&bs);
++    XsdkDepthStencil ds;
++    memset(&ds, 0, sizeof(ds));
++    XsdkDepthStencilState dss;
++    xsdk_gpu_depth_stencil_state(&dss, &ds);
++    xsdk_gpu_set_depth_stencil(&dss);
++    xsdk_gpu_set_scissor((uint32_t)x0, (uint32_t)y0, (uint32_t)xg_tx.w, (uint32_t)xg_tx.h);
++    xsdk_gpu_set_shaders(&xg_blit_vs, &xg_blit_ps);
++    xsdk_built_shader_set_literals(&blit_vert);
++    xsdk_built_shader_set_literals(&blit_frag);
++    xsdk_gpu_set_texture(BLIT_FRAG_SAMPLER_0_0, &S->rtex, &xg_point);
++    xsdk_gpu_set_vertices(0, xg_ring_addr + off, sizeof(q));
++    xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_STRIP, 4);
++    /* eDRAM is newer there; memory has what the CPU copied, which the shadow takes so it isn't seen as a CPU write */
++    if (!D->dirty) { D->dx0 = x0; D->dy0 = y0; D->dx1 = x1; D->dy1 = y1; }
++    else {
++        if (x0 < D->dx0) D->dx0 = x0;
++        if (y0 < D->dy0) D->dy0 = y0;
++        if (x1 > D->dx1) D->dx1 = x1;
++        if (y1 > D->dy1) D->dy1 = y1;
++    }
++    D->dirty = 1;
++    D->gen++;
++    D->last = xg_frame;
++    S->last = xg_frame;
++    xg_shadow_rows(D, y0, y1);
++    xg_st.gpu_copies++;
++}
++
+ void rt_gpu_transfer_begin(uint32_t src, uint32_t spitch, int sx, int sy, uint32_t dst, uint32_t dpitch, int dx, int dy,
+                            int w, int h, int bpp, int readback) {
+     (void)readback;
++    xg_tx.on = 0;
+     if (!xg_active || w <= 0 || h <= 0) return;
+     uint32_t s0, s1, d0, d1;
+     xg_span(src, spitch, sx, sy, w, h, bpp, &s0, &s1);
+     xg_span(dst, dpitch, dx, dy, w, h, bpp, &d0, &d1);
++    /* from a target: copied on the GPU, into a target, made one if the destination isn't in any yet */
++    int stx, sty, si = spitch ? xg_find(src, spitch, bpp, sx, sy, w, h, &stx, &sty) : -1;
++    if (si >= 0 && (xg_t[si].resident || xg_t[si].parked) && dpitch && dpitch / (uint32_t)bpp <= 512) {
++        int dtx, dty, di = xg_find(dst, dpitch, bpp, dx, dy, w, h, &dtx, &dty);
++        if (di < 0) {
++            int clash = 0;
++            for (int i = 0; i < XG_SLOTS; i++)
++                if (XG_OVERLAPS(&xg_t[i], dst, dst + 272u * dpitch)) clash = 1;
++            if (!clash && dy + h <= 272 && dx + w <= (int)(dpitch / (uint32_t)bpp)) {
++                xg_flush_batch();
++                int keep = xg_bsrc, ox, oy;
++                xg_bsrc = si;  /* not the target given up for the new one */
++                di = xg_target_for(dst, dpitch, bpp, xg_t[si].fmt, &ox, &oy);
++                xg_bsrc = keep;
++                dtx = dx;
++                dty = dy;
++                xg_st.tx_targets++;
++            }
++        }
++        if (di >= 0 && xg_t[di].fmt == xg_t[si].fmt) {
++            xg_tx.on = 1;
++            xg_tx.src = si; xg_tx.sx = stx; xg_tx.sy = sty;
++            xg_tx.dst = di; xg_tx.dx = dtx; xg_tx.dy = dty;
++            xg_tx.w = w; xg_tx.h = h;
++            return;
++        }
++    }
+     for (int i = 0; i < XG_SLOTS; i++)
+         if ((XG_OVERLAPS(&xg_t[i], s0, s1) || XG_OVERLAPS(&xg_t[i], d0, d1)) && xg_t[i].dirty) xg_write_back(i);
+ }
+@@ -954,12 +1055,13 @@ static void xg_reload(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int
+         }
+         if (!t->resident) continue;
+         xg_st.load_reload++;
+-        if (t->dirty) xg_write_back(i);  /* the rest of what eDRAM has stays right in memory */
+         if (dpitch == t->pitch && bpp == t->bpp && dst >= t->addr) {
++            /* just the rectangle, over what eDRAM has: memory has the newest there, eDRAM everywhere else */
+             uint32_t off = dst - t->addr;
+             int ty = (int)(off / t->pitch) + dy, tx = (int)(off % t->pitch) / bpp + dx;
+             xg_load_rect(i, tx, ty, tx + w, ty + h, 0);
+         } else {
++            if (t->dirty) xg_write_back(i);  /* whole rows: memory has to have the rest of them too */
+             int r0 = d0 > t->addr ? (int)((d0 - t->addr) / t->pitch) : 0;
+             int r1 = (int)((d1 - t->addr + t->pitch - 1) / t->pitch);
+             xg_load_rect(i, 0, r0, t->w, r1, 0);
+@@ -968,6 +1070,11 @@ static void xg_reload(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int
+ }
+ 
+ void rt_gpu_transfer_end(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int h, int bpp) {
++    if (xg_tx.on) {
++        xg_tx.on = 0;
++        xg_gpu_copy();
++        return;
++    }
+     xg_reload(dst, dpitch, dx, dy, w, h, bpp);
+ }
+ 
+@@ -1030,10 +1137,11 @@ void rt_gpu_debug_compare_texture(uint32_t addr, uint32_t pitch, int bpp, int fm
+ void rt_gpu_report(void) {
+     if (!xg_active) return;
+     printf("[gpu] loads: %llu new, %llu format changes, %llu memory changes, %.1f Mpixels; %llu parked, %llu restored, "
+-           "%llu new targets, %llu staging waits\n",
++           "%llu new targets, %llu staging waits; %llu transfers on the GPU (%llu into new targets)\n",
+            (unsigned long long)xg_st.load_new, (unsigned long long)xg_st.load_fmt, (unsigned long long)xg_st.load_reload,
+            xg_st.load_px / 1e6, (unsigned long long)xg_st.parks, (unsigned long long)xg_st.restores,
+-           (unsigned long long)xg_st.new_targets, (unsigned long long)xg_st.stage_waits);
++           (unsigned long long)xg_st.new_targets, (unsigned long long)xg_st.stage_waits,
++           (unsigned long long)xg_st.gpu_copies, (unsigned long long)xg_st.tx_targets);
+     printf("[gpu] Xenos: %llu draws in %llu batches, %llu vertices; %llu write-backs, %llu loads, %llu textures uploaded, "
+            "%llu target switches, %llu frames; %llu batches sampling targets, %llu CPU writes merged, %llu logic-op batches\n",
+            (unsigned long long)xg_st.draws, (unsigned long long)xg_st.batches, (unsigned long long)xg_st.verts,
+-- 
+2.43.0
+

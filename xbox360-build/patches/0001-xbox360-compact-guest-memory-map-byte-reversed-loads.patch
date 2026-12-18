@@ -1,0 +1,139 @@
+From 21bf43275cfe5df50416c383cfe1a745bc9b8b6c Mon Sep 17 00:00:00 2001
+From: Isac <isac@local>
+Date: Sat, 12 Dec 2026 15:30:51 -0300
+Subject: [PATCH 01/29] xbox360: compact guest memory map + byte-reversed
+ loads/stores, XDK compat header
+
+---
+ runtime/psp_rt.h         | 29 +++++++++++++++++++++++++++++
+ runtime/rt_core.c        | 14 +++++++++++++-
+ runtime/rt_xbox_compat.h | 31 +++++++++++++++++++++++++++++++
+ 3 files changed, 73 insertions(+), 1 deletion(-)
+ create mode 100644 runtime/rt_xbox_compat.h
+
+diff --git a/runtime/psp_rt.h b/runtime/psp_rt.h
+index 7b64c40..7beb0cf 100644
+--- a/runtime/psp_rt.h
++++ b/runtime/psp_rt.h
+@@ -1,6 +1,9 @@
+ /* Minimal runtime for statically recompiled PSP code.
+  * Instruction semantics mirror PPSSPP's interpreter (Core/MIPS/MIPSInt.cpp, v1.20.4). */
+ #pragma once
++#if defined(_XBOX)
++#include "rt_xbox_compat.h"
++#endif
+ #include <math.h>
+ #include <stddef.h>
+ #include <stdint.h>
+@@ -36,6 +39,31 @@ extern const char *const RT_GAME_ID;
+ extern const char *const RT_MODULE_NAME;
+ extern const uint32_t RT_IMAGE_BASE, RT_IMAGE_SIZE, RT_ENTRY, RT_GP;
+ 
++#if defined(_XBOX)
++/* Xbox 360: no 512 MB arena (that is the whole console). Only the regions the PSP
++ * actually has are allocated, and the guest stays little-endian in memory, so
++ * 16/32-bit accesses use the PowerPC byte-reversed load/store instructions. */
++extern uint8_t *rt_ram, *rt_vram, *rt_scratch;
++#define RT_ADDR_MASK   0x1FFFFFFFu
++#define RT_RAM_BASE    0x08000000u
++#define RT_RAM_SIZE    0x02000000u   /* 32 MB main RAM (kernel + user) */
++#define RT_VRAM_BASE   0x04000000u
++#define RT_VRAM_SIZE   0x00200000u   /* 2 MB eDRAM, mirrors folded */
++#define RT_SCRATCH_SIZE 0x00004000u  /* 16 KB scratchpad at 0x00010000 */
++
++static __forceinline uint8_t *rt_ptr(uint32_t a) {
++    a &= RT_ADDR_MASK;
++    if (a >= RT_RAM_BASE) return rt_ram + ((a - RT_RAM_BASE) & (RT_RAM_SIZE - 1));
++    if (a >= RT_VRAM_BASE) return rt_vram + (a & (RT_VRAM_SIZE - 1));
++    return rt_scratch + (a & (RT_SCRATCH_SIZE - 1));
++}
++static __forceinline uint32_t rt_r32(uint32_t a) { return __loadwordbytereverse(0, rt_ptr(a)); }
++static __forceinline uint32_t rt_r16(uint32_t a) { return __loadshortbytereverse(0, rt_ptr(a)); }
++static __forceinline uint32_t rt_r8(uint32_t a) { return *rt_ptr(a); }
++static __forceinline void rt_w32(uint32_t a, uint32_t v) { __storewordbytereverse(v, 0, rt_ptr(a)); }
++static __forceinline void rt_w16(uint32_t a, uint16_t v) { __storeshortbytereverse(v, 0, rt_ptr(a)); }
++static __forceinline void rt_w8(uint32_t a, uint8_t v) { *rt_ptr(a) = v; }
++#else
+ /* Guest memory: a flat arena indexed by the PSP physical address (mirrors masked off). */
+ extern uint8_t *rt_mem;
+ #define RT_ADDR_MASK 0x1FFFFFFFu
+@@ -48,6 +76,7 @@ static inline uint32_t rt_r8(uint32_t a) { return *rt_ptr(a); }
+ static inline void rt_w32(uint32_t a, uint32_t v) { memcpy(rt_ptr(a), &v, 4); }
+ static inline void rt_w16(uint32_t a, uint16_t v) { memcpy(rt_ptr(a), &v, 2); }
+ static inline void rt_w8(uint32_t a, uint8_t v) { *rt_ptr(a) = v; }
++#endif
+ 
+ static inline uint32_t rt_lwl(uint32_t a, uint32_t rt) {
+     uint32_t shift = (a & 3) * 8, mem = rt_r32(a & ~3u);
+diff --git a/runtime/rt_core.c b/runtime/rt_core.c
+index 05e73af..9c5c13b 100644
+--- a/runtime/rt_core.c
++++ b/runtime/rt_core.c
+@@ -10,14 +10,26 @@
+ #include <sys/mman.h>
+ #endif
+ 
++#if defined(_XBOX)
++uint8_t *rt_ram, *rt_vram, *rt_scratch;
++#else
+ uint8_t *rt_mem;
++#endif
+ jmp_buf *rt_abort_jmp;
+ void (*rt_abort_hook)(int kind, uint32_t addr, uint32_t extra, const char *what);
+ RtAbort rt_last_abort;
+ uint64_t rt_call_count;
+ 
+ void rt_mem_init(void) {
+-#ifdef _WIN32
++#if defined(_XBOX)
++    /* Physical, cacheable, 4 KB pages. */
++    rt_ram = (uint8_t *)XPhysicalAlloc(RT_RAM_SIZE, MAXULONG_PTR, 0, PAGE_READWRITE);
++    rt_vram = (uint8_t *)XPhysicalAlloc(RT_VRAM_SIZE, MAXULONG_PTR, 0, PAGE_READWRITE);
++    rt_scratch = (uint8_t *)malloc(RT_SCRATCH_SIZE);
++    if (!rt_ram || !rt_vram || !rt_scratch) { OutputDebugStringA("rt: guest memory alloc failed\n"); exit(1); }
++    memset(rt_ram, 0, RT_RAM_SIZE); memset(rt_vram, 0, RT_VRAM_SIZE); memset(rt_scratch, 0, RT_SCRATCH_SIZE);
++    return;
++#elif defined(_WIN32)
+     rt_mem = (uint8_t *)VirtualAlloc(NULL, RT_ARENA_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+ #else
+     rt_mem = (uint8_t *)mmap(NULL, RT_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+diff --git a/runtime/rt_xbox_compat.h b/runtime/rt_xbox_compat.h
+new file mode 100644
+index 0000000..561ee7e
+--- /dev/null
++++ b/runtime/rt_xbox_compat.h
+@@ -0,0 +1,31 @@
++/* Xbox 360 (XDK, MSVC 2010-era compiler) compatibility shims.
++ * Included first by psp_rt.h when _XBOX is defined. */
++#pragma once
++#if defined(_XBOX)
++
++#include <xtl.h>
++#include <ppcintrinsics.h>
++#include <float.h>
++
++/* C mode in this compiler has no `inline`; C++ mode does. */
++#if !defined(__cplusplus)
++#define inline __inline
++#endif
++
++/* stdint.h exists from VS2010 on; older XDK toolsets need these. */
++#if defined(_MSC_VER) && _MSC_VER < 1600
++typedef signed __int8 int8_t;   typedef unsigned __int8 uint8_t;
++typedef signed __int16 int16_t; typedef unsigned __int16 uint16_t;
++typedef signed __int32 int32_t; typedef unsigned __int32 uint32_t;
++typedef signed __int64 int64_t; typedef unsigned __int64 uint64_t;
++#endif
++
++/* C99 classification macros missing from this math.h. */
++#ifndef isnan
++#define isnan(x) _isnan((double)(x))
++#endif
++#ifndef isinf
++#define isinf(x) (!_finite((double)(x)) && !_isnan((double)(x)))
++#endif
++
++#endif /* _XBOX */
+-- 
+2.43.0
+

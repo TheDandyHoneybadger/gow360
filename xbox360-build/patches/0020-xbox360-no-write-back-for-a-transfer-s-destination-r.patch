@@ -1,0 +1,173 @@
+From 114026663d44ba14085711e751a25417497e811e Mon Sep 17 00:00:00 2001
+From: gow360 <gow360@local>
+Date: Thu, 17 Dec 2026 04:13:48 -0300
+Subject: [PATCH 20/29] xbox360: no write-back for a transfer's destination,
+ reload only the pixels written; GE draw path timings in the log
+
+---
+ runtime/rt_gesoft.c                 | 29 +++++++++++++++++++
+ runtime/x360/xenon/rt_gpu_xsdk.inc  | 43 +++++++++++++++++++++++++----
+ runtime/x360/xenon/rt_host_xsdk.inc |  4 +++
+ 3 files changed, 70 insertions(+), 6 deletions(-)
+
+diff --git a/runtime/rt_gesoft.c b/runtime/rt_gesoft.c
+index a69ee1d..f3dbce1 100644
+--- a/runtime/rt_gesoft.c
++++ b/runtime/rt_gesoft.c
+@@ -14,6 +14,10 @@
+ 
+ #include "rt_ge_internal.h"
+ #include "rt_gpu.h"
++#include "rt_frames.h"  /* rt_frames_host_us: the draw path's timings */
++
++/* Where the time of drawing goes (rt_ge_profile_report): host microseconds. */
++static uint64_t g_prof_prim, g_prof_xf, g_prof_tex, g_prof_submit, g_prof_n;
+ 
+ #ifdef _MSC_VER
+ #define HOT_INLINE static __forceinline
+@@ -1782,7 +1786,9 @@ static void gpu_setup(GpuDraw *d) {
+             d->tex_h = R.th[0];
+             d->levels = 1;
+         } else {
++            uint64_t tt0 = rt_frames_host_us();
+             d->tex_key = gpu_texture(&d->levels);
++            g_prof_tex += rt_frames_host_us() - tt0;
+         }
+     }
+ }
+@@ -1986,7 +1992,26 @@ static Vtx *g_vtx;
+ static int *g_map;
+ static size_t g_vcap, g_mapcap;
+ 
++/* Where the time of drawing goes, for the Xbox 360 log (rt_ge_profile_report): host microseconds. */
++void rt_ge_profile_report(double frames) {
++    static uint64_t p0, x0, t0, s0, n0;
++    if (frames < 1) frames = 1;
++    printf("[ge] ms per frame: %.2f drawing commands (%.0f each), %.2f vertex decode+transform, %.2f textures "
++           "(hash, decode, upload), %.2f triangles to the GPU renderer (rt_gpu_draw inside)\n",
++           (g_prof_prim - p0) / 1000.0 / frames, (g_prof_n - n0) / frames, (g_prof_xf - x0) / 1000.0 / frames,
++           (g_prof_tex - t0) / 1000.0 / frames, (g_prof_submit - s0) / 1000.0 / frames);
++    p0 = g_prof_prim; x0 = g_prof_xf; t0 = g_prof_tex; s0 = g_prof_submit; n0 = g_prof_n;
++}
++
++static void ge_draw_prim_inner(uint32_t op);
+ void ge_draw_prim(uint32_t op) {
++    uint64_t t0 = rt_frames_host_us();
++    ge_draw_prim_inner(op);
++    g_prof_prim += rt_frames_host_us() - t0;
++    g_prof_n++;
++}
++
++static void ge_draw_prim_inner(uint32_t op) {
+     uint32_t count = op & 0xFFFF, prim = (op >> 16) & 7;
+     if (count == 0) return;
+     static VFmt f;
+@@ -2032,11 +2057,13 @@ void ge_draw_prim(uint32_t op) {
+     }
+     grow((void **)&g_vtx, &g_vcap, hi - lo + 1, sizeof(Vtx));
+     ge_stats.verts_xformed += hi - lo + 1;
++    uint64_t xt0 = rt_frames_host_us();
+     for (uint32_t i = lo; i <= hi; i++) {
+         RawV r;
+         decode_vertex(&f, vbase + (size_t)i * f.size, &r);
+         transform_vertex(&f, &r, &g_vtx[i - lo]);
+     }
++    g_prof_xf += rt_frames_host_us() - xt0;
+ #define V(i) (&g_vtx[g_map[i] - (int)lo])
+ 
+     /* screen box and texture-coordinate range of the draw, for the hazard check */
+@@ -2091,6 +2118,7 @@ void ge_draw_prim(uint32_t op) {
+     int cull = CULL_OFF;
+     if ((D(GE_CMD_CULLFACEENABLE) & 1) && !R.clear) cull = (D(GE_CMD_CULL) & 1) ? CULL_CCW : CULL_CW;
+     uint64_t px_before = ge_stats.px_shaded;
++    uint64_t st0 = rt_frames_host_us();
+     switch (prim) {
+     case 0: for (uint32_t i = 0; i < count; i++) submit_point(V(i)); break;
+     case 1: for (uint32_t i = 0; i + 1 < count; i += 2) submit_line(V(i), V(i + 1)); break;
+@@ -2111,6 +2139,7 @@ void ge_draw_prim(uint32_t op) {
+         gd.pixel_mapped = g_pm && gd.textured && gd.through;
+         rt_gpu_draw(&gd, g_gv, (uint32_t)g_ngv);
+     }
++    g_prof_submit += rt_frames_host_us() - st0;
+     if (tracing) {
+         ge_flush(FLUSH_TRACE);
+         printf("[ge-trace] prim %u x%-5u vtype %06X fb %06X/%u fmt %u scissor %u,%u-%u,%u %s%s%s%s tex %u %ux%u @%06X -> %llu px\n",
+diff --git a/runtime/x360/xenon/rt_gpu_xsdk.inc b/runtime/x360/xenon/rt_gpu_xsdk.inc
+index 5c153d7..5d94549 100644
+--- a/runtime/x360/xenon/rt_gpu_xsdk.inc
++++ b/runtime/x360/xenon/rt_gpu_xsdk.inc
+@@ -1143,8 +1143,8 @@ void rt_gpu_transfer_begin(uint32_t src, uint32_t spitch, int sx, int sy, uint32
+     for (int i = 0; i < XG_SLOTS; i++) {
+         const XgTarget *t = &xg_t[i];
+         if (!t->dirty) continue;
+-        if (xg_rect_hits(t, src, spitch, sx, sy, w, h, bpp, t->dx0, t->dy0, t->dx1, t->dy1) ||
+-            xg_rect_hits(t, dst, dpitch, dx, dy, w, h, bpp, t->dx0, t->dy0, t->dx1, t->dy1)) {
++        /* the source only: what the copy writes replaces the GPU's pixels there, and the rest stay newer in eDRAM */
++        if (xg_rect_hits(t, src, spitch, sx, sy, w, h, bpp, t->dx0, t->dy0, t->dx1, t->dy1)) {
+             xg_st.wb_tx++;
+             if (xg_tx_log++ < 24)
+                 printf("[gpu] transfer write-back: %08X/%u (%d,%d) -> %08X/%u (%d,%d) %dx%d bpp %d; target %08X/%u rows %d\n",
+@@ -1176,10 +1176,41 @@ static void xg_reload(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int
+             int ty = (int)(off / t->pitch) + dy, tx = (int)(off % t->pitch) / bpp + dx;
+             xg_load_rect(i, tx, ty, tx + w, ty + h, 0);
+         } else {
+-            if (t->dirty) { xg_st.wb_reload++; xg_write_back(i); }  /* whole rows: memory has to have the rest too */
+-            int r0 = d0 > t->addr ? (int)((d0 - t->addr) / t->pitch) : 0;
+-            int r1 = (int)((d1 - t->addr + t->pitch - 1) / t->pitch);
+-            xg_load_rect(i, 0, r0, t->w, r1, 0);
++            /* another layout (a texture's pitch inside a framebuffer's rows): each of its rows touches part of a
++             * target row; those runs, merged by row and then down equal runs, are loaded as rectangles */
++            static uint16_t run0[512], run1[512];
++            int rows_hit = 0, rmin = t->uh, rmax = -1;
++            for (int r = 0; r < t->uh; r++) { run0[r] = 0xFFFF; run1[r] = 0; }
++            for (int r = 0; r < h; r++) {
++                uint32_t a0 = dst + (uint32_t)(dy + r) * (dpitch ? dpitch : 0) + (uint32_t)(dx * bpp), a1 = a0 + (uint32_t)(w * bpp);
++                if (a1 <= t->addr) continue;
++                for (uint32_t pa = a0 < t->addr ? t->addr : a0; pa < a1;) {
++                    uint32_t off = pa - t->addr;
++                    int tr = (int)(off / t->pitch);
++                    if (tr >= t->uh) break;
++                    uint32_t row0 = t->addr + (uint32_t)tr * t->pitch, rowe = row0 + t->pitch;
++                    uint32_t e = a1 < rowe ? a1 : rowe;
++                    int c0 = (int)((pa - row0) / (uint32_t)t->bpp), c1 = (int)((e - row0 + (uint32_t)t->bpp - 1) / (uint32_t)t->bpp);
++                    if (c1 > t->uw) c1 = t->uw;
++                    if (c0 < c1) {
++                        if (c0 < run0[tr]) run0[tr] = (uint16_t)c0;
++                        if (c1 > run1[tr]) run1[tr] = (uint16_t)c1;
++                        if (tr < rmin) rmin = tr;
++                        if (tr > rmax) rmax = tr;
++                        rows_hit++;
++                    }
++                    pa = e;
++                }
++                if (!dpitch) break;
++            }
++            for (int r = rmin; r <= rmax;) {
++                if (run0[r] >= run1[r]) { r++; continue; }
++                int r2 = r + 1;
++                while (r2 <= rmax && run0[r2] == run0[r] && run1[r2] == run1[r]) r2++;
++                xg_load_rect(i, run0[r], r, run1[r], r2, 0);
++                r = r2;
++            }
++            (void)rows_hit;
+         }
+     }
+ }
+diff --git a/runtime/x360/xenon/rt_host_xsdk.inc b/runtime/x360/xenon/rt_host_xsdk.inc
+index 5ebd3ef..dedfb5c 100644
+--- a/runtime/x360/xenon/rt_host_xsdk.inc
++++ b/runtime/x360/xenon/rt_host_xsdk.inc
+@@ -260,6 +260,10 @@ static int host_present(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t
+             ge0 = rt_ge_total_us;
+             pr0 = g_present_us;
+         }
++        {
++            extern void rt_ge_profile_report(double frames);  /* rt_gesoft.c */
++            rt_ge_profile_report((double)(frame - g_title_frame));
++        }
+         if (rt_gpu_active()) rt_gpu_report();  /* counters so far: write-backs, loads, CPU writes, ... */
+         g_title_t = t;
+         g_title_frame = frame;
+-- 
+2.43.0
+

@@ -1,0 +1,127 @@
+From 758584836422dd0c59a7cef18d1a720d3d1d46ec Mon Sep 17 00:00:00 2001
+From: gow360 <gow360@local>
+Date: Fri, 18 Dec 2026 01:01:02 -0300
+Subject: [PATCH 28/29] xbox360: T&L vertex cache keyed by content (vertices
+ copied into the display list each frame hit), 64 MB, one invalidate a batch
+
+---
+ runtime/rt_gesoft.c                | 20 ++++++++++++--------
+ runtime/x360/xenon/rt_gpu_xsdk.inc | 16 +++++++++++++---
+ 2 files changed, 25 insertions(+), 11 deletions(-)
+
+diff --git a/runtime/rt_gesoft.c b/runtime/rt_gesoft.c
+index e8afd97..9f2b899 100644
+--- a/runtime/rt_gesoft.c
++++ b/runtime/rt_gesoft.c
+@@ -19,7 +19,7 @@
+ /* Where the time of drawing goes (rt_ge_profile_report): host microseconds. */
+ static uint64_t g_prof_prim, g_prof_xf, g_prof_tex, g_prof_submit, g_prof_n;
+ static uint64_t g_tl_draws;  /* draws transformed on the GPU (tl_draw) */
+-static uint64_t g_tl_hits, g_tl_misses, g_tl_resets;  /* tl_draw's vertex cache */
++static uint64_t g_tl_hits, g_tl_misses, g_tl_resets, g_prof_dec;  /* tl_draw's vertex cache; decoding its misses */
+ 
+ #ifdef _MSC_VER
+ #define HOT_INLINE static __forceinline
+@@ -2100,11 +2100,11 @@ void rt_ge_profile_report(double frames) {
+            (g_prof_prim - p0) / 1000.0 / frames, (g_prof_n - n0) / frames, (g_prof_xf - x0) / 1000.0 / frames,
+            (g_prof_tex - t0) / 1000.0 / frames, (g_prof_submit - s0) / 1000.0 / frames);
+     static uint64_t tl0;
+-    static uint64_t h0, m0;
+-    printf("[ge] %.0f draws a frame transformed on the GPU (hardware T&L); vertex cache: %.0f hits, %.0f decoded a frame, "
+-           "%llu resets\n", (g_tl_draws - tl0) / frames, (g_tl_hits - h0) / frames, (g_tl_misses - m0) / frames,
+-           (unsigned long long)g_tl_resets);
+-    tl0 = g_tl_draws; h0 = g_tl_hits; m0 = g_tl_misses;
++    static uint64_t h0, m0, dc0;
++    printf("[ge] %.0f draws a frame transformed on the GPU (hardware T&L); vertex cache: %.0f hits, %.0f decoded a frame "
++           "(%.2f ms), %llu resets\n", (g_tl_draws - tl0) / frames, (g_tl_hits - h0) / frames, (g_tl_misses - m0) / frames,
++           (g_prof_dec - dc0) / 1000.0 / frames, (unsigned long long)g_tl_resets);
++    tl0 = g_tl_draws; h0 = g_tl_hits; m0 = g_tl_misses; dc0 = g_prof_dec;
+     p0 = g_prof_prim; x0 = g_prof_xf; t0 = g_prof_tex; s0 = g_prof_submit; n0 = g_prof_n;
+ }
+ 
+@@ -2134,13 +2134,15 @@ static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
+     size_t bytes = (size_t)nv * f->size;
+     /* what the decoded vertices depend on besides their bytes */
+     uint32_t mcol = (D(GE_CMD_MATERIALAMBIENT) & 0xFFFFFF) | (D(GE_CMD_MATERIALALPHA) & 0xFF) << 24;
+-    uint64_t key = (uint64_t)(uintptr_t)p * 0x9E3779B97F4A7C15ull ^ (uint64_t)D(GE_CMD_VERTEXTYPE) << 7 ^ (uint64_t)nv << 40;
++    /* by content, not address: games copy vertices into the display list each frame (sceGuGetMemory), at another
++     * place in the other of two lists, the same vertices */
++    uint64_t chash = hash_wide(p, bytes, 0x7E1);
++    uint64_t key = chash * 0x9E3779B97F4A7C15ull ^ (uint64_t)D(GE_CMD_VERTEXTYPE) << 7 ^ (uint64_t)nv << 40;
+     if (f->col < 4) key = hash_bytes((const uint8_t *)&mcol, 4, key);
+     if (!X.readuv) key = hash_bytes((const uint8_t *)g_last_uv, sizeof(g_last_uv), key ^ 1);
+     if (!f->nrm) key = hash_bytes((const uint8_t *)g_last_nrm, sizeof(g_last_nrm), key ^ 2);
+     if (f->morph > 1) key = hash_bytes((const uint8_t *)ge.morph, sizeof(float) * (size_t)f->morph, key ^ 3);
+     key |= 1;
+-    uint64_t chash = hash_wide(p, bytes, 0x7E1);
+     TlEnt *e = &g_tlc[(key >> 11) & (TL_CACHE - 1)];
+     if (e->key == key && e->chash == chash && e->nv == nv) {
+         g_tl_hits++;
+@@ -2149,6 +2151,7 @@ static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
+         return 1;
+     }
+     g_tl_misses++;
++    uint64_t d0 = rt_frames_host_us();
+     uint32_t at;
+     float *o = rt_gpu_tl_alloc(nv, &at);
+     if (!o) {  /* GPU memory full: everything goes, decoded again as drawn */
+@@ -2174,6 +2177,7 @@ static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
+         for (int k = 0; k < 8; k++) o[16 + k] = w[k];
+     }
+     rt_gpu_tl_written(at, nv);
++    g_prof_dec += rt_frames_host_us() - d0;
+     e->key = key;
+     e->chash = chash;
+     e->first = at;
+diff --git a/runtime/x360/xenon/rt_gpu_xsdk.inc b/runtime/x360/xenon/rt_gpu_xsdk.inc
+index 702aa88..ef7fd7c 100644
+--- a/runtime/x360/xenon/rt_gpu_xsdk.inc
++++ b/runtime/x360/xenon/rt_gpu_xsdk.inc
+@@ -86,9 +86,10 @@ static uint32_t xg_tl_ib, xg_tl_nidx, xg_tl_icap;   /* the batch's 32-bit indice
+ static float xg_pal[GPU_TL_SLOTS * 24 * 4];         /* the batch's bone palette */
+ static uint32_t xg_pal_used;
+ /* GPU memory the decoded vertices stay in (rt_gpu_tl_alloc), indexed from its start */
+-#define XG_ARENA_BYTES (32u << 20)
++#define XG_ARENA_BYTES (64u << 20)
+ static uint8_t *xg_arena;
+ static uint32_t xg_arena_addr, xg_arena_used;
++static uint32_t xg_arena_dlo = ~0u, xg_arena_dhi;  /* written since the last draw: the GPU's caches told at the next */
+ /* The state the last batch set, kept while nothing else touched the GPU's state (xg_sv): a batch the same as the
+  * last sets nothing again, and a T&L draw sends only the vertex constants that changed (xg_vc, while xg_vc_ok). */
+ typedef struct {
+@@ -939,6 +940,12 @@ static void xg_flush_batch(void) {
+         else xsdk_gpu_set_texture(GE_FRAG_SAMPLER_0_0, &xg_white, &xg_point);
+     }
+     if (xg_btl) {
++        if (xg_arena_dhi > xg_arena_dlo) {  /* the vertices written since the last draw, in one go */
++            __asm__ volatile("sync" ::: "memory");
++            xsdk_gpu_invalidate(xg_arena_addr + xg_arena_dlo, xg_arena_dhi - xg_arena_dlo);
++            xg_arena_dlo = ~0u;
++            xg_arena_dhi = 0;
++        }
+         xsdk_gpu_invalidate(xg_ring_addr + xg_tl_ib, xg_tl_nidx * 4u);
+         xsdk_gpu_set_vertices(0, xg_arena_addr, XG_ARENA_BYTES);
+         xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, xg_ring_addr + xg_tl_ib, xg_tl_nidx, true);
+@@ -1079,14 +1086,17 @@ float *rt_gpu_tl_alloc(uint32_t nverts, uint32_t *first) {
+ }
+ 
+ void rt_gpu_tl_written(uint32_t first, uint32_t nverts) {
+-    __asm__ volatile("sync" ::: "memory");
+-    xsdk_gpu_invalidate(xg_arena_addr + first * GPU_TL_FLOATS * 4u, nverts * GPU_TL_FLOATS * 4u);
++    uint32_t a = first * GPU_TL_FLOATS * 4u, e = a + nverts * GPU_TL_FLOATS * 4u;
++    if (a < xg_arena_dlo) xg_arena_dlo = a;
++    if (e > xg_arena_dhi) xg_arena_dhi = e;
+ }
+ 
+ void rt_gpu_tl_reset(void) {
+     xg_flush_batch();
+     xsdk_gpu_wait(xsdk_gpu_fence(), XG_WAIT_MS);  /* nothing in flight reads the vertices any more */
+     xg_arena_used = 0;
++    xg_arena_dlo = ~0u;
++    xg_arena_dhi = 0;
+ }
+ 
+ /* A draw transformed on the GPU (ge_tl.vert), its vertices in the arena: set up as rt_gpu_draw's, the scissor
+-- 
+2.43.0
+

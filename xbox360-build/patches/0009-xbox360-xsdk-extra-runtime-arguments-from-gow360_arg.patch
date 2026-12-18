@@ -1,0 +1,43 @@
+From b33f1aba3f3a8616ba6dc36f342befd6d22f3f6d Mon Sep 17 00:00:00 2001
+From: Isac <isac@local>
+Date: Sat, 12 Dec 2026 23:24:13 -0300
+Subject: [PATCH 09/29] xbox360 (xsdk): extra runtime arguments from
+ gow360_args.txt
+
+---
+ runtime/x360/xenon/rt_xenon_main.c | 19 ++++++++++++++++++-
+ 1 file changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/runtime/x360/xenon/rt_xenon_main.c b/runtime/x360/xenon/rt_xenon_main.c
+index b4055dc..f767e3c 100644
+--- a/runtime/x360/xenon/rt_xenon_main.c
++++ b/runtime/x360/xenon/rt_xenon_main.c
+@@ -60,7 +60,24 @@ int main(int argc, char **argv) {
+         (char *)"gow360", (char *)"--image", (char *)"image.bin", (char *)"--boot", (char *)"--disc", iso,
+         (char *)"--ms0", ms0, (char *)"--window", (char *)"--renderer", (char *)"soft", (char *)"--skip-movies",
+     };
+-    int r = rt_main((int)(sizeof(args) / sizeof(args[0])), args);
++    /* more arguments, for tests without a rebuild: gow360_args.txt beside the .xex, separated by
++     * spaces or lines (e.g. "--mute" or "--perf-csv cache:\perf.csv") */
++    char *all[64];
++    int n = 0;
++    for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); i++) all[n++] = args[i];
++    static char extra[2048];
++    FILE *f = fopen("gow360_args.txt", "r");
++    if (f) {
++        size_t got = fread(extra, 1, sizeof(extra) - 1, f);
++        fclose(f);
++        extra[got] = 0;
++        for (char *t = strtok(extra, " \t\r\n"); t && n < 63; t = strtok(NULL, " \t\r\n")) {
++            all[n++] = t;
++            printf("[xenon] extra argument: %s\n", t);
++        }
++    }
++    all[n] = NULL;
++    int r = rt_main(n, all);
+     printf("[xenon] runtime exited with %d\n", r);
+     fflush(stdout);
+     return r;  /* back to the dashboard */
+-- 
+2.43.0
+

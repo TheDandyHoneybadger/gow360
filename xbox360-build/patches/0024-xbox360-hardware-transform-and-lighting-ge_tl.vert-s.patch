@@ -1,0 +1,699 @@
+From ae106b4a0242ab9fd38d5741bd493f8b5d4dd5cd Mon Sep 17 00:00:00 2001
+From: gow360 <gow360@local>
+Date: Thu, 17 Dec 2026 06:34:03 -0300
+Subject: [PATCH 24/29] xbox360: hardware transform and lighting (ge_tl.vert):
+ skinning, matrices, lights, uv generation and fog on the Xenos
+
+---
+ runtime/rt_gesoft.c                | 174 ++++++++++++++++++++++++++++-
+ runtime/rt_gpu.c                   |   8 ++
+ runtime/rt_gpu.h                   |  14 +++
+ runtime/x360/xenon/ge_tl.vert      | 157 ++++++++++++++++++++++++++
+ runtime/x360/xenon/rt_gpu_xsdk.inc | 171 +++++++++++++++++++++++++---
+ tools/make_x360_project.py         |   2 +-
+ 6 files changed, 509 insertions(+), 17 deletions(-)
+ create mode 100644 runtime/x360/xenon/ge_tl.vert
+
+diff --git a/runtime/rt_gesoft.c b/runtime/rt_gesoft.c
+index cd82f7d..22460ad 100644
+--- a/runtime/rt_gesoft.c
++++ b/runtime/rt_gesoft.c
+@@ -18,6 +18,7 @@
+ 
+ /* Where the time of drawing goes (rt_ge_profile_report): host microseconds. */
+ static uint64_t g_prof_prim, g_prof_xf, g_prof_tex, g_prof_submit, g_prof_n;
++static uint64_t g_tl_draws;  /* draws transformed on the GPU (tl_draw) */
+ 
+ #ifdef _MSC_VER
+ #define HOT_INLINE static __forceinline
+@@ -146,7 +147,11 @@ static uint32_t read_color(int fmt, const uint8_t *p) {
+ }
+ 
+ /* Decodes one vertex (with morphing and skinning) into model-space floats. */
+-static void decode_vertex(const VFmt *f, const uint8_t *p, RawV *o) {
++static void decode_vertex_ex(const VFmt *f, const uint8_t *p, RawV *o, float *wout);
++static void decode_vertex(const VFmt *f, const uint8_t *p, RawV *o) { decode_vertex_ex(f, p, o, NULL); }
++
++/* wout: the bone weights (8) out, the skinning left to the GPU (ge_tl.vert); NULL: skinned here */
++static void decode_vertex_ex(const VFmt *f, const uint8_t *p, RawV *o, float *wout) {
+     static const float tcscale[4] = { 0, 1.0f / 128.0f, 1.0f / 32768.0f, 1.0f };
+     static const float nscale[4] = { 0, 1.0f / 128.0f, 1.0f / 32768.0f, 1.0f };
+     float col[4] = { 0, 0, 0, 0 };
+@@ -193,6 +198,11 @@ static void decode_vertex(const VFmt *f, const uint8_t *p, RawV *o) {
+         for (int i = 0; i < 4; i++) c |= (uint32_t)iclamp((int)(col[i] + 0.5f), 0, 255) << (8 * i);
+         o->color = c;
+     }
++    if (wout) {
++        for (int j = 0; j < 8; j++)
++            wout[j] = j < f->nw && f->wt ? (f->wt == 1 ? p[j] / 128.0f : f->wt == 2 ? rd16(p + 2 * j) / 32768.0f : rdf(p + 4 * j)) : 0.0f;
++        return;
++    }
+     if (f->wt && !f->through) {
+         float skin[12] = { 0 };
+         for (int j = 0; j < f->nw && j < 8; j++) {
+@@ -2088,9 +2098,169 @@ void rt_ge_profile_report(double frames) {
+            "(hash, decode, upload), %.2f triangles to the GPU renderer (rt_gpu_draw inside)\n",
+            (g_prof_prim - p0) / 1000.0 / frames, (g_prof_n - n0) / frames, (g_prof_xf - x0) / 1000.0 / frames,
+            (g_prof_tex - t0) / 1000.0 / frames, (g_prof_submit - s0) / 1000.0 / frames);
++    static uint64_t tl0;
++    printf("[ge] %.0f draws a frame transformed on the GPU (hardware T&L)\n", (g_tl_draws - tl0) / frames);
++    tl0 = g_tl_draws;
+     p0 = g_prof_prim; x0 = g_prof_xf; t0 = g_prof_tex; s0 = g_prof_submit; n0 = g_prof_n;
+ }
+ 
++/* --- hardware transform and lighting --------------------------------------------- */
++/* A 3D draw of triangles on the GPU renderer goes out untransformed: the vertices decoded into floats here (morphs
++ * blended, nothing else), the transform, skinning, lighting, texture coordinates and fog in ge_tl.vert. Through-mode,
++ * flat-shaded, clear-mode draws, sprites, lines and points keep the CPU path. Differences from the CPU path: the GPU
++ * clips triangles at the near and far planes where the PSP drops those crossing them, and nothing is dropped for
++ * leaving the 4096-pixel screen range. RT_TL=0 turns it off. */
++static float *g_tlv;
++static size_t g_tlvcap;
++static uint16_t *g_tli;
++static size_t g_tlicap;
++
++static void tl_cols43(float *o, const float *m) {  /* a 4x3 matrix as 3 columns of 4 */
++    for (int j = 0; j < 3; j++) { o[4 * j] = m[j]; o[4 * j + 1] = m[3 + j]; o[4 * j + 2] = m[6 + j]; o[4 * j + 3] = m[9 + j]; }
++}
++static void tl_factor(float *o, const int *f) { for (int i = 0; i < 4; i++) o[i] = (float)f[i]; }
++
++static int tl_draw(const VFmt *fp, uint32_t prim, uint32_t count, const uint8_t *vbase, const uint8_t *ibase) {
++    static int enabled = -1;
++    if (enabled < 0) { const char *e = getenv("RT_TL"); enabled = !(e && atoi(e) == 0); }
++    const VFmt *f = fp;
++    if (!enabled || !g_gpu || g_soft || f->through || !(prim == 3 || prim == 4 || prim == 5) || !R.gouraud || R.clear ||
++        rtt_tracing() || !rt_gpu_tl_supported())
++        return 0;
++    /* the vertices referenced */
++    uint32_t lo = 0, hi = count - 1;
++    grow((void **)&g_map, &g_mapcap, count, sizeof(int));
++    if (f->idx) {
++        lo = 0xFFFFFFFFu; hi = 0;
++        for (uint32_t i = 0; i < count; i++) {
++            uint32_t ix = f->idx == 1 ? ibase[i] : f->idx == 2 ? rd16(ibase + 2 * i) : rd32(ibase + 4 * i);
++            g_map[i] = (int)ix;
++            if (ix < lo) lo = ix;
++            if (ix > hi) hi = ix;
++        }
++        if (hi - lo > 65535) return 1;
++    } else {
++        for (uint32_t i = 0; i < count; i++) g_map[i] = (int)i;
++    }
++    uint32_t nv = hi - lo + 1;
++    ge_stats.verts_xformed += nv;
++    uint64_t xt0 = rt_frames_host_us();
++    grow((void **)&g_tlv, &g_tlvcap, (size_t)nv * GPU_TL_FLOATS, sizeof(float));
++    /* what vertices without them take: the last draw's (as transform_vertex carries them) */
++    float cuv[2] = { g_last_uv[0], g_last_uv[1] }, cnrm[3] = { g_last_nrm[0], g_last_nrm[1], g_last_nrm[2] };
++    float sgn = X.negnrm ? -1.0f : 1.0f;
++    uint32_t mcol = (D(GE_CMD_MATERIALAMBIENT) & 0xFFFFFF) | (D(GE_CMD_MATERIALALPHA) & 0xFF) << 24;
++    for (uint32_t i = 0; i < nv; i++) {
++        RawV r;
++        float *o = g_tlv + (size_t)i * GPU_TL_FLOATS;
++        decode_vertex_ex(f, vbase + (size_t)(lo + i) * f->size, &r, o + 16);
++        o[0] = r.pos[0]; o[1] = r.pos[1]; o[2] = r.pos[2]; o[3] = 1.0f;
++        uint32_t c = f->col >= 4 ? r.color : mcol;
++        for (int k = 0; k < 4; k++) o[4 + k] = (float)((c >> (8 * k)) & 0xFF);
++        if (X.readuv) {
++            float u = r.uv[0], v = r.uv[1];
++            if (X.uvgen == 0) { u = u * X.uscale + X.uoff; v = v * X.vscale + X.voff; }
++            o[8] = u; o[9] = v;
++        } else {
++            o[8] = cuv[0]; o[9] = cuv[1];
++        }
++        o[10] = o[11] = 0.0f;
++        const float *n = f->nrm ? r.nrm : cnrm;
++        o[12] = sgn * n[0]; o[13] = sgn * n[1]; o[14] = sgn * n[2]; o[15] = 0.0f;
++    }
++    /* what the next draw carries: the last vertex's, as the CPU path leaves it */
++    {
++        RawV r;
++        decode_vertex(f, vbase + (size_t)hi * f->size, &r);
++        if (X.readuv) { g_last_uv[0] = g_tlv[(size_t)(nv - 1) * GPU_TL_FLOATS + 8]; g_last_uv[1] = g_tlv[(size_t)(nv - 1) * GPU_TL_FLOATS + 9]; }
++        if (f->nrm) memcpy(g_last_nrm, r.nrm, sizeof(g_last_nrm));
++    }
++    /* triangles, each wound as submit_tri sees it */
++    grow((void **)&g_tli, &g_tlicap, (size_t)count * 3, sizeof(uint16_t));
++    uint32_t ni = 0;
++#define TLI(i) ((uint16_t)(g_map[i] - (int)lo))
++    if (prim == 3) {
++        for (uint32_t i = 0; i + 2 < count; i += 3) { g_tli[ni++] = TLI(i); g_tli[ni++] = TLI(i + 1); g_tli[ni++] = TLI(i + 2); }
++    } else if (prim == 4) {
++        for (uint32_t i = 0; i + 2 < count; i++) {
++            if (i & 1) { g_tli[ni++] = TLI(i + 1); g_tli[ni++] = TLI(i); g_tli[ni++] = TLI(i + 2); }
++            else { g_tli[ni++] = TLI(i); g_tli[ni++] = TLI(i + 1); g_tli[ni++] = TLI(i + 2); }
++        }
++    } else {
++        for (uint32_t i = 2; i < count; i++) { g_tli[ni++] = TLI(0); g_tli[ni++] = TLI(i - 1); g_tli[ni++] = TLI(i); }
++    }
++#undef TLI
++    g_prof_xf += rt_frames_host_us() - xt0;
++    if (!ni) return 1;
++    /* the vertex stage's constants */
++    static GpuTL tl;
++    float *c = tl.c;
++    memset(c, 0, sizeof(tl.c));
++    c[0] = f->wt ? 1.0f : 0.0f;
++    c[2] = X.light ? 1.0f : 0.0f;
++    c[3] = X.fog ? 1.0f : 0.0f;
++    c[4] = (float)X.uvgen;
++    c[5] = (float)X.projmode;
++    c[6] = X.world_to_clip ? 1.0f : 0.0f;
++    c[7] = f->nrm ? 0.0f : 1.0f;  /* a carried normal is skinned already */
++    tl_cols43(c + 24, ge.world);
++    c[36] = 1.0f; c[37] = 1.0f;  /* uv scale/offset applied above */
++    memcpy(c + 40, X.posfog, 4 * sizeof(float));
++    tl_cols43(c + 44, ge.tgen);
++    if (X.uvgen == 2) {
++        uint32_t ls = D(GE_CMD_TEXSHADELS);
++        for (int e = 0; e < 2; e++) {
++            float L[3];
++            int li = e ? (int)((ls >> 8) & 3) : (int)(ls & 3);
++            for (int k = 0; k < 3; k++) L[k] = F(GE_CMD_LX0 + 3 * li + k);
++            normalize_or_001(L);
++            memcpy(c + 56 + 4 * e, L, sizeof(L));
++        }
++    }
++    if (f->wt)
++        for (int j = 0; j < 8; j++) tl_cols43(c + 64 + 12 * j, ge.bone + 12 * j);
++    if (X.light) {
++        c[160] = (float)X.from_amb; c[161] = (float)X.from_dif; c[162] = (float)X.from_spe;
++        c[163] = X.add_c1 ? 1.0f : X.set_c1 ? 2.0f : 0.0f;
++        tl_factor(c + 164, X.mat_amb);
++        tl_factor(c + 168, X.mat_dif);
++        tl_factor(c + 172, X.mat_spe);
++        tl_factor(c + 176, X.base_amb);
++        for (int i = 0; i < 3; i++) c[180 + i] = (float)X.emissive[i];
++        c[183] = X.spec_exp > 1e6f ? 1e6f : X.spec_exp;
++        for (int li = 0; li < 4; li++) {
++            const Light *l = &X.l[li];
++            float *o = c + 184 + 28 * li;
++            if (!l->on) continue;
++            o[0] = 1.0f; o[1] = (float)l->directional; o[2] = (float)l->spot; o[3] = l->powered ? 2.0f : l->specular ? 1.0f : 0.0f;
++            memcpy(o + 4, l->pos, 3 * sizeof(float));
++            memcpy(o + 8, l->att, 3 * sizeof(float));
++            o[11] = l->cutoff;
++            memcpy(o + 12, l->dir, 3 * sizeof(float));
++            o[15] = l->exp > 1e6f ? 1e6f : l->exp;
++            tl_factor(o + 16, l->amb);
++            tl_factor(o + 20, l->dif);
++            tl_factor(o + 24, l->spe);
++        }
++    }
++    memcpy(tl.m, X.m, sizeof(tl.m));
++    for (int i = 0; i < 3; i++) { tl.vp[i] = X.scale[i]; tl.vp[3 + i] = X.add[i]; }
++    tl.vp[6] = X.offx / 16.0f;
++    tl.vp[7] = X.offy / 16.0f;
++    int cull = CULL_OFF;
++    if ((D(GE_CMD_CULLFACEENABLE) & 1) && !R.clear) cull = (D(GE_CMD_CULL) & 1) ? CULL_CCW : CULL_CW;
++    /* CULL_CW: submit_tri swaps the corners and keeps what then turns clockwise: the counter-clockwise ones stay */
++    tl.cull = cull == CULL_CW ? 1 : cull == CULL_CCW ? 2 : 0;
++    GpuDraw gd;
++    gpu_setup(&gd);
++    uint64_t st0 = rt_frames_host_us();
++    rt_gpu_draw_tl(&gd, &tl, g_tlv, nv, g_tli, ni);
++    g_prof_submit += rt_frames_host_us() - st0;
++    ge_stats.tris_raster += ni / 3;
++    g_tl_draws++;
++    return 1;
++}
++
+ static void ge_draw_prim_inner(uint32_t op);
+ void ge_draw_prim(uint32_t op) {
+     uint64_t t0 = rt_frames_host_us();
+@@ -2128,6 +2298,8 @@ static void ge_draw_prim_inner(uint32_t op) {
+     int tracing = trace_list && (int)ge_stats.lists == trace_list;
+     if (tracing) ge_flush(FLUSH_TRACE);
+ 
++    if (tl_draw(&f, prim, count, vbase, ibase)) return;
++
+     /* transform each referenced vertex once */
+     grow((void **)&g_map, &g_mapcap, count, sizeof(int));
+     uint32_t lo = 0, hi = count - 1;
+diff --git a/runtime/rt_gpu.c b/runtime/rt_gpu.c
+index a755fc8..3022397 100644
+--- a/runtime/rt_gpu.c
++++ b/runtime/rt_gpu.c
+@@ -2330,3 +2330,11 @@ void rt_gpu_debug_compare_texture(uint32_t addr, uint32_t pitch, int bpp, int fm
+     (void)addr; (void)pitch; (void)bpp; (void)fmt; (void)w; (void)h;
+ }
+ #endif
++
++#ifndef __XSDK__
++/* Hardware transform and lighting is the Xbox 360 renderer's (x360/xenon/rt_gpu_xsdk.inc) */
++int rt_gpu_tl_supported(void) { return 0; }
++void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, const float *verts, uint32_t nverts, const uint16_t *idx, uint32_t nidx) {
++    (void)d; (void)tl; (void)verts; (void)nverts; (void)idx; (void)nidx;
++}
++#endif
+diff --git a/runtime/rt_gpu.h b/runtime/rt_gpu.h
+index 8591c7c..b6e2552 100644
+--- a/runtime/rt_gpu.h
++++ b/runtime/rt_gpu.h
+@@ -91,6 +91,20 @@ void rt_gpu_texture_upload(uint64_t key, int w, int h, int levels, const uint32_
+ int rt_gpu_texture_is_target(uint32_t addr, uint32_t pitch, int bpp);
+ /* records a draw of n vertices (a triangle list) */
+ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n);
++
++/* Hardware transform and lighting (the Xbox 360's renderer; elsewhere rt_gpu_tl_supported says 0): the draw's
++ * vertices decoded but not transformed, GPU_TL_FLOATS floats each (position, colour 0..255, uv, normal, 8 weights:
++ * 4 each), triangles as 16-bit indices into them, and the vertex stage's constants (x360/xenon/ge_tl.vert). */
++#define GPU_TL_FLOATS 24
++#define GPU_TL_CONSTS 74
++typedef struct {
++    float c[GPU_TL_CONSTS * 4];  /* ge_tl.vert's block; 2-5 (the clip matrix for the target) the renderer fills */
++    float m[16];                 /* the PSP's clip matrix: clip_j = x m[j] + y m[4 + j] + z m[8 + j] + m[12 + j] */
++    float vp[8];                 /* viewport scale x, y, z; centre x, y, z; screen offset x, y in pixels */
++    int cull;                    /* 0 none, 1 drop triangles clockwise on screen, 2 counter-clockwise */
++} GpuTL;
++int rt_gpu_tl_supported(void);
++void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, const float *verts, uint32_t nverts, const uint16_t *idx, uint32_t nidx);
+ /* GE block transfer of w x h pixels of bpp bytes (pitches in bytes). Call _begin before the
+  * copy in PSP memory and _end after it: a source the GPU drew is copied on the GPU when the
+  * destination is a GPU target too, or else read back into memory (readback: 1 when only the
+diff --git a/runtime/x360/xenon/ge_tl.vert b/runtime/x360/xenon/ge_tl.vert
+new file mode 100644
+index 0000000..f0e99d3
+--- /dev/null
++++ b/runtime/x360/xenon/ge_tl.vert
+@@ -0,0 +1,157 @@
++#version 450
++// Hardware transform and lighting for the Xenos renderer (rt_gpu_xsdk.inc, rt_gpu_draw_tl): the PSP's vertex stage as
++// rt_gesoft.c does it on the CPU (decode_vertex's skinning, transform_vertex, do_lighting), here per vertex on the GPU.
++// The CPU only decodes the PSP's vertex formats (and morphs) into floats; the outputs are ge.vert's, for ge.frag.
++// Integer maths of the PSP's lighting (factor = 2c + 1, scale512, >> 10, >> 19) is done in floats.
++layout(location = 0) in vec4 a_pos;   // model position, w 1
++layout(location = 1) in vec4 a_col;   // vertex colour 0..255 (the material's when the format has none)
++layout(location = 2) in vec4 a_uv;    // u, v (as decoded, before scale/offset)
++layout(location = 3) in vec4 a_nrm;   // normal (already final when c.fc1.w says so: carried from an earlier draw)
++layout(location = 4) in vec4 a_w0;    // bone weights 0-3
++layout(location = 5) in vec4 a_w1;    // bone weights 4-7
++
++layout(location = 0) out vec3 v_stq;
++layout(location = 1) out vec4 v_c0w;
++layout(location = 2) out vec4 v_c1w;
++layout(location = 3) out vec2 v_zw;
++
++layout(set = 0, binding = 0, std140) uniform TL {
++	vec4 fc0;        // skin, -, light, fog
++	vec4 fc1;        // uvgen (0, 1, 2), projmode, world_to_clip, normal final
++	vec4 mx[4];      // clip position = dot(vec4(p, 1), mx[i]): the PSP's projection and viewport, the target's NDC
++	vec4 world[3];   // 4x3, columns: world_j = dot(vec4(p, 1), world[j])
++	vec4 uvso;       // u scale, v scale, u offset, v offset
++	vec4 posfog;     // fog = dot(vec4(p, 1), posfog)
++	vec4 tgen[3];    // texture matrix 4x3, columns
++	vec4 envl[2];    // uvgen 2: the two lights' directions, normalized
++	vec4 bone[24];   // 8 bones 4x3, 3 columns each
++	vec4 lflags;     // ambient, diffuse, specular from the vertex colour (0/1); secondary: 0 none, 1 added, 2 separate
++	vec4 mat_amb;    // material colours as factors (2c + 1)
++	vec4 mat_dif;
++	vec4 mat_spe;
++	vec4 base_amb;   // global ambient as factors
++	vec4 emis;       // emissive 0..255 (a 0); w: specular exponent
++	vec4 lt[28];     // 4 lights, 7 each: flags (on, directional, spot, 0 diffuse 1 specular 2 powered),
++	                 // position, attenuation + cutoff, spot direction + exponent, ambient, diffuse, specular factors
++} c;
++
++float lpow(float v, float e)
++{
++	float r = v > 0.0 ? pow(v, e) : v;
++	return e <= 0.0 ? 1.0 : r;
++}
++
++float s512(float f)
++{
++	return min(512.0, ceil(512.0 * f + 1.0));
++}
++
++vec3 m43(vec4 p, vec4 c0, vec4 c1, vec4 c2)
++{
++	return vec3(dot(p, c0), dot(p, c1), dot(p, c2));
++}
++
++vec3 safe_normalize(vec3 v)
++{
++	float l = length(v);
++	vec3 r = l > 0.0 ? v / l : vec3(0.0, 0.0, 1.0);
++	return r;
++}
++
++void main()
++{
++	vec3 pos = a_pos.xyz;
++	vec3 nrm = a_nrm.xyz;
++	if (c.fc0.x > 0.5) {
++		// skinning: the weighted sum of the bone matrices, then the position and normal through it
++		vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0);
++		float w[8] = float[8](a_w0.x, a_w0.y, a_w0.z, a_w0.w, a_w1.x, a_w1.y, a_w1.z, a_w1.w);
++		for (int j = 0; j < 8; j++) {
++			s0 += w[j] * c.bone[3 * j];
++			s1 += w[j] * c.bone[3 * j + 1];
++			s2 += w[j] * c.bone[3 * j + 2];
++		}
++		pos = m43(vec4(pos, 1.0), s0, s1, s2);
++		if (c.fc1.w < 0.5)
++			nrm = m43(vec4(nrm, 0.0), s0, s1, s2);
++	}
++	vec4 p = vec4(pos, 1.0);
++	vec3 wp = m43(p, c.world[0], c.world[1], c.world[2]);
++	vec4 q = c.fc1.z > 0.5 ? vec4(wp, 1.0) : p;
++	vec4 clip = vec4(dot(q, c.mx[0]), dot(q, c.mx[1]), dot(q, c.mx[2]), dot(q, c.mx[3]));
++	gl_Position = clip;
++	float w = clip.w;
++	v_zw = vec2(clip.z, w);
++
++	// texture coordinates
++	vec3 wn = safe_normalize(m43(vec4(nrm, 0.0), c.world[0], c.world[1], c.world[2]));
++	vec3 stq = vec3(a_uv.x * c.uvso.x + c.uvso.z, a_uv.y * c.uvso.y + c.uvso.w, 1.0);
++	float uvgen = c.fc1.x;
++	if (uvgen > 0.5 && uvgen < 1.5) {
++		float pm = c.fc1.y;
++		vec3 src = pos;
++		if (pm > 0.5 && pm < 1.5)
++			src = vec3(a_uv.xy, 0.0);
++		else if (pm > 1.5 && pm < 2.5)
++			src = safe_normalize(nrm);
++		else if (pm > 2.5)
++			src = nrm;
++		stq = m43(vec4(src, 1.0), c.tgen[0], c.tgen[1], c.tgen[2]);
++	} else if (uvgen > 1.5) {
++		stq = vec3((dot(c.envl[0].xyz, wn) + 1.0) * 0.5, (dot(c.envl[1].xyz, wn) + 1.0) * 0.5, 1.0);
++	}
++	v_stq = stq;
++
++	// colour: lit as do_lighting does, or the vertex's
++	vec4 col = a_col;
++	vec3 c1 = vec3(0.0);
++	if (c.fc0.z > 0.5) {
++		vec4 cf = 2.0 * a_col + 1.0;
++		vec4 mac = c.lflags.x > 0.5 ? cf : c.mat_amb;
++		vec4 mdc = c.lflags.y > 0.5 ? cf : c.mat_dif;
++		vec4 msc = c.lflags.z > 0.5 ? cf : c.mat_spe;
++		vec4 fin = vec4(c.emis.xyz, 0.0) + mac * c.base_amb / 1024.0;
++		vec4 spec = vec4(0.0);
++		float sexp = c.emis.w;
++		for (int k = 0; k < 4; k++) {
++			vec4 fl = c.lt[7 * k];
++			if (fl.x > 0.5) {
++				vec3 L = c.lt[7 * k + 1].xyz;
++				float attspot = 1.0;
++				if (fl.y < 0.5) {
++					L -= wp;
++					float d = length(L);
++					L = d > 0.0 ? L / d : vec3(0.0, 0.0, 1.0);
++					vec4 at = c.lt[7 * k + 2];
++					float att = 1.0 / (at.x + at.y * d + at.z * d * d);
++					attspot = att > 0.0 ? min(att, 1.0) : 0.0;
++				}
++				if (fl.z > 0.5) {
++					vec4 sd = c.lt[7 * k + 3];
++					float raw = dot(sd.xyz, L);
++					attspot *= raw >= c.lt[7 * k + 2].w ? lpow(raw, sd.w) : 0.0;
++				}
++				fin += c.lt[7 * k + 4] * mac * s512(attspot) / 524288.0;
++				float df = dot(L, wn);
++				if (fl.w > 1.5)
++					df = lpow(df, sexp);
++				if (df > 0.0)
++					fin += c.lt[7 * k + 5] * mdc * s512(attspot * df) / 524288.0;
++				if (fl.w > 0.5 && fl.w < 1.5 && df >= 0.0) {
++					vec3 H = safe_normalize(L + vec3(0.0, 0.0, 1.0));
++					float sf = lpow(dot(H, wn), sexp);
++					if (sf > 0.0)
++						spec += c.lt[7 * k + 6] * msc * s512(attspot * sf) / 524288.0;
++				}
++			}
++		}
++		float mode = c.lflags.w;
++		col = fin + (mode > 0.5 && mode < 1.5 ? vec4(spec.xyz, 0.0) : vec4(0.0));
++		if (mode > 1.5)
++			c1 = clamp(spec.xyz, 0.0, 255.0) / 255.0;
++	}
++	col = clamp(col, 0.0, 255.0) / 255.0;
++	float fog = c.fc0.w > 0.5 ? dot(p, c.posfog) : 1.0;
++	v_c0w = col * w;
++	v_c1w = vec4(c1 * w, fog * w);
++}
+diff --git a/runtime/x360/xenon/rt_gpu_xsdk.inc b/runtime/x360/xenon/rt_gpu_xsdk.inc
+index a0092b0..bacfecf 100644
+--- a/runtime/x360/xenon/rt_gpu_xsdk.inc
++++ b/runtime/x360/xenon/rt_gpu_xsdk.inc
+@@ -76,7 +76,13 @@ static XgTarget xg_t[XG_SLOTS];
+ static int xg_cur = -1;       /* target set on the GPU, or -1 */
+ static uint32_t xg_tile0;     /* first eDRAM tile of ours: the display's 1280x720 target sits below (rt_host_xsdk.inc) */
+ static uint64_t xg_frame;
+-static XsdkShader xg_ge_vs, xg_ge_ps, xg_blit_vs, xg_blit_ps, xg_sten_ps, xg_rest_ps;
++static XsdkShader xg_ge_vs, xg_ge_ps, xg_blit_vs, xg_blit_ps, xg_sten_ps, xg_rest_ps, xg_tl_vs;
++static int xg_tl_ok;                   /* ge_tl.vert loaded: hardware transform and lighting */
++static XsdkRasterState xg_raster[3];   /* culling none; dropping clockwise; dropping counter-clockwise */
++/* the batch is one hardware-T&L draw (rt_gpu_draw_tl): its constants, vertices and indices in the ring */
++static int xg_btl;
++static GpuTL xg_tl;
++static uint32_t xg_tl_vb, xg_tl_vbytes, xg_tl_ib, xg_tl_nidx;
+ static volatile uint32_t *xg_ring;
+ static uint32_t xg_ring_addr, xg_ring_pos, xg_half_fence[2];
+ static XsdkTexture xg_stages[XG_STAGES], xg_white;
+@@ -94,6 +100,7 @@ static struct {
+     uint64_t parks, restores, load_new, load_fmt, load_reload, load_px, new_targets, stage_waits, gpu_copies, tx_targets;
+     uint64_t us_load, us_wb, us_wait, us_draw, us_frame0;
+     uint64_t wb_tx, wb_tex, wb_sync, wb_reload, wb_cpu, wb_target;  /* what asked for each write-back */
++    uint64_t tl_draws, tl_verts, tl_tris;
+ } xg_st;
+ 
+ /* the batch being gathered */
+@@ -721,7 +728,7 @@ static void xg_color(uint32_t c, float *o) {
+ }
+ 
+ static void xg_flush_batch(void) {
+-    if (xg_bt < 0 || !xg_bcount) { xg_bt = -1; xg_bcount = 0; xg_bsrc = -1; return; }
++    if (xg_bt < 0 || !xg_bcount) { xg_bt = -1; xg_bcount = 0; xg_bsrc = -1; xg_btl = 0; return; }
+     const GpuDraw *d = &xg_bd;
+     XgTarget *t = &xg_t[xg_bt];
+     /* render to texture: the target sampled, resolved first (a resolve undoes the target, so before it is set) */
+@@ -805,15 +812,38 @@ static void xg_flush_batch(void) {
+     if (y1 < 0) y1 = 0;
+     if (x2 > t->w - 1) x2 = t->w - 1;
+     if (y2 > t->h - 1) y2 = t->h - 1;
+-    if (x2 < x1 || y2 < y1) { xg_bt = -1; xg_bcount = 0; return; }
++    if (x2 < x1 || y2 < y1) { xg_bt = -1; xg_bcount = 0; xg_btl = 0; return; }
+     xsdk_gpu_set_scissor((uint32_t)x1, (uint32_t)y1, (uint32_t)(x2 - x1 + 1), (uint32_t)(y2 - y1 + 1));
+     /* shaders and their constants */
+-    xsdk_gpu_set_shaders(&xg_ge_vs, &xg_ge_ps);
+-    xsdk_built_shader_set_literals(&ge_vert);
+-    xsdk_built_shader_set_literals(&ge_frag);
+-    /* half a pixel up and left, as in xg_load_rect */
+-    const float vc[4] = { 2.0f / (float)t->w, 2.0f / (float)t->h, (float)xg_box - 0.5f, (float)xg_boy - 0.5f };
+-    xsdk_gpu_set_vertex_constants(GE_VERT_PUSH, vc, 1);
++    if (xg_btl) {
++        xsdk_gpu_set_shaders(&xg_tl_vs, &xg_ge_ps);
++        xsdk_built_shader_set_literals(&ge_tl_vert);
++        xsdk_built_shader_set_literals(&ge_frag);
++        /* the PSP's clip matrix, then its viewport, screen offset and this target's NDC (as ge.vert places a
++         * pre-transformed vertex: x + 1/16 as gpu_vertex, half a pixel for Xenos's pixel centres), as one 4x4 */
++        const float *m = xg_tl.m, *vp = xg_tl.vp;
++        float W = (float)t->w, H = (float)t->h;
++        float A[4][4] = {
++            { 2.0f * vp[0] / W, 0, 0, (vp[3] - vp[6] + (float)xg_box - 0.4375f) * 2.0f / W - 1.0f },
++            { 0, -2.0f * vp[1] / H, 0, 1.0f - (vp[4] - vp[7] + (float)xg_boy - 0.4375f) * 2.0f / H },
++            { 0, 0, vp[2] / 65535.0f, vp[5] / 65535.0f },
++            { 0, 0, 0, 1.0f },
++        };
++        float *mx = xg_tl.c + 8;
++        for (int k = 0; k < 4; k++)
++            for (int r = 0; r < 4; r++)
++                mx[4 * k + r] = A[k][0] * m[r * 4 + 0] + A[k][1] * m[r * 4 + 1] + A[k][2] * m[r * 4 + 2] + A[k][3] * m[r * 4 + 3];
++        xsdk_gpu_set_vertex_constants(GE_TL_VERT_UNIFORM_0_0, xg_tl.c, GE_TL_VERT_UNIFORM_0_0_REGISTERS);
++        xsdk_gpu_set_raster(&xg_raster[xg_tl.cull >= 0 && xg_tl.cull <= 2 ? xg_tl.cull : 0]);
++    } else {
++        xsdk_gpu_set_shaders(&xg_ge_vs, &xg_ge_ps);
++        xsdk_built_shader_set_literals(&ge_vert);
++        xsdk_built_shader_set_literals(&ge_frag);
++        /* half a pixel up and left, as in xg_load_rect */
++        const float vc[4] = { 2.0f / (float)t->w, 2.0f / (float)t->h, (float)xg_box - 0.5f, (float)xg_boy - 0.5f };
++        xsdk_gpu_set_vertex_constants(GE_VERT_PUSH, vc, 1);
++        xsdk_gpu_set_raster(&xg_raster[0]);
++    }
+     uint32_t fl = d->flags;
+     int textured = (fl & GPU_F_TEX) && (xg_btex || rtt);
+     float pc[9 * 4];
+@@ -842,10 +872,18 @@ static void xg_flush_batch(void) {
+     if (rtt) xsdk_gpu_set_texture(GE_FRAG_SAMPLER_0_0, &xg_t[xg_bsrc].rtex, xg_sampler_for(d, 1));
+     else if (textured) xsdk_gpu_set_texture(GE_FRAG_SAMPLER_0_0, &xg_btex->tex, xg_sampler_for(d, xg_btex->levels));
+     else xsdk_gpu_set_texture(GE_FRAG_SAMPLER_0_0, &xg_white, &xg_point);
+-    uint32_t bytes = xg_bcount * XG_VTX_FLOATS * 4;
+-    xsdk_gpu_invalidate(xg_ring_addr + xg_bfirst, bytes);
+-    xsdk_gpu_set_vertices(0, xg_ring_addr + xg_bfirst, bytes);
+-    xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, xg_bcount);
++    if (xg_btl) {
++        xsdk_gpu_invalidate(xg_ring_addr + xg_tl_vb, xg_tl_vbytes);
++        xsdk_gpu_invalidate(xg_ring_addr + xg_tl_ib, xg_tl_nidx * 2u);
++        xsdk_gpu_set_vertices(0, xg_ring_addr + xg_tl_vb, xg_tl_vbytes);
++        xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, xg_ring_addr + xg_tl_ib, xg_tl_nidx, false);
++        xg_btl = 0;
++    } else {
++        uint32_t bytes = xg_bcount * XG_VTX_FLOATS * 4;
++        xsdk_gpu_invalidate(xg_ring_addr + xg_bfirst, bytes);
++        xsdk_gpu_set_vertices(0, xg_ring_addr + xg_bfirst, bytes);
++        xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, xg_bcount);
++    }
+     /* what is newer in eDRAM than in memory: what the triangles cover, inside the scissor */
+     {
+         int bx0 = (int)floorf(xg_bb[0]) - 1, by0 = (int)floorf(xg_bb[1]) - 1;
+@@ -963,6 +1001,78 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
+     xg_st.us_draw += xg_us() - t0;
+ }
+ 
++int rt_gpu_tl_supported(void) { return xg_active && xg_tl_ok; }
++
++/* A draw transformed on the GPU (ge_tl.vert): set up as rt_gpu_draw's, its triangles' screen bounds unknown here,
++ * so the scissor stands for them; drawn at once (no batching: each has its matrices). */
++void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, const float *verts, uint32_t nverts, const uint16_t *idx, uint32_t nidx) {
++    if (!xg_active || !nverts || !nidx) return;
++    uint64_t t0 = xg_us();
++    int bpp = d->fb_fmt == 3 ? 4 : 2, ox, oy;
++    uint32_t pitch = (d->fb_stride ? d->fb_stride : 512) * (uint32_t)bpp;
++    xg_flush_batch();
++    int ti = xg_target_for(d->fb_addr, pitch, bpp, (int)d->fb_fmt, &ox, &oy);
++    XgTarget *t = &xg_t[ti];
++    if (t->last != xg_frame) xg_check_cpu(ti);
++    if (d->sx2 + 1 + ox > t->uw || d->sy2 + 1 + oy > t->uh)
++        xg_grow(ti, d->sx2 + 1 + ox > t->uw ? d->sx2 + 1 + ox : t->uw, d->sy2 + 1 + oy > t->uh ? d->sy2 + 1 + oy : t->uh);
++    XgTex *tex = NULL;
++    int src = -1;
++    float xf[4] = { 1, 1, 0, 0 };
++    if (d->textured && d->tex_target) {
++        for (int i = 0; i < XG_SLOTS; i++) {
++            XgTarget *s2 = &xg_t[i];
++            if (!s2->used || (!s2->resident && !s2->parked) || s2->pitch != d->tex_pitch || s2->bpp != d->tex_bpp || d->tex_addr < s2->addr) continue;
++            uint32_t off = d->tex_addr - s2->addr;
++            if (off / s2->pitch >= (uint32_t)s2->uh) continue;
++            src = i;
++            xf[0] = (float)d->tex_w / (float)s2->w;
++            xf[1] = (float)d->tex_h / (float)s2->h;
++            xf[2] = (float)((off % s2->pitch) / (uint32_t)s2->bpp) / (float)s2->w;
++            xf[3] = (float)(off / s2->pitch) / (float)s2->h;
++            break;
++        }
++    } else if (d->textured) {
++        XgTex *e = xg_tex_slot(d->tex_key | 1);
++        if (e->key) { tex = e; e->used = xg_frame; }
++    }
++    if (!t->resident && !xg_make_resident(ti, 0)) return;
++    /* vertices and indices into the ring (one take: both in the same half) */
++    uint32_t vbytes = nverts * GPU_TL_FLOATS * 4u, ibytes = (nidx * 2u + 31u) & ~31u;
++    uint32_t base = xg_ring_take(vbytes + ibytes);
++    volatile uint32_t *o = xg_ring + base / 4;
++    const uint32_t *vw = (const uint32_t *)verts;
++    for (uint32_t i = 0; i < nverts * GPU_TL_FLOATS; i++) o[i] = vw[i];
++    volatile uint16_t *io = (volatile uint16_t *)(xg_ring + (base + vbytes) / 4);
++    for (uint32_t i = 0; i < nidx; i++) io[i] = idx[i];
++    __asm__ volatile("sync" ::: "memory");
++    memcpy(&xg_bd, d, sizeof(*d));
++    memcpy(&xg_tl, tl, sizeof(*tl));
++    xg_bt = ti;
++    xg_box = ox;
++    xg_boy = oy;
++    xg_btex = tex;
++    xg_bsref = 0;
++    xg_bsrc = src;
++    memcpy(xg_bxf, xf, sizeof(xf));
++    xg_btl = 1;
++    xg_tl_vb = base;
++    xg_tl_vbytes = vbytes;
++    xg_tl_ib = base + vbytes;
++    xg_tl_nidx = nidx;
++    xg_bfirst = base;
++    xg_bcount = nidx;
++    xg_bb[0] = xg_bb[1] = -1e9f;  /* the scissor bounds what it draws */
++    xg_bb[2] = xg_bb[3] = 1e9f;
++    xg_flush_batch();
++    t->last = xg_frame;
++    xg_st.draws++;
++    xg_st.tl_draws++;
++    xg_st.tl_verts += nverts;
++    xg_st.tl_tris += nidx / 3;
++    xg_st.us_draw += xg_us() - t0;
++}
++
+ /* ---- memory shared with the CPU ----------------------------------------------------------------------- */
+ 
+ /* targets whose memory overlaps [a0, a1) */
+@@ -1299,6 +1409,8 @@ void rt_gpu_report(void) {
+            xg_st.load_px / 1e6, (unsigned long long)xg_st.parks, (unsigned long long)xg_st.restores,
+            (unsigned long long)xg_st.new_targets, (unsigned long long)xg_st.stage_waits,
+            (unsigned long long)xg_st.gpu_copies, (unsigned long long)xg_st.tx_targets);
++    printf("[gpu] hardware T&L: %llu draws, %llu vertices, %llu triangles\n", (unsigned long long)xg_st.tl_draws,
++           (unsigned long long)xg_st.tl_verts, (unsigned long long)xg_st.tl_tris);
+     printf("[gpu] Xenos: %llu draws in %llu batches, %llu vertices; %llu write-backs, %llu loads, %llu textures uploaded, "
+            "%llu target switches, %llu frames; %llu batches sampling targets, %llu CPU writes merged, %llu logic-op batches\n",
+            (unsigned long long)xg_st.draws, (unsigned long long)xg_st.batches, (unsigned long long)xg_st.verts,
+@@ -1335,6 +1447,34 @@ int rt_gpu_init(void *window, const char *driver) {
+     };
+     static const uint32_t blit_stride[1] = { 16 };
+     NTSTATUS st = xsdk_shader_set_vertex_layout(&xg_ge_vs, ge_layout, 4, ge_stride);
++    /* hardware T&L: position, colour, uv, normal, two groups of weights (GPU_TL_FLOATS) */
++    if (xg_load_shader(&xg_tl_vs, &ge_tl_vert, "ge_tl.vert")) {
++        static const XsdkVertexElement tl_layout[] = {
++            { .usage = XSDK_USAGE_POSITION, .usage_index = 0, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 0 },
++            { .usage = XSDK_USAGE_COLOR, .usage_index = 0, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 16 },
++            { .usage = XSDK_USAGE_TEXCOORD, .usage_index = 0, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 32 },
++            { .usage = XSDK_USAGE_TEXCOORD, .usage_index = 1, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 48 },
++            { .usage = XSDK_USAGE_TEXCOORD, .usage_index = 2, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 64 },
++            { .usage = XSDK_USAGE_TEXCOORD, .usage_index = 3, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 80 },
++        };
++        static const uint32_t tl_stride[1] = { GPU_TL_FLOATS * 4 };
++        xg_tl_ok = NT_SUCCESS(xsdk_shader_set_vertex_layout(&xg_tl_vs, tl_layout, 6, tl_stride));
++        const char *e = getenv("RT_TL");
++        if (e && atoi(e) == 0) xg_tl_ok = 0;
++    }
++    {
++        XsdkRaster r;
++        memset(&r, 0, sizeof(r));
++        r.fill = XSDK_FILL_SOLID;
++        r.cull = XSDK_CULL_NONE;
++        xsdk_gpu_raster_state(&xg_raster[0], &r);
++        /* culling the back faces, front ones counter-clockwise: the clockwise ones go (on screen, docs/HARDWARE.md) */
++        r.cull = XSDK_CULL_BACK;
++        r.front_clockwise = false;
++        xsdk_gpu_raster_state(&xg_raster[1], &r);
++        r.front_clockwise = true;
++        xsdk_gpu_raster_state(&xg_raster[2], &r);
++    }
+     if (NT_SUCCESS(st)) st = xsdk_shader_set_vertex_layout(&xg_blit_vs, blit_layout, 2, blit_stride);
+     if (!NT_SUCCESS(st)) { fprintf(stderr, "[gpu] vertex layout: 0x%08X\n", (unsigned)st); return 0; }
+     xg_ring = (volatile uint32_t *)xsdk_gpu_alloc(XG_RING_BYTES);
+@@ -1359,8 +1499,8 @@ int rt_gpu_init(void *window, const char *driver) {
+     xsdk_gpu_set_resolve_clears(false, false);  /* write-backs leave eDRAM as it is */
+     xg_tile0 = xsdk_gpu_target_tiles(1280, 720);  /* the display's colour, depth on the same tiles */
+     xg_active = 1;
+-    printf("[gpu] Xenos renderer: %d targets in %u eDRAM tiles (the rest parked), %u MB vertex ring\n", XG_SLOTS,
+-           XSDK_EDRAM_TILES - xg_tile0, XG_RING_BYTES >> 20);
++    printf("[gpu] Xenos renderer: %d targets in %u eDRAM tiles (the rest parked), %u MB vertex ring; hardware T&L %s\n",
++           XG_SLOTS, XSDK_EDRAM_TILES - xg_tile0, XG_RING_BYTES >> 20, xg_tl_ok ? "on" : "off");
+     return 1;
+ }
+ 
+@@ -1380,6 +1520,7 @@ void rt_gpu_shutdown(void) {
+     xsdk_shader_free(&xg_blit_ps);
+     xsdk_shader_free(&xg_sten_ps);
+     xsdk_shader_free(&xg_rest_ps);
++    if (xg_tl_ok) xsdk_shader_free(&xg_tl_vs);
+     free(xg_cpu);
+     free(xg_tex);
+     xg_active = 0;
+diff --git a/tools/make_x360_project.py b/tools/make_x360_project.py
+index de34c84..4103542 100644
+--- a/tools/make_x360_project.py
++++ b/tools/make_x360_project.py
+@@ -192,7 +192,7 @@ target_include_directories(gow360 PRIVATE "${{RT}}" "${{RT}}/x360/include" "${{G
+ target_compile_options(gow360 PRIVATE -O2 -fno-strict-aliasing -ffp-contract=off -w)
+ # blit.vert/blit.frag, ge.vert/ge.frag -> gow360_shaders.h (Xenos microcode, compiled by xost at build time)
+ xsdk_add_shaders(gow360 "${{RT}}/x360/xenon/blit.vert" "${{RT}}/x360/xenon/blit.frag"
+-                 "${{RT}}/x360/xenon/ge.vert" "${{RT}}/x360/xenon/ge.frag" "${{RT}}/x360/xenon/stencil.frag"
++                 "${{RT}}/x360/xenon/ge.vert" "${{RT}}/x360/xenon/ge.frag" "${{RT}}/x360/xenon/ge_tl.vert" "${{RT}}/x360/xenon/stencil.frag"
+                  "${{RT}}/x360/xenon/restore.frag")
+ xsdk_add_xex(gow360 TITLE_ID {TITLE_IDS.get(gid, "0x474F5730")} NAME "{TITLE_NAMES.get(gid, "God of War")}" VERSION 1.0.0.0)
+ """
+-- 
+2.43.0
+

@@ -1,0 +1,157 @@
+From bb6fcf2cf02ac38a9a3f157244e4147e728f92d9 Mon Sep 17 00:00:00 2001
+From: gow360 <gow360@local>
+Date: Thu, 17 Dec 2026 03:39:10 -0300
+Subject: [PATCH 16/29] xbox360: Xenos targets cover only the rows drawn
+ (textures below them are the game's)
+
+---
+ runtime/x360/xenon/rt_gpu_xsdk.inc | 50 ++++++++++++++++++++++--------
+ 1 file changed, 37 insertions(+), 13 deletions(-)
+
+diff --git a/runtime/x360/xenon/rt_gpu_xsdk.inc b/runtime/x360/xenon/rt_gpu_xsdk.inc
+index 3a40d10..1f74bd2 100644
+--- a/runtime/x360/xenon/rt_gpu_xsdk.inc
++++ b/runtime/x360/xenon/rt_gpu_xsdk.inc
+@@ -43,6 +43,7 @@ typedef struct {
+     int used;                 /* a PSP framebuffer is assigned */
+     uint32_t addr, pitch;     /* pitch in bytes */
+     int bpp, fmt, w, h;       /* w: the stride in pixels; h: rows the target holds */
++    int uh;                   /* rows drawn so far: below them memory is the game's (textures often sit there) */
+     int resident;             /* in eDRAM, at tile (colour) and tile + tiles (depth and stencil) */
+     int tile, tiles;
+     int parked;               /* out of eDRAM, its colour in rtex and depth in dtex: drawn back by restore.frag */
+@@ -346,10 +347,10 @@ static void xg_check_cpu(int i) {
+     if (!t->shadow || (!t->resident && !t->parked) || t->checked == xg_frame + 1) return;
+     t->checked = xg_frame + 1;
+     const uint8_t *mem = rt_ptr(t->addr);
+-    size_t size = (size_t)t->h * t->pitch;
+-    if (!memcmp(mem, t->shadow, size)) return;
++    size_t size = (size_t)t->uh * t->pitch;
++    if (!size || !memcmp(mem, t->shadow, size)) return;
+     int y0 = -1, y1 = 0;
+-    for (int y = 0; y < t->h; y++)
++    for (int y = 0; y < t->uh; y++)
+         if (memcmp(mem + (size_t)y * t->pitch, t->shadow + (size_t)y * t->pitch, t->pitch)) { if (y0 < 0) y0 = y; y1 = y + 1; }
+     if (y0 < 0) return;
+     size_t rows = (size_t)(y1 - y0) * t->pitch;
+@@ -466,13 +467,23 @@ static int xg_make_resident(int i, int full_clear) {
+         xg_st.restores++;
+     } else if (!full_clear) {
+         xg_st.load_new++;
+-        xg_load_rect(i, 0, 0, t->w, t->h, 1);
++        xg_load_rect(i, 0, 0, t->w, t->uh, 1);
+     } else {
+         xg_shadow_rows(t, 0, t->h);
+     }
+     return 1;
+ }
+ 
++/* Target i drawn down to row `rows`: the rows newly in it come from memory, if it's in eDRAM. */
++static void xg_grow(int i, int rows) {
++    XgTarget *t = &xg_t[i];
++    if (rows > t->h) rows = t->h;
++    if (rows <= t->uh) return;
++    if (t->resident) xg_load_rect(i, 0, t->uh, t->w, rows, 1);
++    else xg_shadow_rows(t, t->uh, rows);
++    t->uh = rows;
++}
++
+ static void xg_free_target(XgTarget *t) {
+     if (t->rtex_ok || t->dtex_ok) xsdk_gpu_wait(xsdk_gpu_fence(), XG_WAIT_MS);
+     if (t->rtex_ok) xsdk_texture_free(&t->rtex);
+@@ -824,6 +835,17 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
+     int ti = xg_target_for(d->fb_addr, pitch, bpp, (int)d->fb_fmt, &ox, &oy);
+     XgTarget *t = &xg_t[ti];
+     if (t->last != xg_frame) xg_check_cpu(ti);  /* the frame's first draw here: anything the CPU wrote? */
++    {
++        float my = -1e9f;
++        for (uint32_t i = 0; i < n; i++)
++            if (v[i].y > my) my = v[i].y;
++        int bottom = (int)ceilf(my) + 1;
++        if (bottom > d->sy2 + 1) bottom = d->sy2 + 1;
++        if (bottom + oy > t->uh) {
++            if (t->resident) xg_flush_batch();
++            xg_grow(ti, bottom + oy);
++        }
++    }
+     XgTex *tex = NULL;
+     int src = -1;
+     float xf[4] = { 1, 1, 0, 0 };
+@@ -833,7 +855,7 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
+             XgTarget *s2 = &xg_t[i];
+             if (!s2->used || (!s2->resident && !s2->parked) || s2->pitch != d->tex_pitch || s2->bpp != d->tex_bpp || d->tex_addr < s2->addr) continue;
+             uint32_t off = d->tex_addr - s2->addr;
+-            if (off / s2->pitch >= (uint32_t)s2->h) continue;
++            if (off / s2->pitch >= (uint32_t)s2->uh) continue;
+             src = i;
+             xf[0] = (float)d->tex_w / (float)s2->w;
+             xf[1] = (float)d->tex_h / (float)s2->h;
+@@ -858,7 +880,7 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
+         xg_flush_batch();
+         if (!t->resident) {
+             int full_clear = (d->flags & GPU_F_CLEAR) && d->sx1 + ox <= 0 && d->sy1 + oy <= 0 &&
+-                             d->sx2 + ox >= t->w - 1 && d->sy2 + oy >= t->h - 1;
++                             d->sx2 + ox >= t->w - 1 && d->sy2 + oy >= t->uh - 1;
+             if (!xg_make_resident(ti, full_clear)) return;
+         }
+         memcpy(&xg_bd, d, sizeof(*d));
+@@ -896,7 +918,7 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
+ /* ---- memory shared with the CPU ----------------------------------------------------------------------- */
+ 
+ /* targets whose memory overlaps [a0, a1) */
+-#define XG_OVERLAPS(t, a0, a1) ((t)->used && (a0) < (t)->addr + (uint32_t)(t)->h * (t)->pitch && (a1) > (t)->addr)
++#define XG_OVERLAPS(t, a0, a1) ((t)->used && (t)->uh && (a0) < (t)->addr + (uint32_t)(t)->uh * (t)->pitch && (a1) > (t)->addr)
+ 
+ /* A texture in a target the GPU has: sampled from there (rt_gpu_draw); one that only overlaps a target, or in another
+  * layout, is decoded from memory once what the GPU drew is written back. */
+@@ -905,7 +927,7 @@ int rt_gpu_texture_is_target(uint32_t addr, uint32_t pitch, int bpp) {
+     for (int i = 0; i < XG_SLOTS; i++) {
+         XgTarget *t = &xg_t[i];
+         if (t->used && (t->resident || t->parked) && t->pitch == pitch && t->bpp == bpp && addr >= t->addr &&
+-            (addr - t->addr) / pitch < (uint32_t)t->h) {
++            (addr - t->addr) / pitch < (uint32_t)t->uh) {
+             xg_check_cpu(i);
+             return 1;
+         }
+@@ -929,14 +951,15 @@ static void xg_span(uint32_t base, uint32_t pitch, int x, int y, int w, int h, i
+ 
+ /* The target holding a w x h rectangle at (x, y) of the image at addr (pitch bytes a row), and the rectangle's place
+  * in it; -1 if none holds it whole. */
+-static int xg_find(uint32_t addr, uint32_t pitch, int bpp, int x, int y, int w, int h, int *tx, int *ty) {
++static int xg_find(uint32_t addr, uint32_t pitch, int bpp, int x, int y, int w, int h, int *tx, int *ty, int drawn) {
+     for (int i = 0; i < XG_SLOTS; i++) {
+         const XgTarget *t = &xg_t[i];
++        int rows = drawn ? t->uh : t->h;
+         if (!t->used || t->pitch != pitch || t->bpp != bpp || addr < t->addr) continue;
+         uint32_t off = addr - t->addr;
+-        if (off / pitch >= (uint32_t)t->h) continue;
++        if (off / pitch >= (uint32_t)rows) continue;
+         int x0 = (int)(off % pitch) / bpp + x, y0 = (int)(off / pitch) + y;
+-        if (x0 + w > t->w || y0 + h > t->h) continue;
++        if (x0 + w > t->w || y0 + h > rows) continue;
+         *tx = x0;
+         *ty = y0;
+         return i;
+@@ -953,6 +976,7 @@ static void xg_gpu_copy(void) {
+     if (!xg_resolve_color(xg_tx.src)) return;
+     int keep = xg_bsrc;
+     xg_bsrc = xg_tx.src;  /* not parked away while D comes into eDRAM */
++    xg_grow(xg_tx.dst, xg_tx.dy + xg_tx.h);
+     int ok = xg_make_resident(xg_tx.dst, 0);
+     xg_bsrc = keep;
+     if (!ok) return;
+@@ -1009,9 +1033,9 @@ void rt_gpu_transfer_begin(uint32_t src, uint32_t spitch, int sx, int sy, uint32
+     xg_span(src, spitch, sx, sy, w, h, bpp, &s0, &s1);
+     xg_span(dst, dpitch, dx, dy, w, h, bpp, &d0, &d1);
+     /* from a target: copied on the GPU, into a target, made one if the destination isn't in any yet */
+-    int stx, sty, si = spitch ? xg_find(src, spitch, bpp, sx, sy, w, h, &stx, &sty) : -1;
++    int stx, sty, si = spitch ? xg_find(src, spitch, bpp, sx, sy, w, h, &stx, &sty, 1) : -1;
+     if (si >= 0 && (xg_t[si].resident || xg_t[si].parked) && dpitch && dpitch / (uint32_t)bpp <= 512) {
+-        int dtx, dty, di = xg_find(dst, dpitch, bpp, dx, dy, w, h, &dtx, &dty);
++        int dtx, dty, di = xg_find(dst, dpitch, bpp, dx, dy, w, h, &dtx, &dty, 0);
+         if (di < 0) {
+             int clash = 0;
+             for (int i = 0; i < XG_SLOTS; i++)
+-- 
+2.43.0
+

@@ -1,0 +1,25 @@
+From 75a9f2ffbe822d6b8dc20e3d1e866a977f74ea38 Mon Sep 17 00:00:00 2001
+From: gow360 <gow360@local>
+Date: Thu, 17 Dec 2026 03:19:12 -0300
+Subject: [PATCH 12/29] xbox360: Xenos renderer sets its target again after the
+ host's resolve
+
+---
+ runtime/x360/xenon/rt_gpu_xsdk.inc | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/runtime/x360/xenon/rt_gpu_xsdk.inc b/runtime/x360/xenon/rt_gpu_xsdk.inc
+index 55d58b3..11114b4 100644
+--- a/runtime/x360/xenon/rt_gpu_xsdk.inc
++++ b/runtime/x360/xenon/rt_gpu_xsdk.inc
+@@ -855,6 +855,7 @@ void rt_gpu_present(uint32_t addr, uint32_t stride, uint32_t fmt) {
+         xg_shown_oy = (int)(off / pitch);
+         break;
+     }
++    xg_cur = -1;  /* the host's pass resolves next, which undoes any target: set ours again at the next draw */
+     xg_frame++;
+     xg_evict_textures();
+ }
+-- 
+2.43.0
+

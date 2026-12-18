@@ -1,0 +1,1070 @@
+From 2e7580b4a9dd2385548390d7cb77b91d13dfd8a3 Mon Sep 17 00:00:00 2001
+From: gow360 <gow360@local>
+Date: Wed, 16 Dec 2026 18:24:14 -0300
+Subject: [PATCH 10/29] xbox360: Xenos GPU renderer (rt_gpu_xsdk.inc,
+ ge.vert/ge.frag), default --renderer gpu
+
+---
+ runtime/rt_gpu.c                    |   3 +
+ runtime/x360/xenon/ge.frag          |  79 +++
+ runtime/x360/xenon/ge.vert          |  31 ++
+ runtime/x360/xenon/rt_gpu_xsdk.inc  | 783 ++++++++++++++++++++++++++++
+ runtime/x360/xenon/rt_host_xsdk.inc |  51 +-
+ runtime/x360/xenon/rt_xenon_main.c  |   2 +-
+ tools/make_x360_project.py          |   5 +-
+ 7 files changed, 943 insertions(+), 11 deletions(-)
+ create mode 100644 runtime/x360/xenon/ge.frag
+ create mode 100644 runtime/x360/xenon/ge.vert
+ create mode 100644 runtime/x360/xenon/rt_gpu_xsdk.inc
+
+diff --git a/runtime/rt_gpu.c b/runtime/rt_gpu.c
+index 506b1c1..a755fc8 100644
+--- a/runtime/rt_gpu.c
++++ b/runtime/rt_gpu.c
+@@ -2293,6 +2293,9 @@ void rt_gpu_shutdown(void) {
+     g_dev = NULL;
+ }
+ 
++#elif defined(__XSDK__)
++#include "x360/xenon/rt_gpu_xsdk.inc"
++
+ #else  /* no SDL: no hardware renderer */
+ int rt_gpu_init(void *window, const char *driver) { (void)window; (void)driver; fprintf(stderr, "[gpu] built without SDL3\n"); return 0; }
+ int rt_gpu_active(void) { return 0; }
+diff --git a/runtime/x360/xenon/ge.frag b/runtime/x360/xenon/ge.frag
+new file mode 100644
+index 0000000..b87a73e
+--- /dev/null
++++ b/runtime/x360/xenon/ge.frag
+@@ -0,0 +1,79 @@
++#version 450
++// The GE's pixel pipeline for the Xenos renderer, as runtime/shaders/ge.hlsl does it on the PC:
++// texture function, colour doubling, secondary colour, alpha test, fog, a fixed source factor.
++// Xenos has no integer bit operations, so the flags come as 0/1 floats.
++layout(location = 0) in vec3 v_stq;
++layout(location = 1) in vec4 v_c0w;
++layout(location = 2) in vec4 v_c1w;
++layout(location = 3) in vec2 v_zw;
++layout(location = 0) out vec4 o_color;
++layout(set = 0, binding = 0) uniform sampler2D u_tex;
++layout(push_constant) uniform Push {
++	vec4 f0;      // textured, RGBA texture, colour doubling, projective
++	vec4 f1;      // clear mode, fog, depth range test, fixed source factor
++	vec4 f2;      // opaque texture (565 target), texture function 0..4, alpha test function 0..7, alpha reference 0..255
++	vec4 env;     // texture environment colour
++	vec4 fogcol;
++	vec4 fixa;    // the fixed source factor, when both blend factors are fixed
++	vec4 zrange;  // x, y: depth range 0..1
++} pc;
++
++void main()
++{
++	float lw = 1.0 / v_zw.y;  // linear in screen space: (v * w interpolated) / (w interpolated)
++	vec4 c = v_c0w * lw;
++	if (pc.f1.z > 0.5) {
++		float z = v_zw.x * lw;
++		if (z < pc.zrange.x || z > pc.zrange.y)
++			discard;
++	}
++	if (pc.f1.x > 0.5) {
++		o_color = c;
++		return;
++	}
++	if (pc.f0.x > 0.5) {
++		vec2 uv = pc.f0.w > 0.5 ? v_stq.xy / v_stq.z : v_stq.xy;
++		vec4 t = texture(u_tex, uv);
++		if (pc.f2.x > 0.5)
++			t.a = 1.0;
++		float k = pc.f0.z > 0.5 ? 2.0 : 1.0;
++		bool rgba = pc.f0.y > 0.5;
++		float f = pc.f2.y;
++		vec3 rgb;
++		float a = c.a;
++		if (f < 0.5) {         // modulate
++			rgb = c.rgb * t.rgb * k;
++			if (rgba) a = c.a * t.a;
++		} else if (f < 1.5) {  // decal
++			rgb = (rgba ? mix(c.rgb, t.rgb, t.a) : t.rgb) * k;
++		} else if (f < 2.5) {  // blend
++			rgb = mix(c.rgb, pc.env.rgb, t.rgb) * k;
++			if (rgba) a = c.a * t.a;
++		} else if (f < 3.5) {  // replace
++			rgb = t.rgb * k;
++			if (rgba) a = t.a;
++		} else {               // add
++			rgb = (c.rgb + t.rgb) * k;
++			if (rgba) a = c.a * t.a;
++		}
++		c = vec4(rgb, a);
++	}
++	c.rgb += v_c1w.rgb * lw;
++	c = clamp(c, 0.0, 1.0);
++	// alpha test on the 8-bit alpha, as the PSP compares it
++	float a8 = floor(c.a * 255.0 + 0.5), ref = pc.f2.w, fn = pc.f2.z;
++	bool pass = fn > 0.5;                                   // 0 never, 1 always
++	if (fn > 1.5 && fn < 2.5) pass = a8 == ref;
++	else if (fn > 2.5 && fn < 3.5) pass = a8 != ref;
++	else if (fn > 3.5 && fn < 4.5) pass = a8 < ref;
++	else if (fn > 4.5 && fn < 5.5) pass = a8 <= ref;
++	else if (fn > 5.5 && fn < 6.5) pass = a8 > ref;
++	else if (fn > 6.5) pass = a8 >= ref;
++	if (!pass)
++		discard;
++	if (pc.f1.y > 0.5)
++		c.rgb = mix(pc.fogcol.rgb, c.rgb, clamp(v_c1w.a * lw, 0.0, 1.0));
++	if (pc.f1.w > 0.5)
++		c.rgb *= pc.fixa.rgb;
++	o_color = c;
++}
+diff --git a/runtime/x360/xenon/ge.vert b/runtime/x360/xenon/ge.vert
+new file mode 100644
+index 0000000..73a0e7a
+--- /dev/null
++++ b/runtime/x360/xenon/ge.vert
+@@ -0,0 +1,31 @@
++#version 450
++// GE vertices for the Xenos renderer (rt_gpu_xsdk.inc): already transformed, lit and clipped by
++// the CPU (rt_gesoft.c), in PSP pixels of the render target. x, y pixels, z 0..65535, w the clip
++// w (1 in through mode). As on the PSP, texture coordinates interpolate with perspective and
++// colours and fog linearly in screen space: Xenos interpolates everything with perspective, so a
++// linear value v goes out as v * w beside w itself, and the pixel shader divides the two.
++// Locations follow xost's usages: 0 POSITION, 1 COLOR, 2 TEXCOORD0, 3 TEXCOORD1.
++layout(location = 0) in vec4 a_pos;   // x, y, z, w
++layout(location = 1) in vec4 a_c0;    // primary colour 0..1
++layout(location = 2) in vec4 a_stqf;  // s, t, q, fog
++layout(location = 3) in vec4 a_c1;    // secondary (specular) colour 0..1
++layout(location = 0) out vec3 v_stq;
++layout(location = 1) out vec4 v_c0w;
++layout(location = 2) out vec4 v_c1w;  // rgb: c1 * w, a: fog * w
++layout(location = 3) out vec2 v_zw;   // x: depth 0..1 * w, y: w
++layout(push_constant) uniform Push {
++	vec4 screen;  // x: 2 / width, y: 2 / height, z, w: the draw's offset in the target, pixels
++} pc;
++
++void main()
++{
++	float w = a_pos.w;
++	float x = (a_pos.x + pc.screen.z) * pc.screen.x - 1.0;
++	float y = 1.0 - (a_pos.y + pc.screen.w) * pc.screen.y;
++	float z = a_pos.z / 65535.0;
++	gl_Position = vec4(x * w, y * w, z * w, w);
++	v_stq = a_stqf.xyz;
++	v_c0w = a_c0 * w;
++	v_c1w = vec4(a_c1.rgb * w, a_stqf.w * w);
++	v_zw = vec2(z * w, w);
++}
+diff --git a/runtime/x360/xenon/rt_gpu_xsdk.inc b/runtime/x360/xenon/rt_gpu_xsdk.inc
+new file mode 100644
+index 0000000..d6d0ee6
+--- /dev/null
++++ b/runtime/x360/xenon/rt_gpu_xsdk.inc
+@@ -0,0 +1,783 @@
++/* Hardware renderer on the Xbox 360's Xenos, through xsdk: included by rt_gpu.c in place of the SDL3 GPU
++ * renderer when __XSDK__ is defined.
++ *
++ * rt_gesoft.c decodes, transforms, lights, clips and assembles the primitives exactly as for the software
++ * renderer and hands finished triangles (PSP screen space) to rt_gpu_draw, as on the PC; here Xenos rasterises,
++ * textures, blends and tests them (x360/xenon/ge.vert, ge.frag).
++ *
++ * Write-back design. Each PSP framebuffer the game draws to is a render target in eDRAM (colour 8_8_8_8 and
++ * depth/stencil D24S8), in one of a few fixed slots. What the GPU drew is written back into PSP memory, in the
++ * framebuffer's own format, whenever something else needs it: the display (rt_gpu_present), a texture read from
++ * there (rt_gpu_texture_is_target), a block transfer, a direct read (rt_gpu_sync_span). So the rest of the runtime
++ * reads PSP memory as with the software renderer, and render-to-texture needs no snapshots: a texture from a
++ * framebuffer is decoded from memory like any other. A target taking eDRAM starts from what memory holds (unless
++ * its first draw clears all of it), and memory written by others (transfers, video) is drawn back in.
++ *
++ * Draws with the same state that follow each other (the PSP draws in many short strips) go out as one.
++ * Not done: the stencil isn't written back into the alpha channel; logic ops; two different fixed blend colours
++ * (the source one is applied in the pixel shader, as on the PC). */
++#include "gow360_shaders.h"  /* xsdk_add_shaders: ge_vert, ge_frag, blit_vert, blit_frag */
++#include "xsdk/gpu.h"
++#include "xsdk/log.h"
++#include "xsdk/shader.h"
++#include "xsdk/texture.h"
++
++#define XG_SLOTS 4
++#define XG_SLOT_TILES 166           /* colour; as many again for depth: after the display's 720 tiles, 4 x 332 = 1328 */
++#define XG_RING_BYTES (16u << 20)   /* vertices, in two halves guarded by fences */
++#define XG_VTX_FLOATS 16
++#define XG_STAGE_W 512
++#define XG_STAGE_H 512
++#define XG_TEX_SLOTS 4096
++#define XG_WAIT_MS 2000
++
++typedef struct {
++    int used;                 /* a PSP framebuffer is assigned */
++    uint32_t addr, pitch;     /* pitch in bytes */
++    int bpp, fmt, w, h;       /* w: the stride in pixels; h: rows the target holds */
++    int resident;             /* in eDRAM (lost when the display's own pass takes eDRAM) */
++    int dirty, dx0, dy0, dx1, dy1;  /* eDRAM is newer than memory in [dx0, dx1) x [dy0, dy1) */
++    uint64_t last;            /* frame last drawn */
++    XsdkTexture rtex;         /* what resolves go into, to be read back */
++    int rtex_ok;
++} XgTarget;
++
++typedef struct {
++    uint64_t key;
++    XsdkTexture tex;
++    uint64_t used;
++    int levels;
++} XgTex;
++
++typedef struct { uint32_t key; XsdkSamplerState s; } XgSampler;
++
++static int xg_active;
++static XgTarget xg_t[XG_SLOTS];
++static int xg_cur = -1;       /* target set on the GPU, or -1 */
++static uint32_t xg_tile0;     /* first eDRAM tile of ours: the display's 1280x720 target sits below (rt_host_xsdk.inc) */
++static uint64_t xg_frame;
++static XsdkShader xg_ge_vs, xg_ge_ps, xg_blit_vs, xg_blit_ps;
++static volatile uint32_t *xg_ring;
++static uint32_t xg_ring_addr, xg_ring_pos, xg_half_fence[2];
++static XsdkTexture xg_stage, xg_white;
++static uint32_t xg_stage_fence;
++static uint32_t *xg_cpu;      /* CPU scratch: XG_STAGE_W x XG_STAGE_H words */
++static XgTex *xg_tex;
++static int xg_ntex;
++static XgSampler xg_samp[128];
++static int xg_nsamp;
++static XsdkSamplerState xg_point;
++static struct {
++    uint64_t draws, batches, verts, writebacks, loads, tex_uploads, target_switches;
++} xg_st;
++
++/* the batch being gathered */
++static GpuDraw xg_bd;
++static int xg_bt = -1, xg_box, xg_boy, xg_bsref;
++static uint32_t xg_bfirst, xg_bcount;
++static XgTex *xg_btex;
++
++int rt_gpu_active(void) { return xg_active; }
++int rt_gpu_scale(void) { return 1; }
++int rt_gpu_capture_full(void) { return 0; }
++float rt_gpu_aspect_squeeze(void) { return 1.0f; }
++int rt_gpu_shown_fb(uint32_t addr) { (void)addr; return 0; }
++
++/* ---- memory <-> A8R8G8B8 words ------------------------------------------------------------------------ */
++
++static inline uint32_t xg_from_psp(const uint8_t *p, int fmt) {
++    if (fmt == 3) return (uint32_t)p[3] << 24 | (uint32_t)p[0] << 16 | (uint32_t)p[1] << 8 | p[2];
++    uint32_t v = p[0] | (p[1] << 8), r, g, b, a;
++    if (fmt == 0) {
++        r = v & 31; g = (v >> 5) & 63; b = (v >> 11) & 31;
++        r = (r << 3) | (r >> 2); g = (g << 2) | (g >> 4); b = (b << 3) | (b >> 2); a = 255;
++    } else if (fmt == 1) {
++        r = v & 31; g = (v >> 5) & 31; b = (v >> 10) & 31;
++        r = (r << 3) | (r >> 2); g = (g << 3) | (g >> 2); b = (b << 3) | (b >> 2); a = v & 0x8000 ? 255 : 0;
++    } else {
++        r = (v & 15) * 17; g = ((v >> 4) & 15) * 17; b = ((v >> 8) & 15) * 17; a = ((v >> 12) & 15) * 17;
++    }
++    return a << 24 | r << 16 | g << 8 | b;
++}
++
++static inline void xg_to_psp(uint8_t *p, int fmt, uint32_t w) {
++    uint32_t a = w >> 24, r = (w >> 16) & 255, g = (w >> 8) & 255, b = w & 255;
++    if (fmt == 3) { p[0] = (uint8_t)r; p[1] = (uint8_t)g; p[2] = (uint8_t)b; p[3] = (uint8_t)a; return; }
++    uint32_t v;
++    if (fmt == 0) v = (r >> 3) | (g >> 2) << 5 | (b >> 3) << 11;
++    else if (fmt == 1) v = (r >> 3) | (g >> 3) << 5 | (b >> 3) << 10 | (a >> 7) << 15;
++    else v = (r >> 4) | (g >> 4) << 4 | (b >> 4) << 8 | (a >> 4) << 12;
++    p[0] = (uint8_t)v;
++    p[1] = (uint8_t)(v >> 8);
++}
++
++/* ---- vertices ----------------------------------------------------------------------------------------- */
++
++/* room for `bytes` in the ring: a half is reused only once the GPU is done with what was drawn from it */
++static uint32_t xg_ring_take(uint32_t bytes) {
++    const uint32_t half = XG_RING_BYTES / 2;
++    uint32_t pos = xg_ring_pos;
++    int h0 = pos >= half;
++    if (pos + bytes > (h0 ? XG_RING_BYTES : half)) {  /* into the other half (or back to the start) */
++        xg_half_fence[h0] = xsdk_gpu_fence();
++        pos = h0 ? 0 : half;
++        int h1 = !h0;
++        if (xg_half_fence[h1]) xsdk_gpu_wait(xg_half_fence[h1], XG_WAIT_MS);
++        xg_half_fence[h1] = 0;
++    }
++    xg_ring_pos = pos + bytes;
++    return pos;
++}
++
++static inline void xg_put(volatile uint32_t *d, float f) {
++    uint32_t u;
++    memcpy(&u, &f, 4);
++    *d = u;
++}
++
++/* ---- targets ------------------------------------------------------------------------------------------ */
++
++static void xg_set_target(int i) {
++    if (xg_cur == i) return;
++    XgTarget *t = &xg_t[i];
++    xsdk_gpu_set_target_at((uint32_t)t->w, (uint32_t)t->h, xg_tile0 + (uint32_t)(i * XG_SLOT_TILES),
++                           xg_tile0 + (uint32_t)(XG_SLOTS * XG_SLOT_TILES + i * XG_SLOT_TILES));
++    xg_cur = i;
++    xg_st.target_switches++;
++}
++
++static void xg_flush_batch(void);
++
++/* What the GPU drew in target i goes back into PSP memory. */
++static void xg_write_back(int i) {
++    XgTarget *t = &xg_t[i];
++    if (!t->dirty || !t->resident) { t->dirty = 0; return; }
++    xg_flush_batch();
++    if (!t->rtex_ok) {
++        if (!NT_SUCCESS(xsdk_texture_create(&t->rtex, XSDK_FORMAT_A8R8G8B8, (uint32_t)t->w, (uint32_t)t->h, 1, true))) {
++            fprintf(stderr, "[gpu] no memory for a %dx%d resolve texture\n", t->w, t->h);
++            t->dirty = 0;
++            return;
++        }
++        xsdk_texture_base_at_corner(&t->rtex);
++        t->rtex_ok = 1;
++    }
++    xg_set_target(i);
++    static const float keep[4] = { 0, 0, 0, 0 };
++    xsdk_gpu_resolve_target(0, &t->rtex, keep);  /* resolve clears are off: eDRAM keeps the picture */
++    xg_cur = -1;                                 /* a resolve undoes the target */
++    xsdk_gpu_wait(xsdk_gpu_fence(), XG_WAIT_MS);
++    int y0 = t->dy0, y1 = t->dy1, x0 = t->dx0, x1 = t->dx1;
++    if (y1 > t->h) y1 = t->h;
++    if (x1 > t->w) x1 = t->w;
++    if (y1 > y0 && x1 > x0) {
++        xsdk_texture_download_rows(&t->rtex, 0, (uint32_t)y0, (uint32_t)(y1 - y0), xg_cpu, (uint32_t)t->w * 4);
++        for (int y = y0; y < y1; y++) {
++            const uint32_t *s = xg_cpu + (size_t)(y - y0) * (size_t)t->w;
++            uint8_t *row = rt_ptr(t->addr + (uint32_t)y * t->pitch);
++            for (int x = x0; x < x1; x++) xg_to_psp(row + x * t->bpp, t->fmt, s[x]);
++        }
++    }
++    t->dirty = 0;
++    xg_st.writebacks++;
++}
++
++/* Draws [x0, x1) x [y0, y1) of what PSP memory holds for target i into its eDRAM colour (depth untouched). */
++static void xg_load_rect(int i, int x0, int y0, int x1, int y1, int init_depth) {
++    XgTarget *t = &xg_t[i];
++    if (x0 < 0) x0 = 0;
++    if (y0 < 0) y0 = 0;
++    if (x1 > t->w) x1 = t->w;
++    if (y1 > t->h) y1 = t->h;
++    if (x1 <= x0 || y1 <= y0) return;
++    xg_flush_batch();
++    if (xg_stage_fence) xsdk_gpu_wait(xg_stage_fence, XG_WAIT_MS);  /* the staging texture is free again */
++    for (int y = y0; y < y1; y++) {
++        const uint8_t *row = rt_ptr(t->addr + (uint32_t)y * t->pitch);
++        uint32_t *o = xg_cpu + (size_t)y * XG_STAGE_W;
++        for (int x = x0; x < x1; x++) o[x] = xg_from_psp(row + x * t->bpp, t->fmt);
++    }
++    xsdk_texture_upload_rows(&xg_stage, 0, (uint32_t)y0, (uint32_t)(y1 - y0), xg_cpu + (size_t)y0 * XG_STAGE_W, XG_STAGE_W * 4);
++    xsdk_gpu_invalidate(xg_stage.address, xg_stage.size_bytes);
++    xg_set_target(i);
++    /* a quad over the rectangle: clip-space corners and the staging texture's coordinates */
++    /* half a pixel up and left: Xenos has pixel centres on whole coordinates (D3D9), the PSP on halves */
++    float l = 2.0f * (x0 - 0.5f) / t->w - 1.0f, r = 2.0f * (x1 - 0.5f) / t->w - 1.0f;
++    float top = 1.0f - 2.0f * (y0 - 0.5f) / t->h, bot = 1.0f - 2.0f * (y1 - 0.5f) / t->h;
++    float u0 = (float)x0 / XG_STAGE_W, u1 = (float)x1 / XG_STAGE_W, v0 = (float)y0 / XG_STAGE_H, v1 = (float)y1 / XG_STAGE_H;
++    const float q[16] = { l, top, u0, v0,   r, top, u1, v0,   l, bot, u0, v1,   r, bot, u1, v1 };
++    uint32_t off = xg_ring_take(sizeof(q));
++    volatile uint32_t *d = xg_ring + off / 4;
++    for (int k = 0; k < 16; k++) xg_put(d + k, q[k]);
++    xsdk_gpu_invalidate(xg_ring_addr + off, sizeof(q));
++    XsdkBlend b = { XSDK_BLEND_ONE, XSDK_BLEND_ZERO, XSDK_BLEND_OP_ADD, XSDK_BLEND_ONE, XSDK_BLEND_ZERO, XSDK_BLEND_OP_ADD,
++                    XSDK_WRITE_ALL, false };
++    XsdkBlendState bs;
++    xsdk_gpu_blend_state(&bs, &b);
++    xsdk_gpu_set_blend(&bs);
++    /* on first use the depth and stencil start at 0 (as the PSP's z buffer after a clear) */
++    XsdkDepthStencil ds;
++    memset(&ds, 0, sizeof(ds));
++    if (init_depth) {
++        ds.depth_test = true;
++        ds.depth_write = true;
++        ds.depth_compare = XSDK_COMPARE_ALWAYS;
++        ds.stencil_test = true;
++        ds.stencil_compare = XSDK_COMPARE_ALWAYS;
++        ds.stencil_fail = ds.stencil_depth_fail = ds.stencil_pass = XSDK_STENCIL_ZERO;
++        ds.stencil_read_mask = ds.stencil_write_mask = 0xFF;
++    }
++    XsdkDepthStencilState dss;
++    xsdk_gpu_depth_stencil_state(&dss, &ds);
++    xsdk_gpu_set_depth_stencil(&dss);
++    xsdk_gpu_set_scissor((uint32_t)x0, (uint32_t)y0, (uint32_t)(x1 - x0), (uint32_t)(y1 - y0));
++    xsdk_gpu_set_shaders(&xg_blit_vs, &xg_blit_ps);
++    xsdk_built_shader_set_literals(&blit_vert);
++    xsdk_built_shader_set_literals(&blit_frag);
++    xsdk_gpu_set_texture(BLIT_FRAG_SAMPLER_0_0, &xg_stage, &xg_point);
++    xsdk_gpu_set_vertices(0, xg_ring_addr + off, sizeof(q));
++    xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_STRIP, 4);
++    xg_stage_fence = xsdk_gpu_fence();
++    xg_st.loads++;
++}
++
++/* The target a draw to fb_addr goes to (an existing one when the address lies inside it with the same pitch and
++ * format), and the draw's offset in it. */
++static int xg_target_for(uint32_t addr, uint32_t pitch, int bpp, int fmt, int *ox, int *oy) {
++    for (int i = 0; i < XG_SLOTS; i++) {
++        XgTarget *t = &xg_t[i];
++        if (!t->used || t->pitch != pitch || t->bpp != bpp) continue;
++        if (addr >= t->addr && addr < t->addr + (uint32_t)t->h * t->pitch) {
++            uint32_t off = addr - t->addr;
++            *oy = (int)(off / pitch);
++            *ox = (int)(off % pitch) / bpp;
++            if (t->fmt != fmt) { xg_write_back(i); t->fmt = fmt; t->resident = 0; }
++            return i;
++        }
++    }
++    /* a new one, in a free slot or the one drawn longest ago */
++    int best = -1;
++    for (int i = 0; i < XG_SLOTS; i++)
++        if (!xg_t[i].used) { best = i; break; }
++    if (best < 0) {
++        uint64_t oldest = ~0ull;
++        for (int i = 0; i < XG_SLOTS; i++)
++            if (i != xg_bt && xg_t[i].last < oldest) { oldest = xg_t[i].last; best = i; }
++        xg_write_back(best);
++        if (xg_t[best].rtex_ok) { xsdk_gpu_wait(xsdk_gpu_fence(), XG_WAIT_MS); xsdk_texture_free(&xg_t[best].rtex); }
++        if (xg_cur == best) xg_cur = -1;
++    }
++    XgTarget *t = &xg_t[best];
++    memset(t, 0, sizeof(*t));
++    t->used = 1;
++    t->addr = addr;
++    t->pitch = pitch;
++    t->bpp = bpp;
++    t->fmt = fmt;
++    t->w = (int)(pitch / (uint32_t)bpp);
++    if (t->w > 512) t->w = 512;
++    /* as many rows as the slot holds (80x16-sample tiles), at most 512 */
++    int rows = (XG_SLOT_TILES / ((t->w + 79) / 80)) * 16;
++    t->h = rows > 512 ? 512 : rows;
++    /* no rows past the end of VRAM (2 MB) or RAM (32 MB) */
++    uint32_t left = (addr & 0x0F000000) == 0x04000000 ? 0x200000u - (addr & 0x1FFFFF) : 0x2000000u - (addr & 0x1FFFFFF);
++    if ((uint32_t)t->h * pitch > left) t->h = (int)(left / pitch);
++    if (t->h < 1) t->h = 1;
++    *ox = *oy = 0;
++    return best;
++}
++
++/* ---- textures and samplers ---------------------------------------------------------------------------- */
++
++static XgTex *xg_tex_slot(uint64_t key) {
++    uint32_t h = (uint32_t)(key ^ (key >> 29) ^ (key >> 47)) & (XG_TEX_SLOTS - 1);
++    while (xg_tex[h].key && xg_tex[h].key != key) h = (h + 1) & (XG_TEX_SLOTS - 1);
++    return &xg_tex[h];
++}
++
++/* textures not drawn with for a while go, every 2 seconds (after the GPU is done with them) */
++static void xg_evict_textures(void) {
++    if (xg_frame % 120 || xg_ntex < 256) return;
++    int any = 0;
++    for (int i = 0; i < XG_TEX_SLOTS; i++)
++        if (xg_tex[i].key && xg_frame - xg_tex[i].used > 300) { any = 1; break; }
++    if (!any) return;
++    xsdk_gpu_wait(xsdk_gpu_fence(), XG_WAIT_MS);
++    XgTex *old = xg_tex;
++    xg_tex = (XgTex *)calloc(XG_TEX_SLOTS, sizeof(XgTex));
++    xg_ntex = 0;
++    for (int i = 0; i < XG_TEX_SLOTS; i++) {
++        if (!old[i].key) continue;
++        if (xg_frame - old[i].used > 300) { xsdk_texture_free(&old[i].tex); continue; }
++        *xg_tex_slot(old[i].key) = old[i];
++        xg_ntex++;
++    }
++    free(old);
++}
++
++int rt_gpu_texture_resident(uint64_t key) {
++    if (!xg_active) return 1;
++    XgTex *e = xg_tex_slot(key | 1);
++    if (e->key) { e->used = xg_frame; return 1; }
++    return 0;
++}
++
++void rt_gpu_texture_upload(uint64_t key, int w, int h, int levels, const uint32_t *rgba) {
++    if (!xg_active || w <= 0 || h <= 0) return;
++    if (xg_ntex >= XG_TEX_SLOTS * 3 / 4) { xg_frame += 120; xg_evict_textures(); }  /* full: drop the oldest */
++    if (xg_ntex >= XG_TEX_SLOTS * 3 / 4) return;
++    if (levels < 1) levels = 1;
++    XgTex e;
++    memset(&e, 0, sizeof(e));
++    if (!NT_SUCCESS(xsdk_texture_create(&e.tex, XSDK_FORMAT_A8R8G8B8, (uint32_t)w, (uint32_t)h, (uint32_t)levels, true))) {
++        fprintf(stderr, "[gpu] no memory for a %dx%d texture\n", w, h);
++        return;
++    }
++    const uint32_t *src = rgba;
++    for (int l = 0; l < levels; l++) {
++        int lw = w >> l > 0 ? w >> l : 1, lh = h >> l > 0 ? h >> l : 1;
++        uint32_t *o = xg_cpu;
++        for (int i = 0; i < lw * lh && i < XG_STAGE_W * XG_STAGE_H; i++) {
++            uint32_t c = src[i];  /* R in the low byte (rt_gesoft.c) -> 0xAARRGGBB */
++            o[i] = (c & 0xFF000000u) | (c & 0xFFu) << 16 | (c & 0xFF00u) | ((c >> 16) & 0xFFu);
++        }
++        xsdk_texture_upload(&e.tex, (uint32_t)l, o, (uint32_t)lw * 4);
++        src += (size_t)lw * (size_t)lh;
++    }
++    xsdk_gpu_invalidate(e.tex.address, e.tex.size_bytes);
++    e.key = key | 1;
++    e.used = xg_frame;
++    e.levels = levels;
++    *xg_tex_slot(e.key) = e;
++    xg_ntex++;
++    xg_st.tex_uploads++;
++}
++
++static const XsdkSamplerState *xg_sampler_for(const GpuDraw *d, int levels) {
++    uint32_t key = (uint32_t)(d->minf & 1) | (uint32_t)(d->magf & 1) << 1 | (uint32_t)(d->mipf & 1) << 2 |
++                   (uint32_t)(d->clampS & 1) << 3 | (uint32_t)(d->clampT & 1) << 4 | (uint32_t)(d->lodmode & 3) << 5 |
++                   (uint32_t)(d->lodoff & 0x3FF) << 7 | (uint32_t)(levels - 1) << 17;
++    for (int i = 0; i < xg_nsamp; i++)
++        if (xg_samp[i].key == key) return &xg_samp[i].s;
++    XsdkSampler s;
++    memset(&s, 0, sizeof(s));
++    s.min_filter = d->minf ? XSDK_FILTER_LINEAR : XSDK_FILTER_POINT;
++    s.mag_filter = d->magf ? XSDK_FILTER_LINEAR : XSDK_FILTER_POINT;
++    s.mip_filter = levels > 1 && d->mipf ? XSDK_FILTER_LINEAR : XSDK_FILTER_POINT;
++    s.address_u = d->clampS ? XSDK_ADDRESS_CLAMP : XSDK_ADDRESS_WRAP;
++    s.address_v = d->clampT ? XSDK_ADDRESS_CLAMP : XSDK_ADDRESS_WRAP;
++    s.address_w = XSDK_ADDRESS_WRAP;
++    float off = (float)d->lodoff / 16.0f;
++    if (d->lodmode == 2) {  /* a constant level */
++        int l = (int)(off + 0.5f);
++        s.min_level = (uint32_t)(l < 0 ? 0 : l > levels - 1 ? levels - 1 : l);
++        s.level_count = 1;
++    } else {
++        s.lod_bias = off < -15.9f ? -15.9f : off > 15.9f ? 15.9f : off;
++        s.level_count = (uint32_t)levels;
++    }
++    XgSampler *e = xg_nsamp < (int)(sizeof(xg_samp) / sizeof(xg_samp[0])) ? &xg_samp[xg_nsamp++] : &xg_samp[0];
++    e->key = key;
++    xsdk_texture_sampler_state(&e->s, &s);
++    return &e->s;
++}
++
++/* ---- drawing ------------------------------------------------------------------------------------------ */
++
++static uint32_t xg_factor(int f, int is_dst, uint32_t fix, int *uses_const) {
++    switch (f) {
++    case 0: return is_dst ? XSDK_BLEND_SRC_COLOR : XSDK_BLEND_DST_COLOR;
++    case 1: return is_dst ? XSDK_BLEND_ONE_MINUS_SRC_COLOR : XSDK_BLEND_ONE_MINUS_DST_COLOR;
++    case 2: case 6: return XSDK_BLEND_SRC_ALPHA;            /* 6: 2 x src alpha (approximated, as on the PC) */
++    case 3: case 7: return XSDK_BLEND_ONE_MINUS_SRC_ALPHA;
++    case 4: case 8: return XSDK_BLEND_DST_ALPHA;
++    case 5: case 9: return XSDK_BLEND_ONE_MINUS_DST_ALPHA;
++    default:
++        fix &= 0xFFFFFF;
++        if (fix == 0) return XSDK_BLEND_ZERO;
++        if (fix == 0xFFFFFF) return XSDK_BLEND_ONE;
++        *uses_const = 1;
++        return XSDK_BLEND_CONSTANT_COLOR;
++    }
++}
++static const uint32_t xg_cmp[8] = {
++    XSDK_COMPARE_NEVER, XSDK_COMPARE_ALWAYS, XSDK_COMPARE_EQUAL, XSDK_COMPARE_NOT_EQUAL,
++    XSDK_COMPARE_LESS, XSDK_COMPARE_LESS_EQUAL, XSDK_COMPARE_GREATER, XSDK_COMPARE_GREATER_EQUAL,
++};
++static const uint32_t xg_op[6] = {
++    XSDK_BLEND_OP_ADD, XSDK_BLEND_OP_SUBTRACT, XSDK_BLEND_OP_REVERSE_SUBTRACT,
++    XSDK_BLEND_OP_MIN, XSDK_BLEND_OP_MAX, XSDK_BLEND_OP_ADD,  /* 5: absolute difference (approximated) */
++};
++static const uint32_t xg_sop[8] = {  /* keep, zero, replace, invert, increment, decrement */
++    XSDK_STENCIL_KEEP, XSDK_STENCIL_ZERO, XSDK_STENCIL_REPLACE, XSDK_STENCIL_INVERT,
++    XSDK_STENCIL_INCREMENT_CLAMP, XSDK_STENCIL_DECREMENT_CLAMP, XSDK_STENCIL_KEEP, XSDK_STENCIL_KEEP,
++};
++
++static void xg_color(uint32_t c, float *o) {
++    for (int i = 0; i < 3; i++) o[i] = (float)((c >> (8 * i)) & 0xFF) / 255.0f;
++    o[3] = 1.0f;
++}
++
++static void xg_flush_batch(void) {
++    if (xg_bt < 0 || !xg_bcount) { xg_bt = -1; xg_bcount = 0; return; }
++    const GpuDraw *d = &xg_bd;
++    XgTarget *t = &xg_t[xg_bt];
++    xg_set_target(xg_bt);
++    /* blending */
++    int uses_a = 0, uses_b = 0, srcfix = 0;
++    uint32_t sf = XSDK_BLEND_ONE, df = XSDK_BLEND_ZERO, op = XSDK_BLEND_OP_ADD;
++    float bc[4] = { 0, 0, 0, 1 };
++    if (d->blend) {
++        sf = xg_factor(d->bsrc, 0, d->fixa, &uses_a);
++        df = xg_factor(d->bdst, 1, d->fixb, &uses_b);
++        if (uses_a && uses_b) { srcfix = 1; sf = XSDK_BLEND_ONE; uses_a = 0; }
++        xg_color(uses_a ? d->fixa : d->fixb, bc);
++        op = xg_op[d->beq % 6];
++    }
++    uint32_t wmask = ((d->mask_rgb & 0xFF) != 0xFF ? XSDK_WRITE_RED : 0) | ((d->mask_rgb & 0xFF00) != 0xFF00 ? XSDK_WRITE_GREEN : 0) |
++                     ((d->mask_rgb & 0xFF0000) != 0xFF0000 ? XSDK_WRITE_BLUE : 0) | (d->write_alpha ? XSDK_WRITE_ALPHA : 0);
++    XsdkBlend b = { sf, df, op, XSDK_BLEND_ONE, XSDK_BLEND_ZERO, XSDK_BLEND_OP_ADD, wmask, false };
++    XsdkBlendState bs;
++    xsdk_gpu_blend_state(&bs, &b);
++    xsdk_gpu_set_blend(&bs);
++    if (uses_a || uses_b) xsdk_gpu_set_blend_constants(bc);
++    /* depth, and the stencil the PSP keeps in the alpha channel, in the depth-stencil buffer */
++    XsdkDepthStencil ds;
++    memset(&ds, 0, sizeof(ds));
++    ds.depth_test = true;
++    ds.depth_write = d->zwrite != 0;
++    ds.depth_compare = xg_cmp[d->zfunc & 7];
++    if (d->clear_stencil) {
++        ds.stencil_test = true;
++        ds.stencil_compare = XSDK_COMPARE_ALWAYS;
++        ds.stencil_fail = ds.stencil_depth_fail = ds.stencil_pass = XSDK_STENCIL_REPLACE;
++        ds.stencil_reference = (uint8_t)xg_bsref;
++        ds.stencil_read_mask = 0xFF;
++        ds.stencil_write_mask = (uint8_t)(~d->skeep & 0xFF);
++    } else if (d->stest) {
++        ds.stencil_test = true;
++        ds.stencil_compare = xg_cmp[d->sfunc & 7];
++        ds.stencil_fail = xg_sop[d->sfail & 7];
++        ds.stencil_depth_fail = xg_sop[d->zfail & 7];
++        ds.stencil_pass = xg_sop[d->zpass & 7];
++        ds.stencil_reference = (uint8_t)(d->sref & 0xFF);
++        ds.stencil_read_mask = (uint8_t)(d->smask & 0xFF);
++        ds.stencil_write_mask = (uint8_t)(~d->skeep & 0xFF);
++    }
++    XsdkDepthStencilState dss;
++    xsdk_gpu_depth_stencil_state(&dss, &ds);
++    xsdk_gpu_set_depth_stencil(&dss);
++    /* scissor, inclusive on the PSP */
++    int x1 = d->sx1 + xg_box, y1 = d->sy1 + xg_boy, x2 = d->sx2 + xg_box, y2 = d->sy2 + xg_boy;
++    if (x1 < 0) x1 = 0;
++    if (y1 < 0) y1 = 0;
++    if (x2 > t->w - 1) x2 = t->w - 1;
++    if (y2 > t->h - 1) y2 = t->h - 1;
++    if (x2 < x1 || y2 < y1) { xg_bt = -1; xg_bcount = 0; return; }
++    xsdk_gpu_set_scissor((uint32_t)x1, (uint32_t)y1, (uint32_t)(x2 - x1 + 1), (uint32_t)(y2 - y1 + 1));
++    /* shaders and their constants */
++    xsdk_gpu_set_shaders(&xg_ge_vs, &xg_ge_ps);
++    xsdk_built_shader_set_literals(&ge_vert);
++    xsdk_built_shader_set_literals(&ge_frag);
++    /* half a pixel up and left, as in xg_load_rect */
++    const float vc[4] = { 2.0f / (float)t->w, 2.0f / (float)t->h, (float)xg_box - 0.5f, (float)xg_boy - 0.5f };
++    xsdk_gpu_set_vertex_constants(GE_VERT_PUSH, vc, 1);
++    uint32_t fl = d->flags;
++    int textured = (fl & GPU_F_TEX) && xg_btex;
++    float pc[7 * 4];
++    memset(pc, 0, sizeof(pc));
++    pc[0] = textured ? 1.0f : 0.0f;
++    pc[1] = fl & GPU_F_RGBA ? 1.0f : 0.0f;
++    pc[2] = fl & GPU_F_DOUBLE ? 1.0f : 0.0f;
++    pc[3] = fl & GPU_F_PROJ ? 1.0f : 0.0f;
++    pc[4] = fl & GPU_F_CLEAR ? 1.0f : 0.0f;
++    pc[5] = fl & GPU_F_FOG ? 1.0f : 0.0f;
++    pc[6] = fl & GPU_F_ZRANGE ? 1.0f : 0.0f;
++    pc[7] = srcfix ? 1.0f : 0.0f;
++    pc[8] = 0.0f;
++    pc[9] = (float)d->texfunc;
++    pc[10] = (float)(d->afunc & 7);
++    pc[11] = (float)(d->aref & d->amask & 0xFF);
++    xg_color(d->env, pc + 12);
++    xg_color(d->fogcol, pc + 16);
++    xg_color(d->fixa, pc + 20);
++    pc[24] = (float)d->minz / 65535.0f;
++    pc[25] = (float)d->maxz / 65535.0f;
++    xsdk_gpu_set_pixel_constants(GE_FRAG_PUSH, pc, GE_FRAG_PUSH_REGISTERS);
++    if (textured) xsdk_gpu_set_texture(GE_FRAG_SAMPLER_0_0, &xg_btex->tex, xg_sampler_for(d, xg_btex->levels));
++    else xsdk_gpu_set_texture(GE_FRAG_SAMPLER_0_0, &xg_white, &xg_point);
++    uint32_t bytes = xg_bcount * XG_VTX_FLOATS * 4;
++    xsdk_gpu_invalidate(xg_ring_addr + xg_bfirst, bytes);
++    xsdk_gpu_set_vertices(0, xg_ring_addr + xg_bfirst, bytes);
++    xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, xg_bcount);
++    /* what is newer in eDRAM than in memory */
++    if (!t->dirty) { t->dx0 = x1; t->dy0 = y1; t->dx1 = x2 + 1; t->dy1 = y2 + 1; }
++    else {
++        if (x1 < t->dx0) t->dx0 = x1;
++        if (y1 < t->dy0) t->dy0 = y1;
++        if (x2 + 1 > t->dx1) t->dx1 = x2 + 1;
++        if (y2 + 1 > t->dy1) t->dy1 = y2 + 1;
++    }
++    t->dirty = 1;
++    xg_st.batches++;
++    xg_bt = -1;
++    xg_bcount = 0;
++}
++
++void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
++    if (!xg_active || !n) return;
++    int bpp = d->fb_fmt == 3 ? 4 : 2, ox, oy;
++    uint32_t pitch = (d->fb_stride ? d->fb_stride : 512) * (uint32_t)bpp;
++    int ti = xg_target_for(d->fb_addr, pitch, bpp, (int)d->fb_fmt, &ox, &oy);
++    XgTarget *t = &xg_t[ti];
++    XgTex *tex = NULL;
++    if (d->textured) {
++        XgTex *e = xg_tex_slot(d->tex_key | 1);
++        if (e->key) { tex = e; e->used = xg_frame; }
++    }
++    int sref = d->clear_stencil ? v[0].c0[3] : 0;
++    const uint32_t half = XG_RING_BYTES / 2, bytes = n * XG_VTX_FLOATS * 4;
++    uint32_t off;
++    /* same state as the batch being gathered, into the same target, its vertices next in the same half: one draw */
++    if (xg_bt == ti && xg_box == ox && xg_boy == oy && xg_btex == tex && xg_bsref == sref &&
++        xg_bfirst + xg_bcount * XG_VTX_FLOATS * 4 == xg_ring_pos &&
++        xg_ring_pos + bytes <= (xg_bfirst < half ? half : XG_RING_BYTES) && !memcmp(&xg_bd, d, sizeof(*d))) {
++        off = xg_ring_pos;
++        xg_ring_pos += bytes;
++    } else {
++        xg_flush_batch();
++        if (!t->resident) {
++            /* into eDRAM from what memory holds, unless this draw clears all of it */
++            int full_clear = (d->flags & GPU_F_CLEAR) && d->sx1 + ox <= 0 && d->sy1 + oy <= 0 &&
++                             d->sx2 + ox >= t->w - 1 && d->sy2 + oy >= t->h - 1;
++            t->resident = 1;
++            if (!full_clear) xg_load_rect(ti, 0, 0, t->w, t->h, 1);
++        }
++        memcpy(&xg_bd, d, sizeof(*d));
++        xg_bt = ti;
++        xg_box = ox;
++        xg_boy = oy;
++        xg_btex = tex;
++        xg_bsref = sref;
++        off = xg_bfirst = xg_ring_take(bytes);
++        xg_bcount = 0;
++    }
++    volatile uint32_t *o = xg_ring + off / 4;
++    for (uint32_t i = 0; i < n; i++, o += XG_VTX_FLOATS) {
++        const GpuVertex *p = &v[i];
++        xg_put(o + 0, p->x); xg_put(o + 1, p->y); xg_put(o + 2, p->z); xg_put(o + 3, p->w);
++        for (int k = 0; k < 4; k++) xg_put(o + 4 + k, p->c0[k] / 255.0f);
++        xg_put(o + 8, p->s); xg_put(o + 9, p->t); xg_put(o + 10, p->q); xg_put(o + 11, p->fog);
++        for (int k = 0; k < 4; k++) xg_put(o + 12 + k, p->c1[k] / 255.0f);
++    }
++    xg_bcount += n;
++    t->last = xg_frame;
++    xg_st.draws++;
++    xg_st.verts += n;
++}
++
++/* ---- memory shared with the CPU ----------------------------------------------------------------------- */
++
++/* targets whose memory overlaps [a0, a1) */
++#define XG_OVERLAPS(t, a0, a1) ((t)->used && (a0) < (t)->addr + (uint32_t)(t)->h * (t)->pitch && (a1) > (t)->addr)
++
++int rt_gpu_texture_is_target(uint32_t addr, uint32_t pitch, int bpp) {
++    (void)bpp;
++    if (!xg_active) return 0;
++    uint32_t end = addr + (pitch ? pitch : 1) * 512u;
++    for (int i = 0; i < XG_SLOTS; i++)
++        if (XG_OVERLAPS(&xg_t[i], addr, end) && xg_t[i].dirty) xg_write_back(i);
++    return 0;  /* memory is up to date: the texture is decoded from it like any other */
++}
++
++void rt_gpu_sync_span(uint32_t addr, uint32_t size) {
++    if (!xg_active) return;
++    for (int i = 0; i < XG_SLOTS; i++)
++        if (XG_OVERLAPS(&xg_t[i], addr, addr + size) && xg_t[i].dirty) xg_write_back(i);
++}
++
++static void xg_span(uint32_t base, uint32_t pitch, int x, int y, int w, int h, int bpp, uint32_t *a0, uint32_t *a1) {
++    *a0 = base + (uint32_t)y * pitch + (uint32_t)(x * bpp);
++    *a1 = base + (uint32_t)(y + h - 1) * pitch + (uint32_t)((x + w) * bpp);
++}
++
++void rt_gpu_transfer_begin(uint32_t src, uint32_t spitch, int sx, int sy, uint32_t dst, uint32_t dpitch, int dx, int dy,
++                           int w, int h, int bpp, int readback) {
++    (void)readback;
++    if (!xg_active || w <= 0 || h <= 0) return;
++    uint32_t s0, s1, d0, d1;
++    xg_span(src, spitch, sx, sy, w, h, bpp, &s0, &s1);
++    xg_span(dst, dpitch, dx, dy, w, h, bpp, &d0, &d1);
++    for (int i = 0; i < XG_SLOTS; i++)
++        if ((XG_OVERLAPS(&xg_t[i], s0, s1) || XG_OVERLAPS(&xg_t[i], d0, d1)) && xg_t[i].dirty) xg_write_back(i);
++}
++
++/* memory changed under a target: what is in eDRAM there is drawn again from memory */
++static void xg_reload(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int h, int bpp) {
++    if (!xg_active || w <= 0 || h <= 0) return;
++    uint32_t d0, d1;
++    xg_span(dst, dpitch, dx, dy, w, h, bpp, &d0, &d1);
++    for (int i = 0; i < XG_SLOTS; i++) {
++        XgTarget *t = &xg_t[i];
++        if (!XG_OVERLAPS(t, d0, d1) || !t->resident) continue;
++        if (t->dirty) xg_write_back(i);  /* the rest of what eDRAM has stays right in memory */
++        if (dpitch == t->pitch && bpp == t->bpp && dst >= t->addr) {
++            uint32_t off = dst - t->addr;
++            int ty = (int)(off / t->pitch) + dy, tx = (int)(off % t->pitch) / bpp + dx;
++            xg_load_rect(i, tx, ty, tx + w, ty + h, 0);
++        } else {
++            int r0 = d0 > t->addr ? (int)((d0 - t->addr) / t->pitch) : 0;
++            int r1 = (int)((d1 - t->addr + t->pitch - 1) / t->pitch);
++            xg_load_rect(i, 0, r0, t->w, r1, 0);
++        }
++    }
++}
++
++void rt_gpu_transfer_end(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int h, int bpp) {
++    xg_reload(dst, dpitch, dx, dy, w, h, bpp);
++}
++
++void rt_gpu_memory_written(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int h, int bpp) {
++    xg_reload(dst, dpitch, dx, dy, w, h, bpp);
++}
++
++/* End of frame. When the frame shown is a target the GPU drew (and memory doesn't have yet), it is resolved into the
++ * target's texture and the host shows that (rt_gpu_xsdk_shown), with no trip through memory: whoever reads that memory
++ * later has it written back first (texture_is_target, sync_span, transfers). Anything else the host reads from memory. */
++static int xg_shown = -1, xg_shown_oy;
++
++void rt_gpu_present(uint32_t addr, uint32_t stride, uint32_t fmt) {
++    if (!xg_active) return;
++    xg_flush_batch();
++    xg_shown = -1;
++    int bpp = fmt == 3 ? 4 : 2;
++    uint32_t pitch = stride * (uint32_t)bpp;
++    for (int i = 0; addr && stride && i < XG_SLOTS; i++) {
++        XgTarget *t = &xg_t[i];
++        if (!t->used || !t->resident || !t->dirty || t->pitch != pitch || t->bpp != bpp || addr < t->addr) continue;
++        uint32_t off = addr - t->addr;
++        if (off % pitch || (int)(off / pitch) + 272 > t->h) continue;
++        if (!t->rtex_ok) {
++            if (!NT_SUCCESS(xsdk_texture_create(&t->rtex, XSDK_FORMAT_A8R8G8B8, (uint32_t)t->w, (uint32_t)t->h, 1, true))) break;
++            xsdk_texture_base_at_corner(&t->rtex);
++            t->rtex_ok = 1;
++        }
++        xg_set_target(i);
++        static const float keep[4] = { 0, 0, 0, 0 };
++        xsdk_gpu_resolve_target(0, &t->rtex, keep);
++        xg_cur = -1;
++        xg_shown = i;
++        xg_shown_oy = (int)(off / pitch);
++        break;
++    }
++    xg_frame++;
++    xg_evict_textures();
++}
++
++/* The frame rt_gpu_present resolved, for the host to show: the texture, and the PSP screen's corner texture
++ * coordinates in it (u0, v0, u1, v1); NULL to read the frame from memory. */
++const XsdkTexture *rt_gpu_xsdk_shown(float uv[4]) {
++    if (!xg_active || xg_shown < 0) return NULL;
++    const XgTarget *t = &xg_t[xg_shown];
++    uv[0] = 0.0f;
++    uv[1] = (float)xg_shown_oy / (float)t->h;
++    uv[2] = 480.0f / (float)t->w;
++    uv[3] = (float)(xg_shown_oy + 272) / (float)t->h;
++    return &t->rtex;
++}
++
++int rt_gpu_read_target(uint32_t addr, uint32_t stride, uint32_t fmt, uint8_t *rgba) {
++    (void)addr; (void)stride; (void)fmt; (void)rgba;
++    return 0;  /* frames are read from memory, which rt_gpu_present keeps up to date */
++}
++uint8_t *rt_gpu_read_target_full(uint32_t addr, uint32_t stride, uint32_t fmt, int *w, int *h) {
++    (void)addr; (void)stride; (void)fmt; (void)w; (void)h;
++    return NULL;
++}
++void rt_gpu_debug_compare_texture(uint32_t addr, uint32_t pitch, int bpp, int fmt, int w, int h) {
++    (void)addr; (void)pitch; (void)bpp; (void)fmt; (void)w; (void)h;
++}
++
++void rt_gpu_report(void) {
++    if (!xg_active) return;
++    printf("[gpu] Xenos: %llu draws in %llu batches, %llu vertices; %llu write-backs, %llu loads, %llu textures uploaded, "
++           "%llu target switches, %llu frames\n",
++           (unsigned long long)xg_st.draws, (unsigned long long)xg_st.batches, (unsigned long long)xg_st.verts,
++           (unsigned long long)xg_st.writebacks, (unsigned long long)xg_st.loads, (unsigned long long)xg_st.tex_uploads,
++           (unsigned long long)xg_st.target_switches, (unsigned long long)xg_frame);
++}
++
++/* ---- start and end ------------------------------------------------------------------------------------ */
++
++static int xg_load_shader(XsdkShader *s, const XsdkBuiltShader *b, const char *name) {
++    NTSTATUS st = xsdk_shader_load(s, b->container, b->container_bytes);
++    if (!NT_SUCCESS(st)) { fprintf(stderr, "[gpu] shader %s: 0x%08X\n", name, (unsigned)st); return 0; }
++    return 1;
++}
++
++/* The GPU is opened by the host (rt_host_xsdk.inc) before this. */
++int rt_gpu_init(void *window, const char *driver) {
++    (void)window; (void)driver;
++    if (!xg_load_shader(&xg_ge_vs, &ge_vert, "ge.vert") || !xg_load_shader(&xg_ge_ps, &ge_frag, "ge.frag") ||
++        !xg_load_shader(&xg_blit_vs, &blit_vert, "blit.vert") || !xg_load_shader(&xg_blit_ps, &blit_frag, "blit.frag"))
++        return 0;
++    static const XsdkVertexElement ge_layout[] = {
++        { .usage = XSDK_USAGE_POSITION, .usage_index = 0, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 0 },
++        { .usage = XSDK_USAGE_COLOR, .usage_index = 0, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 16 },
++        { .usage = XSDK_USAGE_TEXCOORD, .usage_index = 0, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 32 },
++        { .usage = XSDK_USAGE_TEXCOORD, .usage_index = 1, .format = XSDK_VERTEX_FLOAT4, .offset_bytes = 48 },
++    };
++    static const uint32_t ge_stride[1] = { XG_VTX_FLOATS * 4 };
++    static const XsdkVertexElement blit_layout[] = {
++        { .usage = XSDK_USAGE_POSITION, .format = XSDK_VERTEX_FLOAT2, .offset_bytes = 0 },
++        { .usage = XSDK_USAGE_COLOR, .format = XSDK_VERTEX_FLOAT2, .offset_bytes = 8 },
++    };
++    static const uint32_t blit_stride[1] = { 16 };
++    NTSTATUS st = xsdk_shader_set_vertex_layout(&xg_ge_vs, ge_layout, 4, ge_stride);
++    if (NT_SUCCESS(st)) st = xsdk_shader_set_vertex_layout(&xg_blit_vs, blit_layout, 2, blit_stride);
++    if (!NT_SUCCESS(st)) { fprintf(stderr, "[gpu] vertex layout: 0x%08X\n", (unsigned)st); return 0; }
++    xg_ring = (volatile uint32_t *)xsdk_gpu_alloc(XG_RING_BYTES);
++    xg_cpu = (uint32_t *)malloc((size_t)XG_STAGE_W * XG_STAGE_H * 4);
++    xg_tex = (XgTex *)calloc(XG_TEX_SLOTS, sizeof(XgTex));
++    if (!xg_ring || !xg_cpu || !xg_tex) { fprintf(stderr, "[gpu] out of memory\n"); return 0; }
++    xg_ring_addr = xsdk_gpu_address(xg_ring);
++    if (!NT_SUCCESS(xsdk_texture_create(&xg_stage, XSDK_FORMAT_A8R8G8B8, XG_STAGE_W, XG_STAGE_H, 1, false)) ||
++        !NT_SUCCESS(xsdk_texture_create(&xg_white, XSDK_FORMAT_A8R8G8B8, 32, 32, 1, false))) {
++        fprintf(stderr, "[gpu] no memory for the staging textures\n");
++        return 0;
++    }
++    for (int i = 0; i < 32 * 32; i++) xg_cpu[i] = 0xFFFFFFFFu;
++    xsdk_texture_upload(&xg_white, 0, xg_cpu, 32 * 4);
++    xsdk_gpu_invalidate(xg_white.address, xg_white.size_bytes);
++    XsdkSampler s;
++    memset(&s, 0, sizeof(s));
++    s.mag_filter = s.min_filter = s.mip_filter = XSDK_FILTER_POINT;
++    s.address_u = s.address_v = s.address_w = XSDK_ADDRESS_CLAMP;
++    xsdk_texture_sampler_state(&xg_point, &s);
++    xsdk_gpu_set_resolve_clears(false, false);  /* write-backs leave eDRAM as it is */
++    xg_tile0 = xsdk_gpu_target_tiles(1280, 720);
++    if (xg_tile0 + 2 * XG_SLOTS * XG_SLOT_TILES > XSDK_EDRAM_TILES) { fprintf(stderr, "[gpu] eDRAM too small\n"); return 0; }
++    xg_active = 1;
++    printf("[gpu] Xenos renderer: %d eDRAM targets, %u MB vertex ring\n", XG_SLOTS, XG_RING_BYTES >> 20);
++    return 1;
++}
++
++void rt_gpu_shutdown(void) {
++    if (!xg_active) return;
++    xg_flush_batch();
++    xsdk_gpu_wait(xsdk_gpu_fence(), XG_WAIT_MS);
++    for (int i = 0; i < XG_SLOTS; i++)
++        if (xg_t[i].rtex_ok) xsdk_texture_free(&xg_t[i].rtex);
++    for (int i = 0; i < XG_TEX_SLOTS; i++)
++        if (xg_tex[i].key) xsdk_texture_free(&xg_tex[i].tex);
++    xsdk_texture_free(&xg_stage);
++    xsdk_texture_free(&xg_white);
++    xsdk_gpu_free(xg_ring);
++    xsdk_shader_free(&xg_ge_vs);
++    xsdk_shader_free(&xg_ge_ps);
++    xsdk_shader_free(&xg_blit_vs);
++    xsdk_shader_free(&xg_blit_ps);
++    free(xg_cpu);
++    free(xg_tex);
++    xg_active = 0;
++}
+diff --git a/runtime/x360/xenon/rt_host_xsdk.inc b/runtime/x360/xenon/rt_host_xsdk.inc
+index 9879d09..d9cd165 100644
+--- a/runtime/x360/xenon/rt_host_xsdk.inc
++++ b/runtime/x360/xenon/rt_host_xsdk.inc
+@@ -104,12 +104,20 @@ static int make_gpu_objects(void) {
+ 
+ /* The quad, letterboxed: 480:272 (1.765) is a hair narrower than 16:9. Clip space is y up and
+  * v = 0 the texture's first row (docs/GUIDE.md), so the top corners take v = 0. */
+-static void write_quad(void) {
++static void write_quad_uv(volatile uint32_t *dst, float u0, float v0, float u1, float v1) {
+     float sx = (DISP_W / (float)DISP_H) / ((float)g_w / (float)g_h), sy = 1.0f;
+     if (sx > 1.0f) { sy = 1.0f / sx; sx = 1.0f; }
+-    const float v[16] = { -sx, sy, 0, 0,   sx, sy, 1, 0,   -sx, -sy, 0, 1,   sx, -sy, 1, 1 };
+-    write_gpu(g_quad, v, sizeof(v));
++    const float v[16] = { -sx, sy, u0, v0,   sx, sy, u1, v0,   -sx, -sy, u0, v1,   sx, -sy, u1, v1 };
++    write_gpu(dst, v, sizeof(v));
+ }
++static void write_quad(void) { write_quad_uv(g_quad, 0, 0, 1, 1); }
++
++/* The Xenos renderer's frame (rt_gpu_xsdk.inc): its quad, one of two at 64 and 128 bytes, each kept till the GPU
++ * has drawn with it */
++const XsdkTexture *rt_gpu_xsdk_shown(float uv[4]);
++static uint32_t g_gq_fence[2];
++static float g_gq_uv[2][4];
++static int g_gq_ix;
+ 
+ int rt_host_init(const HostOptions *o) {
+     g_o = *o;
+@@ -127,7 +135,14 @@ int rt_host_init(const HostOptions *o) {
+     write_quad();
+     g_win = 1;
+     g_title_t = now_us();
+-    printf("[host] Xbox 360 (xsdk): %ux%u, software renderer; Back+Start+LB+RB (hold) quits\n", (unsigned)g_w, (unsigned)g_h);
++    /* the Xenos renderer (rt_gpu_xsdk.inc), else the software one */
++    if (g_o.gpu && !rt_gpu_init(NULL, NULL)) {
++        printf("[host] the Xenos renderer could not start: the software renderer draws instead\n");
++        g_o.gpu = 0;
++        rt_ge_set_renderer(1, 0);
++    }
++    printf("[host] Xbox 360 (xsdk): %ux%u, %s renderer; Back+Start+LB+RB (hold) quits\n", (unsigned)g_w, (unsigned)g_h,
++           rt_gpu_active() ? "Xenos GPU" : "software");
+     return 1;
+ }
+ 
+@@ -174,9 +189,25 @@ static void poll_system(void);
+ 
+ int rt_host_present(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t format) {
+     g_last_frame = frame;
++    const XsdkTexture *gtex = NULL;
++    float guv[4];
++    if (rt_gpu_active()) {
++        rt_gpu_present(addr, stride, format);
++        gtex = rt_gpu_xsdk_shown(guv);  /* the frame straight from the GPU, else from memory */
++    }
+     if (!g_win) return 0;
+     int k = g_tex_ix;
+-    if (addr && stride) {
++    uint32_t quad = 0;
++    if (gtex) {
++        int q = g_gq_ix;
++        if (memcmp(g_gq_uv[q], guv, sizeof(guv))) {
++            q = g_gq_ix ^= 1;
++            if (g_gq_fence[q]) xsdk_gpu_wait(g_gq_fence[q], XS_FENCE_TIMEOUT_MS);
++            write_quad_uv(g_quad + 16 * (1 + q), guv[0], guv[1], guv[2], guv[3]);
++            memcpy(g_gq_uv[q], guv, sizeof(guv));
++        }
++        quad = 64u * (uint32_t)(1 + q);
++    } else if (addr && stride) {
+         k = g_tex_ix ^= 1;
+         convert(addr, stride, format);
+         if (g_tex_fence[k]) xsdk_gpu_wait(g_tex_fence[k], XS_FENCE_TIMEOUT_MS);  /* no queued draw reads it */
+@@ -191,15 +222,19 @@ int rt_host_present(uint64_t frame, uint32_t addr, uint32_t stride, uint32_t for
+         return g_quit;
+     }
+     /* a resolve leaves no target, shaders or texture slot 0 behind: all set again each frame */
+-    xsdk_gpu_set_target(g_w, g_h);
++    /* colour and (unused) depth on the same tiles, 0 to 719: the Xenos renderer's targets sit above */
++    xsdk_gpu_set_target_at(g_w, g_h, 0, 0);
+     xsdk_gpu_set_shaders(&g_vs, &g_ps);
+     xsdk_built_shader_set_literals(&blit_vert);
+     xsdk_built_shader_set_literals(&blit_frag);
+-    xsdk_gpu_set_texture(BLIT_FRAG_SAMPLER_0_0, &g_tex[k], g_o.nearest ? &g_samp_point : &g_samp_linear);
+-    xsdk_gpu_set_vertices(0, xsdk_gpu_address((void *)g_quad), 64);
++    xsdk_gpu_set_texture(BLIT_FRAG_SAMPLER_0_0, gtex ? gtex : &g_tex[k], g_o.nearest ? &g_samp_point : &g_samp_linear);
++    xsdk_gpu_set_vertices(0, xsdk_gpu_address((void *)g_quad) + quad, 64);
+     xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_STRIP, 4);
++    if (rt_gpu_active()) xsdk_gpu_set_resolve_clears(true, false);  /* the renderer keeps its targets uncleared */
+     xsdk_gpu_resolve(fb, g_w, g_h, 0xFF000000u);
++    if (rt_gpu_active()) xsdk_gpu_set_resolve_clears(false, false);
+     g_tex_fence[k] = xsdk_gpu_fence();
++    if (gtex) g_gq_fence[g_gq_ix] = g_tex_fence[k];
+     xsdk_present_end();
+     poll_system();
+     uint64_t t = now_us();
+diff --git a/runtime/x360/xenon/rt_xenon_main.c b/runtime/x360/xenon/rt_xenon_main.c
+index f767e3c..bd4e117 100644
+--- a/runtime/x360/xenon/rt_xenon_main.c
++++ b/runtime/x360/xenon/rt_xenon_main.c
+@@ -58,7 +58,7 @@ int main(int argc, char **argv) {
+     }
+     char *args[] = {
+         (char *)"gow360", (char *)"--image", (char *)"image.bin", (char *)"--boot", (char *)"--disc", iso,
+-        (char *)"--ms0", ms0, (char *)"--window", (char *)"--renderer", (char *)"soft", (char *)"--skip-movies",
++        (char *)"--ms0", ms0, (char *)"--window", (char *)"--renderer", (char *)"gpu", (char *)"--skip-movies",
+     };
+     /* more arguments, for tests without a rebuild: gow360_args.txt beside the .xex, separated by
+      * spaces or lines (e.g. "--mute" or "--perf-csv cache:\perf.csv") */
+diff --git a/tools/make_x360_project.py b/tools/make_x360_project.py
+index 738bb6a..ba3e255 100644
+--- a/tools/make_x360_project.py
++++ b/tools/make_x360_project.py
+@@ -190,8 +190,9 @@ target_include_directories(gow360 PRIVATE "${{RT}}" "${{RT}}/x360/include" "${{G
+ # as the PC build: no strict aliasing, no fused multiply-add (the PSP rounds each step), and
+ # no warnings from the generated code or the decoders
+ target_compile_options(gow360 PRIVATE -O2 -fno-strict-aliasing -ffp-contract=off -w)
+-# blit.vert/blit.frag -> gow360_shaders.h (Xenos microcode, compiled by xost at build time)
+-xsdk_add_shaders(gow360 "${{RT}}/x360/xenon/blit.vert" "${{RT}}/x360/xenon/blit.frag")
++# blit.vert/blit.frag, ge.vert/ge.frag -> gow360_shaders.h (Xenos microcode, compiled by xost at build time)
++xsdk_add_shaders(gow360 "${{RT}}/x360/xenon/blit.vert" "${{RT}}/x360/xenon/blit.frag"
++                 "${{RT}}/x360/xenon/ge.vert" "${{RT}}/x360/xenon/ge.frag")
+ xsdk_add_xex(gow360 TITLE_ID {TITLE_IDS.get(gid, "0x474F5730")} NAME "{TITLE_NAMES.get(gid, "God of War")}" VERSION 1.0.0.0)
+ """
+     (out / "CMakeLists.txt").write_text(cm, encoding="utf-8")
+-- 
+2.43.0
+

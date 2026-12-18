@@ -1,0 +1,25 @@
+From b4f6a2eb7f7bde4a709f5650234d7d8b97d03984 Mon Sep 17 00:00:00 2001
+From: gow360 <gow360@local>
+Date: Thu, 17 Dec 2026 06:23:51 -0300
+Subject: [PATCH 23/29] xbox360: a deleted thread-fiber ends instead of running
+ on
+
+---
+ runtime/rt_fiber.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/runtime/rt_fiber.c b/runtime/rt_fiber.c
+index 0f26939..cf9d45e 100644
+--- a/runtime/rt_fiber.c
++++ b/runtime/rt_fiber.c
+@@ -222,6 +222,7 @@ void rt_fiber_switch(RtFiber *from, RtFiber *to) {
+     if (from->thr) {
+         sem_post(&to->sem);
+         sem_wait(&from->sem);
++        if (from->dead) pthread_exit(NULL);  /* deleted while switched away: woken only to end */
+         return;
+     }
+     g_starting = to;  /* read only by a fiber's first entry, before anything else switches */
+-- 
+2.43.0
+
