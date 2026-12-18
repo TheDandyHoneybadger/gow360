@@ -170,6 +170,9 @@ if [ ! -f "$OUT/gow360_args.txt" ]; then
 # Para isolar erros de desenho:
 #--renderer soft
 #--gpu-show-memory
+#--gpu-no-rtt
+# Salva cada alvo da GPU como .bmp no frame N (no Xenia: readback_resolve = true na config):
+#--gpu-dump 1000
 #--no-tl
 #--no-tl-join
 #--no-tl-cache

@@ -85,6 +85,12 @@ int main(int argc, char **argv) {
             if (!strcmp(t, "--no-tl")) { setenv("RT_TL", "0", 1); printf("[xenon] hardware T&L off\n"); continue; }
             if (!strcmp(t, "--no-xf")) { setenv("RT_XF_THREADS", "0", 1); printf("[xenon] vertex threads off\n"); continue; }
             if (!strcmp(t, "--no-tl-join")) { setenv("RT_TL_JOIN", "0", 1); printf("[xenon] T&L draws not joined\n"); continue; }
+            if (!strcmp(t, "--gpu-no-rtt")) { setenv("RT_GPU_NO_RTT", "1", 1); printf("[xenon] targets as textures through memory\n"); continue; }
+            if (!strcmp(t, "--gpu-dump")) {  /* --gpu-dump N: every GPU target saved as .bmp at frame N */
+                char *v = strtok(NULL, " \t\r\n");
+                if (v) { setenv("RT_GPU_DUMP", v, 1); printf("[xenon] GPU targets dumped at frame %s\n", v); }
+                continue;
+            }
             if (!strcmp(t, "--gpu-show-memory")) { setenv("RT_GPU_SHOW_MEM", "1", 1); printf("[xenon] GPU frames shown from memory\n"); continue; }
             if (!strcmp(t, "--no-tl-cache")) { setenv("RT_TL_CACHE", "0", 1); printf("[xenon] T&L vertex cache off\n"); continue; }
             all[n++] = t;

@@ -36,6 +36,8 @@ precisa da sua própria ISO (UCUS98653 ou UCUS98737).
 |---|---|
 | `--renderer soft` | renderizador por software (sem GPU) |
 | `--gpu-show-memory` | a GPU desenha, mas o frame volta para a memória e é mostrado de lá (diagnóstico) |
+| `--gpu-no-rtt` | alvos usados como textura passam pela memória, em vez de serem lidos direto da GPU (diagnóstico) |
+| `--gpu-dump N` | no frame N, salva cada alvo da GPU como `gow360_dump_*.bmp` (no Xenia, com `readback_resolve = true`) |
 | `--no-tl` | transformação de vértices na CPU (sem T&L por hardware) |
 | `--no-tl-join` | não junta draws com a paleta de ossos |
 | `--no-tl-cache` | sem cache de vértices na GPU |

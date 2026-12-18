@@ -1189,7 +1189,13 @@ void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, int slot, const uint32_t 
  * layout, is decoded from memory once what the GPU drew is written back. */
 int rt_gpu_texture_is_target(uint32_t addr, uint32_t pitch, int bpp) {
     if (!xg_active) return 0;
-    for (int i = 0; i < XG_SLOTS; i++) {
+    static int no_rtt = -1;  /* --gpu-no-rtt: targets sampled from memory after a write-back (diagnosis) */
+    if (no_rtt < 0) {
+        const char *e = getenv("RT_GPU_NO_RTT");
+        no_rtt = e && atoi(e) != 0;
+        if (no_rtt) printf("[gpu] targets used as textures go through memory\n");
+    }
+    for (int i = 0; !no_rtt && i < XG_SLOTS; i++) {
         XgTarget *t = &xg_t[i];
         if (t->used && (t->resident || t->parked) && t->pitch == pitch && t->bpp == bpp && addr >= t->addr &&
             (addr - t->addr) / pitch < (uint32_t)t->uh && (int)((addr - t->addr) % pitch) / bpp < t->uw) {
@@ -1452,9 +1458,61 @@ void rt_gpu_memory_written(uint32_t dst, uint32_t dpitch, int dx, int dy, int w,
  * later has it written back first (texture_is_target, sync_span, transfers). Anything else the host reads from memory. */
 static int xg_shown = -1, xg_shown_oy;
 
+/* --gpu-dump N (RT_GPU_DUMP): at frame N, every target written back and saved as gow360_dump_<frame>_<slot>_<addr>.bmp
+ * (beside the .xex, else in cache:), with a line in the log for each. Under Xenia the write-back reads what the GPU
+ * drew only with readback_resolve = true in its config. */
+static void xg_dump_bmp(const char *name, const XgTarget *t) {
+    char path[96];
+    snprintf(path, sizeof(path), "%s", name);
+    FILE *f = fopen(path, "wb");
+    if (!f) { snprintf(path, sizeof(path), "cache:\\%s", name); f = fopen(path, "wb"); }
+    if (!f) { printf("[gpu] dump: can't write %s\n", name); return; }
+    int w = t->uw > 0 ? t->uw : t->w, h = t->uh > 0 ? t->uh : t->h;
+    uint32_t data = (uint32_t)w * (uint32_t)h * 4u, hd[13];
+    uint8_t b[54];
+    hd[0] = 54u + data; hd[1] = 0; hd[2] = 54; hd[3] = 40; hd[4] = (uint32_t)w; hd[5] = (uint32_t)-h;  /* top-down */
+    hd[6] = 1u | 32u << 16; hd[7] = 0; hd[8] = data; hd[9] = 2835; hd[10] = 2835; hd[11] = 0; hd[12] = 0;
+    b[0] = 'B'; b[1] = 'M';
+    for (int k = 0; k < 13; k++)  /* little-endian, whatever the host */
+        for (int j = 0; j < 4; j++) b[2 + k * 4 + j] = (uint8_t)(hd[k] >> (8 * j));
+    fwrite(b, 1, 54, f);
+    uint8_t *row = (uint8_t *)malloc((size_t)w * 4);
+    for (int y = 0; row && y < h; y++) {
+        const uint8_t *p = rt_ptr(t->addr + (uint32_t)y * t->pitch);
+        for (int x = 0; x < w; x++, p += t->bpp) {
+            uint32_t c = xg_from_psp(p, t->fmt);
+            row[x * 4] = (uint8_t)c; row[x * 4 + 1] = (uint8_t)(c >> 8); row[x * 4 + 2] = (uint8_t)(c >> 16); row[x * 4 + 3] = 0xFF;
+        }
+        fwrite(row, 1, (size_t)w * 4, f);
+    }
+    free(row);
+    fclose(f);
+    printf("[gpu] dump: %s\n", path);
+}
+
+static void xg_dump(uint32_t shown_addr) {
+    static long at = -2;
+    if (at == -2) { const char *e = getenv("RT_GPU_DUMP"); at = e ? atol(e) : -1; }
+    if (at < 0 || (long)xg_frame != at) return;
+    printf("[gpu] dump at frame %ld: the PSP shows %08X\n", at, shown_addr);
+    for (int i = 0; i < XG_SLOTS; i++) {
+        XgTarget *t = &xg_t[i];
+        if (!t->used) continue;
+        printf("[gpu] dump: slot %d addr %08X pitch %u bpp %d fmt %d size %dx%d drawn %dx%d tile %d+%d resident %d parked %d "
+               "dirty %d [%d,%d)-[%d,%d) last frame %llu\n", i, t->addr, t->pitch, t->bpp, t->fmt, t->w, t->h, t->uw, t->uh,
+               t->tile, t->tiles, t->resident, t->parked, t->dirty, t->dx0, t->dy0, t->dx1, t->dy1, (unsigned long long)t->last);
+        xg_write_back(i);
+        char name[64];
+        snprintf(name, sizeof(name), "gow360_dump_%ld_%d_%08X.bmp", at, i, t->addr);
+        xg_dump_bmp(name, t);
+    }
+    fflush(stdout);
+}
+
 void rt_gpu_present(uint32_t addr, uint32_t stride, uint32_t fmt) {
     if (!xg_active) return;
     xg_flush_batch();
+    xg_dump(addr);
     xg_shown = -1;
     int bpp = fmt == 3 ? 4 : 2;
     uint32_t pitch = stride * (uint32_t)bpp;
