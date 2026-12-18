@@ -2092,6 +2092,7 @@ static int xf_parallel(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
 }
 #endif
 
+static uint64_t g_prof_setup, g_prof_gsetup, g_prof_nxsetup, g_prof_nrsetup;
 void rt_ge_profile_report(double frames) {
     static uint64_t p0, x0, t0, s0, n0;
     if (frames < 1) frames = 1;
@@ -2105,6 +2106,11 @@ void rt_ge_profile_report(double frames) {
            "(%.2f ms), %llu resets\n", (g_tl_draws - tl0) / frames, (g_tl_hits - h0) / frames, (g_tl_misses - m0) / frames,
            (g_prof_dec - dc0) / 1000.0 / frames, (unsigned long long)g_tl_resets);
     tl0 = g_tl_draws; h0 = g_tl_hits; m0 = g_tl_misses; dc0 = g_prof_dec;
+    static uint64_t su0, gs0, nx0, nr0;
+    printf("[ge] setups a frame: %.0f transform, %.0f raster (%.2f ms); draw state for the GPU (gpu_setup) %.2f ms\n",
+           (g_prof_nxsetup - nx0) / frames, (g_prof_nrsetup - nr0) / frames, (g_prof_setup - su0) / 1000.0 / frames,
+           (g_prof_gsetup - gs0) / 1000.0 / frames);
+    su0 = g_prof_setup; gs0 = g_prof_gsetup; nx0 = g_prof_nxsetup; nr0 = g_prof_nrsetup;
     p0 = g_prof_prim; x0 = g_prof_xf; t0 = g_prof_tex; s0 = g_prof_submit; n0 = g_prof_n;
 }
 
@@ -2332,8 +2338,10 @@ static int tl_draw(const VFmt *f, uint32_t prim, uint32_t count, const uint8_t *
     /* CULL_CW: submit_tri swaps the corners and keeps what then turns clockwise: the counter-clockwise ones stay */
     tl.cull = cull == CULL_CW ? 1 : cull == CULL_CCW ? 2 : 0;
     GpuDraw gd;
+    uint64_t gs0 = rt_frames_host_us();
     gpu_setup(&gd);
     uint64_t st0 = rt_frames_host_us();
+    g_prof_gsetup += st0 - gs0;
     rt_gpu_draw_tl(&gd, &tl, slot, g_tli, ni);
     g_prof_submit += rt_frames_host_us() - st0;
     ge_stats.tris_raster += ni / 3;
@@ -2367,10 +2375,16 @@ static void ge_draw_prim_inner(uint32_t op) {
      * rt_ge.c). They go together: setup_raster reads the transform's uvgen. push_state only
      * rewrites fields of g_cur that it recomputes for every draw anyway. */
     if (ge_setup_dirty) {
-        setup_transform(&f);
+        uint64_t s0 = rt_frames_host_us();
+        if (ge_setup_dirty & GE_DIRTY_XFORM) {
+            setup_transform(&f);
+            g_setup_gen++;
+            g_prof_nxsetup++;
+        }
         setup_raster(&g_cur, f.through);
+        g_prof_nrsetup++;
         ge_setup_dirty = 0;
-        g_setup_gen++;
+        g_prof_setup += rt_frames_host_us() - s0;
     } else {
         ge_stats.setups_reused++;
     }

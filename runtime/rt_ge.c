@@ -11,12 +11,12 @@
 Ge ge;
 GeStats ge_stats;
 int rt_ge_skip_draw;
-int ge_setup_dirty = 1;
+int ge_setup_dirty = GE_DIRTY_ALL;
 
 /* Commands that never change what ge_draw_prim derives per draw: control flow, addresses, and
  * state the renderer reads per vertex or per use (bones, morph weights, texgen matrix,
  * transfers, CLUT loads). Any other command that writes a new value marks the setup dirty. */
-static uint8_t g_setup_neutral[256];
+static uint8_t g_setup_neutral[256], g_raster_only[256];
 static void init_setup_neutral(void) {
     static const uint8_t cmds[] = {
         GE_CMD_NOP, GE_CMD_VADDR, GE_CMD_IADDR, GE_CMD_PRIM, GE_CMD_BEZIER, GE_CMD_SPLINE, GE_CMD_BOUNDINGBOX,
@@ -29,8 +29,27 @@ static void init_setup_neutral(void) {
     };
     for (size_t i = 0; i < sizeof(cmds); i++) g_setup_neutral[cmds[i]] = 1;
     for (int i = 0; i < 8; i++) g_setup_neutral[GE_CMD_MORPHWEIGHT0 + i] = 1;
+    /* state setup_raster reads and setup_transform doesn't (nor the T&L constants): textures, blending, tests,
+     * buffers. A change marks the raster setup alone dirty (GE_DIRTY_RASTER). */
+    static const uint8_t raster[] = {
+        GE_CMD_TEXFORMAT, GE_CMD_TEXMODE, GE_CMD_CLUTFORMAT, GE_CMD_TEXFILTER, GE_CMD_TEXWRAP, GE_CMD_TEXLEVEL,
+        GE_CMD_TEXFUNC, GE_CMD_TEXENVCOLOR, GE_CMD_TEXLODSLOPE, GE_CMD_ALPHABLENDENABLE, GE_CMD_BLENDMODE,
+        GE_CMD_BLENDFIXEDA, GE_CMD_BLENDFIXEDB, GE_CMD_ALPHATESTENABLE, GE_CMD_ALPHATEST, GE_CMD_ZTESTENABLE,
+        GE_CMD_ZTEST, GE_CMD_STENCILTESTENABLE, GE_CMD_STENCILTEST, GE_CMD_STENCILOP, GE_CMD_ZWRITEDISABLE,
+        GE_CMD_MASKRGB, GE_CMD_MASKALPHA, GE_CMD_COLORTESTENABLE, GE_CMD_COLORTEST, GE_CMD_COLORREF,
+        GE_CMD_COLORTESTMASK, GE_CMD_LOGICOPENABLE, GE_CMD_LOGICOP, GE_CMD_DITHERENABLE, GE_CMD_FOGCOLOR,
+        GE_CMD_SCISSOR1, GE_CMD_SCISSOR2, GE_CMD_MINZ, GE_CMD_MAXZ, GE_CMD_FRAMEBUFWIDTH, GE_CMD_FRAMEBUFPIXFORMAT,
+        GE_CMD_ZBUFPTR, GE_CMD_ZBUFWIDTH, GE_CMD_ANTIALIASENABLE, GE_CMD_CULLFACEENABLE, GE_CMD_CULL,
+    };
+    for (size_t i = 0; i < sizeof(raster); i++) g_raster_only[raster[i]] = 1;
+    for (int i = 0; i < 8; i++) {
+        g_raster_only[GE_CMD_TEXADDR0 + i] = 1;
+        g_raster_only[GE_CMD_TEXBUFWIDTH0 + i] = 1;
+        g_raster_only[GE_CMD_TEXSIZE0 + i] = 1;
+    }
 }
 
+static uint32_t f_bits(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }
 static float ge_float(uint32_t op) { uint32_t b = op << 8; float f; memcpy(&f, &b, 4); return f; }
 
 uint32_t ge_rel(uint32_t data) {
@@ -97,7 +116,7 @@ static void run_list(uint32_t list, uint32_t stall) {
     ge.offset = 0;
     ge_stats.lists++;
     if (!g_setup_neutral[GE_CMD_NOP]) init_setup_neutral();
-    ge_setup_dirty = 1;
+    ge_setup_dirty = GE_DIRTY_ALL;
     for (uint32_t steps = 0; steps < 4000000; steps++) {
         if (stall && pc == stall) { ge_stats.stalls++; return; }
         uint32_t op = rt_r32(pc), cmd = op >> 24, data = op & 0xFFFFFF;
@@ -127,11 +146,19 @@ static void run_list(uint32_t list, uint32_t stall) {
         case GE_CMD_LOADCLUT: load_clut(op); break;
         case GE_CMD_TRANSFERSTART: ge_stats.transfers++; ge_block_transfer(op); break;
         case GE_CMD_WORLDMATRIXNUMBER: ge.world_n = data & 0xF; break;
-        case GE_CMD_WORLDMATRIXDATA: if (ge.world_n < 12) ge.world[ge.world_n++] = ge_float(op); break;
+        /* a matrix element marks the setup dirty only when its value changes: games send each object's whole
+         * matrix again before its draws, mostly the same as the last one's (and 11 000 draws a frame in play) */
+        case GE_CMD_WORLDMATRIXDATA:
+            if (ge.world_n < 12) { if (f_bits(ge.world[ge.world_n]) != op << 8) ge_setup_dirty = GE_DIRTY_ALL; ge.world[ge.world_n++] = ge_float(op); }
+            ge.cmd[cmd] = op; prev = op; pc += 4; continue;
         case GE_CMD_VIEWMATRIXNUMBER: ge.view_n = data & 0xF; break;
-        case GE_CMD_VIEWMATRIXDATA: if (ge.view_n < 12) ge.view[ge.view_n++] = ge_float(op); break;
+        case GE_CMD_VIEWMATRIXDATA:
+            if (ge.view_n < 12) { if (f_bits(ge.view[ge.view_n]) != op << 8) ge_setup_dirty = GE_DIRTY_ALL; ge.view[ge.view_n++] = ge_float(op); }
+            ge.cmd[cmd] = op; prev = op; pc += 4; continue;
         case GE_CMD_PROJMATRIXNUMBER: ge.proj_n = data & 0xF; break;
-        case GE_CMD_PROJMATRIXDATA: if (ge.proj_n < 16) ge.proj[ge.proj_n++] = ge_float(op); break;
+        case GE_CMD_PROJMATRIXDATA:
+            if (ge.proj_n < 16) { if (f_bits(ge.proj[ge.proj_n]) != op << 8) ge_setup_dirty = GE_DIRTY_ALL; ge.proj[ge.proj_n++] = ge_float(op); }
+            ge.cmd[cmd] = op; prev = op; pc += 4; continue;
         case GE_CMD_TGENMATRIXNUMBER: ge.tgen_n = data & 0xF; break;
         case GE_CMD_TGENMATRIXDATA: if (ge.tgen_n < 12) ge.tgen[ge.tgen_n++] = ge_float(op); break;
         case GE_CMD_BONEMATRIXNUMBER: ge.bone_n = data & 0x7F; break;
@@ -140,9 +167,7 @@ static void run_list(uint32_t list, uint32_t stall) {
             if (cmd >= GE_CMD_MORPHWEIGHT0 && cmd <= GE_CMD_MORPHWEIGHT0 + 7) ge.morph[cmd - GE_CMD_MORPHWEIGHT0] = ge_float(op);
             break;
         }
-        if (!g_setup_neutral[cmd] && (op != ge.cmd[cmd] || cmd == GE_CMD_WORLDMATRIXDATA || cmd == GE_CMD_VIEWMATRIXDATA ||
-                                      cmd == GE_CMD_PROJMATRIXDATA))
-            ge_setup_dirty = 1;
+        if (!g_setup_neutral[cmd] && op != ge.cmd[cmd]) ge_setup_dirty |= g_raster_only[cmd] ? GE_DIRTY_RASTER : GE_DIRTY_ALL;
         ge.cmd[cmd] = op;
         prev = op;
         pc += 4;
