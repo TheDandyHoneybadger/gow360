@@ -5,9 +5,8 @@
 # pasta de build, entao trocar de perfil e voltar nao recompila nada. Tambem pela variavel GOW360_PERFIL.
 # Rodando de novo, pula o que ja esta pronto (toolchain, glslang, xsdk, recompilacao do jogo).
 #
-# O codigo vem do repositorio onde esta pasta xbox360-build esta (o gow360, com os commits "xbox360:"),
-# espelhado em ~/gow-psp-recomp: no disco do Linux o build e muitas vezes mais rapido que em /mnt/c.
-# Fora de um clone, ele clona o gow360 do GitHub.
+# O codigo vem da pasta onde esta pasta xbox360-build esta (o zip extraido ou um clone do gow360), copiado
+# para ~/gow-psp-recomp: no disco do Linux o build e muitas vezes mais rapido que em /mnt/c.
 set -euo pipefail
 
 DISC="${1:-}"
@@ -83,26 +82,38 @@ PYEOF
 make -C "$XSDK" -j"$JOBS" TOOLCHAIN="$XGCC/bin/powerpc-xsdk-elf-"
 
 step "6/8 Codigo do gow360"
-# o repositorio desta pasta (o .bat dentro de um clone do gow360), senao o do GitHub. safe.directory: o git do WSL
-# recusa um repositorio em /mnt/c (dono: o Windows) por "dubious ownership"
+# o codigo da pasta acima desta (o zip extraido ou um clone do gow360); so sem ela, o do GitHub.
+# safe.directory: o git do WSL recusa um repositorio em /mnt/c (dono: o Windows) por "dubious ownership"
 G="git -c safe.directory=*"
-SRC=$($G -C "$HERE" rev-parse --show-toplevel 2>/dev/null || true)
+TOP=$(cd "$HERE/.." && pwd)
+SRC=$($G -C "$TOP" rev-parse --show-toplevel 2>/dev/null || true)
+[ "$SRC" = "$TOP" ] || SRC=""
+mkdir -p "$GOW"
 if [ -n "$SRC" ] && [ -f "$SRC/tools/make_x360_project.py" ]; then
-	echo "fonte: $SRC ($($G -C "$SRC" log -1 --format='%h %s'))"
+	# um clone do git: so o que esta commitado
+	echo "fonte: $SRC (git: $($G -C "$SRC" log -1 --format='%h %s'))"
 	[ -z "$($G -C "$SRC" status --porcelain --untracked-files=no)" ] \
 		|| warn "ha mudancas nao commitadas em $SRC: o build usa so o que esta commitado"
-	FROM="$SRC"
+	[ -d "$GOW/.git" ] || git init -q "$GOW"
+	cd "$GOW"
+	git am --abort >/dev/null 2>&1 || true  # sobra do script antigo, que aplicava patches
+	$G fetch -q "$SRC" HEAD || die "nao consegui ler o git de $SRC"
+	git checkout -q -f --detach FETCH_HEAD  # o espelho e substituido; o build/ fica (ignorado pelo git)
+elif [ -f "$TOP/tools/make_x360_project.py" ]; then
+	# uma pasta comum (o zip extraido): copia os arquivos, mantendo as datas (o build so refaz o que mudou)
+	echo "fonte: $TOP (pasta)"
+	tar -C "$TOP" --exclude=./build --exclude=./.git --exclude=./xbox360-build/saida_xbox360 -cf - . \
+		| tar -C "$GOW" -xf - || die "nao consegui copiar o codigo de $TOP"
+	cd "$GOW"
 else
 	echo "fonte: $REPO_URL"
-	FROM="$REPO_URL"
+	[ -d "$GOW/.git" ] || git init -q "$GOW"
+	cd "$GOW"
+	git fetch -q "$REPO_URL" HEAD || die "nao consegui baixar o codigo de $REPO_URL"
+	git checkout -q -f --detach FETCH_HEAD
 fi
-[ -d "$GOW/.git" ] || git init -q "$GOW"
-cd "$GOW"
-git am --abort >/dev/null 2>&1 || true  # sobra do script antigo, que aplicava patches
-$G fetch -q "$FROM" HEAD || die "nao consegui buscar o codigo de $FROM"
-# espelho: o que estiver nele e substituido (o build/ fica: e ignorado pelo git)
-git checkout -q -f --detach FETCH_HEAD
-echo "espelho em $GOW: $(git log -1 --format='%h %s')"
+[ -f tools/make_x360_project.py ] || die "o codigo em $GOW esta incompleto"
+echo "espelho em $GOW"
 
 step "7/8 Disco, EBOOT e recompilacao"
 case "$DISC" in
