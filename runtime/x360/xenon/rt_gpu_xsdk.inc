@@ -86,9 +86,10 @@ static uint32_t xg_tl_ib, xg_tl_nidx, xg_tl_icap;   /* the batch's 32-bit indice
 static float xg_pal[GPU_TL_SLOTS * 24 * 4];         /* the batch's bone palette */
 static uint32_t xg_pal_used;
 /* GPU memory the decoded vertices stay in (rt_gpu_tl_alloc), indexed from its start */
-#define XG_ARENA_BYTES (32u << 20)
+#define XG_ARENA_BYTES (64u << 20)
 static uint8_t *xg_arena;
 static uint32_t xg_arena_addr, xg_arena_used;
+static uint32_t xg_arena_dlo = ~0u, xg_arena_dhi;  /* written since the last draw: the GPU's caches told at the next */
 /* The state the last batch set, kept while nothing else touched the GPU's state (xg_sv): a batch the same as the
  * last sets nothing again, and a T&L draw sends only the vertex constants that changed (xg_vc, while xg_vc_ok). */
 typedef struct {
@@ -939,6 +940,12 @@ static void xg_flush_batch(void) {
         else xsdk_gpu_set_texture(GE_FRAG_SAMPLER_0_0, &xg_white, &xg_point);
     }
     if (xg_btl) {
+        if (xg_arena_dhi > xg_arena_dlo) {  /* the vertices written since the last draw, in one go */
+            __asm__ volatile("sync" ::: "memory");
+            xsdk_gpu_invalidate(xg_arena_addr + xg_arena_dlo, xg_arena_dhi - xg_arena_dlo);
+            xg_arena_dlo = ~0u;
+            xg_arena_dhi = 0;
+        }
         xsdk_gpu_invalidate(xg_ring_addr + xg_tl_ib, xg_tl_nidx * 4u);
         xsdk_gpu_set_vertices(0, xg_arena_addr, XG_ARENA_BYTES);
         xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, xg_ring_addr + xg_tl_ib, xg_tl_nidx, true);
@@ -1079,14 +1086,17 @@ float *rt_gpu_tl_alloc(uint32_t nverts, uint32_t *first) {
 }
 
 void rt_gpu_tl_written(uint32_t first, uint32_t nverts) {
-    __asm__ volatile("sync" ::: "memory");
-    xsdk_gpu_invalidate(xg_arena_addr + first * GPU_TL_FLOATS * 4u, nverts * GPU_TL_FLOATS * 4u);
+    uint32_t a = first * GPU_TL_FLOATS * 4u, e = a + nverts * GPU_TL_FLOATS * 4u;
+    if (a < xg_arena_dlo) xg_arena_dlo = a;
+    if (e > xg_arena_dhi) xg_arena_dhi = e;
 }
 
 void rt_gpu_tl_reset(void) {
     xg_flush_batch();
     xsdk_gpu_wait(xsdk_gpu_fence(), XG_WAIT_MS);  /* nothing in flight reads the vertices any more */
     xg_arena_used = 0;
+    xg_arena_dlo = ~0u;
+    xg_arena_dhi = 0;
 }
 
 /* A draw transformed on the GPU (ge_tl.vert), its vertices in the arena: set up as rt_gpu_draw's, the scissor

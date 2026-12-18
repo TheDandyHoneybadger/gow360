@@ -19,7 +19,7 @@
 /* Where the time of drawing goes (rt_ge_profile_report): host microseconds. */
 static uint64_t g_prof_prim, g_prof_xf, g_prof_tex, g_prof_submit, g_prof_n;
 static uint64_t g_tl_draws;  /* draws transformed on the GPU (tl_draw) */
-static uint64_t g_tl_hits, g_tl_misses, g_tl_resets;  /* tl_draw's vertex cache */
+static uint64_t g_tl_hits, g_tl_misses, g_tl_resets, g_prof_dec;  /* tl_draw's vertex cache; decoding its misses */
 
 #ifdef _MSC_VER
 #define HOT_INLINE static __forceinline
@@ -2100,11 +2100,11 @@ void rt_ge_profile_report(double frames) {
            (g_prof_prim - p0) / 1000.0 / frames, (g_prof_n - n0) / frames, (g_prof_xf - x0) / 1000.0 / frames,
            (g_prof_tex - t0) / 1000.0 / frames, (g_prof_submit - s0) / 1000.0 / frames);
     static uint64_t tl0;
-    static uint64_t h0, m0;
-    printf("[ge] %.0f draws a frame transformed on the GPU (hardware T&L); vertex cache: %.0f hits, %.0f decoded a frame, "
-           "%llu resets\n", (g_tl_draws - tl0) / frames, (g_tl_hits - h0) / frames, (g_tl_misses - m0) / frames,
-           (unsigned long long)g_tl_resets);
-    tl0 = g_tl_draws; h0 = g_tl_hits; m0 = g_tl_misses;
+    static uint64_t h0, m0, dc0;
+    printf("[ge] %.0f draws a frame transformed on the GPU (hardware T&L); vertex cache: %.0f hits, %.0f decoded a frame "
+           "(%.2f ms), %llu resets\n", (g_tl_draws - tl0) / frames, (g_tl_hits - h0) / frames, (g_tl_misses - m0) / frames,
+           (g_prof_dec - dc0) / 1000.0 / frames, (unsigned long long)g_tl_resets);
+    tl0 = g_tl_draws; h0 = g_tl_hits; m0 = g_tl_misses; dc0 = g_prof_dec;
     p0 = g_prof_prim; x0 = g_prof_xf; t0 = g_prof_tex; s0 = g_prof_submit; n0 = g_prof_n;
 }
 
@@ -2134,13 +2134,15 @@ static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
     size_t bytes = (size_t)nv * f->size;
     /* what the decoded vertices depend on besides their bytes */
     uint32_t mcol = (D(GE_CMD_MATERIALAMBIENT) & 0xFFFFFF) | (D(GE_CMD_MATERIALALPHA) & 0xFF) << 24;
-    uint64_t key = (uint64_t)(uintptr_t)p * 0x9E3779B97F4A7C15ull ^ (uint64_t)D(GE_CMD_VERTEXTYPE) << 7 ^ (uint64_t)nv << 40;
+    /* by content, not address: games copy vertices into the display list each frame (sceGuGetMemory), at another
+     * place in the other of two lists, the same vertices */
+    uint64_t chash = hash_wide(p, bytes, 0x7E1);
+    uint64_t key = chash * 0x9E3779B97F4A7C15ull ^ (uint64_t)D(GE_CMD_VERTEXTYPE) << 7 ^ (uint64_t)nv << 40;
     if (f->col < 4) key = hash_bytes((const uint8_t *)&mcol, 4, key);
     if (!X.readuv) key = hash_bytes((const uint8_t *)g_last_uv, sizeof(g_last_uv), key ^ 1);
     if (!f->nrm) key = hash_bytes((const uint8_t *)g_last_nrm, sizeof(g_last_nrm), key ^ 2);
     if (f->morph > 1) key = hash_bytes((const uint8_t *)ge.morph, sizeof(float) * (size_t)f->morph, key ^ 3);
     key |= 1;
-    uint64_t chash = hash_wide(p, bytes, 0x7E1);
     TlEnt *e = &g_tlc[(key >> 11) & (TL_CACHE - 1)];
     if (e->key == key && e->chash == chash && e->nv == nv) {
         g_tl_hits++;
@@ -2149,6 +2151,7 @@ static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
         return 1;
     }
     g_tl_misses++;
+    uint64_t d0 = rt_frames_host_us();
     uint32_t at;
     float *o = rt_gpu_tl_alloc(nv, &at);
     if (!o) {  /* GPU memory full: everything goes, decoded again as drawn */
@@ -2174,6 +2177,7 @@ static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
         for (int k = 0; k < 8; k++) o[16 + k] = w[k];
     }
     rt_gpu_tl_written(at, nv);
+    g_prof_dec += rt_frames_host_us() - d0;
     e->key = key;
     e->chash = chash;
     e->first = at;
