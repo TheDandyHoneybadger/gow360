@@ -87,6 +87,12 @@ int main(int argc, char **argv) {
                 continue;
             }
             /* the console's own switches, read here: --no-tl (transform on the CPU), --no-xf (one thread for it) */
+            if (!strcmp(t, "--gpu-sync")) { setenv("RT_GPU_ASYNC", "0", 1); printf("[xenon] T&L draws on the GE's thread\n"); continue; }
+            if (!strcmp(t, "--gpu-hwthread")) {  /* the hardware thread (0-5) of the renderer's thread (rt_gpu_xsdk.inc) */
+                char *v = strtok(NULL, " \t\r\n");
+                if (v) { setenv("RT_GPU_HWTHREAD", v, 1); printf("[xenon] renderer on hardware thread %s\n", v); }
+                continue;
+            }
             if (!strcmp(t, "--ge-sync")) { setenv("RT_GE_ASYNC", "0", 1); printf("[xenon] display lists on the game's thread\n"); continue; }
             if (!strcmp(t, "--no-tl")) { setenv("RT_TL", "0", 1); printf("[xenon] hardware T&L off\n"); continue; }
             if (!strcmp(t, "--no-xf")) { setenv("RT_XF_THREADS", "0", 1); printf("[xenon] vertex threads off\n"); continue; }

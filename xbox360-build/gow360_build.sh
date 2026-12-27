@@ -169,6 +169,7 @@ if [ ! -f "$OUT/gow360_args.txt" ]; then
 #--fiber-spin 20000
 # Listas de desenho na thread do jogo (o padrao e numa thread propria, ao lado do jogo)
 #--ge-sync
+#--gpu-sync
 # Para isolar erros de desenho:
 #--renderer soft
 #--gpu-show-memory

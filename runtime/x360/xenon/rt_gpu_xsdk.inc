@@ -26,6 +26,8 @@
  * Not done: two different fixed blend colours (the source one is applied in the pixel shader, as on the PC). */
 #include <time.h>
 #include "rt_clock.h"
+#include <pthread.h>
+#include "xsdk/thread.h"
 
 #include "gow360_shaders.h"  /* xsdk_add_shaders: ge_vert, ge_frag, blit_vert, blit_frag */
 #include "xsdk/gpu.h"
@@ -188,6 +190,7 @@ static uint32_t xg_ring_take(uint32_t bytes) {
 }
 
 static uint64_t xg_us(void) { return rt_prof_us(); }  /* 0 in the frames not timed (rt_clock.h) */
+static void xg_drain(void);  /* the draws queued for the renderer's thread done (below rt_gpu_draw_tl) */
 
 static inline void xg_put(volatile uint32_t *d, float f) {
     uint32_t u;
@@ -691,6 +694,7 @@ static void xg_evict_textures(void) {
 }
 
 int rt_gpu_texture_resident(uint64_t key) {
+    xg_drain();
     if (!xg_active) return 1;
     XgTex *e = xg_tex_slot(key | 1);
     if (e->key) { e->used = xg_frame; return 1; }
@@ -698,6 +702,7 @@ int rt_gpu_texture_resident(uint64_t key) {
 }
 
 void rt_gpu_texture_upload(uint64_t key, int w, int h, int levels, const uint32_t *rgba) {
+    xg_drain();
     if (!xg_active || w <= 0 || h <= 0) return;
     if (xg_ntex >= XG_TEX_SLOTS * 3 / 4) { xg_frame += 120; xg_evict_textures(); }  /* full: drop the oldest */
     if (xg_ntex >= XG_TEX_SLOTS * 3 / 4) return;
@@ -1032,6 +1037,7 @@ static void xg_flush_batch(void) {
 }
 
 void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
+    xg_drain();
     if (!xg_active || !n) return;
     uint64_t t0 = xg_us();
     int bpp = d->fb_fmt == 3 ? 4 : 2, ox, oy;
@@ -1128,6 +1134,7 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
 int rt_gpu_tl_supported(void) { return xg_active && xg_tl_ok; }
 
 float *rt_gpu_tl_alloc(uint32_t nverts, uint32_t *first) {
+    xg_drain();
     uint32_t bytes = nverts * GPU_TL_FLOATS * 4u;
     if (!xg_arena || xg_arena_used + bytes > XG_ARENA_BYTES) return NULL;
     float *p = (float *)(xg_arena + xg_arena_used);
@@ -1137,12 +1144,14 @@ float *rt_gpu_tl_alloc(uint32_t nverts, uint32_t *first) {
 }
 
 void rt_gpu_tl_written(uint32_t first, uint32_t nverts) {
+    xg_drain();
     uint32_t a = first * GPU_TL_FLOATS * 4u, e = a + nverts * GPU_TL_FLOATS * 4u;
     if (a < xg_arena_dlo) xg_arena_dlo = a;
     if (e > xg_arena_dhi) xg_arena_dhi = e;
 }
 
 void rt_gpu_tl_reset(void) {
+    xg_drain();
     xg_flush_batch();
     xsdk_gpu_wait(xsdk_gpu_fence(), XG_WAIT_MS);  /* nothing in flight reads the vertices any more */
     xg_arena_used = 0;
@@ -1153,7 +1162,7 @@ void rt_gpu_tl_reset(void) {
 /* A draw transformed on the GPU (ge_tl.vert), its vertices in the arena: set up as rt_gpu_draw's, the scissor
  * standing for its triangles' bounds; joined to the batch before it when only its bones differ (each piece's bones
  * in its own palette slot) or, unskinned, when nothing does. */
-void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, int slot, const uint32_t *idx, uint32_t nidx) {
+static void xg_draw_tl_now(const GpuDraw *d, const GpuTL *tl, int slot, const uint32_t *idx, uint32_t nidx) {
     if (!xg_active || !nidx) return;
     uint64_t t0 = xg_us();
     int ox, oy, ti, src = -1;
@@ -1249,7 +1258,138 @@ void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, int slot, const uint32_t 
 
 /* A texture in a target the GPU has: sampled from there (rt_gpu_draw); one that only overlaps a target, or in another
  * layout, is decoded from memory once what the GPU drew is written back. */
+
+/* ---- the renderer on its own thread --------------------------------------------------------------------- */
+/* The T&L draws (11 000 a frame in play, nearly all the GE thread's draws) go through a queue to a thread of their
+ * own, on another core: the GE thread goes on with the display list while this one joins the draws and feeds the
+ * GPU. Everything else the renderer does stays on the caller's thread after the queue is empty (xg_drain): the GE
+ * thread then has the renderer to itself, as before, so its answers (a texture a target, room for vertices) are
+ * those it had. The renderer's thread is faster than the GE's, so the queue is short and a drain short.
+ * RT_GPU_ASYNC=0 (--gpu-sync): no thread. RT_GPU_HWTHREAD: its hardware thread (4). */
+#define XQ_BYTES (2u << 20)
+static uint32_t *xq_buf;                    /* XQ_BYTES of entries, in words */
+static volatile uint32_t xq_head, xq_tail;  /* bytes queued, bytes done: they only grow (mod 2^32) */
+static int xq_on;
+static volatile int xq_quit, xq_gone;
+static uint32_t xq_last_gen;                /* the gen of the last draw queued with its state */
+static uint64_t xq_wait_us, xq_drains, xq_waited, xq_queued, xq_full, xq_f0;
+#define XQ_WRAP 0xFFFFFFFFu                 /* the rest of the buffer unused: the next entry is at its start */
+enum { XQ_STATE = 1, XQ_BONES = 2 };
+static void xq_cpu_relax(void) { __asm__ volatile("or 1,1,1; or 2,2,2" ::: "memory"); }  /* low then normal priority */
+
+static void *xq_main(void *arg) {
+    (void)arg;
+    const char *e = getenv("RT_GPU_HWTHREAD");
+    int hw = e ? atoi(e) : 4;
+    uint32_t was = xsdk_thread_hardware_thread();
+    if (hw >= 0 && hw < 6 && NT_SUCCESS(xsdk_thread_move((uint32_t)hw)))
+        printf("[gpu] renderer thread on hardware thread %u (was %u)\n", xsdk_thread_hardware_thread(), was);
+    static GpuDraw d;
+    static GpuTL tl;
+    uint32_t idle = 0;
+    for (;;) {
+        uint32_t head = __atomic_load_n(&xq_head, __ATOMIC_ACQUIRE), tail = xq_tail;
+        if (head == tail) {
+            if (xq_quit) break;
+            if (++idle < 200000) { xq_cpu_relax(); continue; }
+            struct timespec ts = { 0, 200000 };  /* nothing for a while (between frames, menus): sleep a little */
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        idle = 0;
+        while (tail != head) {
+            uint32_t *w = xq_buf + (tail % XQ_BYTES) / 4;
+            if (w[0] == XQ_WRAP) { tail += XQ_BYTES - tail % XQ_BYTES; continue; }
+            uint32_t nidx = w[0] & 0xFFFFFFu, flags = w[0] >> 24, slot = w[1], n = 2;
+            if (flags & XQ_STATE) {
+                memcpy(&d, w + n, sizeof(d)); n += (sizeof(d) + 3) / 4;
+                memcpy(&tl, w + n, sizeof(tl)); n += (sizeof(tl) + 3) / 4;
+            } else if (flags & XQ_BONES) {
+                memcpy(tl.c + 4 * GPU_TL_NONBONE, w + n, 96 * sizeof(float)); n += 96;
+            }
+            xg_draw_tl_now(&d, &tl, (int)slot, w + n, nidx);
+            n += nidx;
+            tail += n * 4;
+        }
+        __atomic_store_n(&xq_tail, tail, __ATOMIC_RELEASE);
+    }
+    xq_gone = 1;
+    return NULL;
+}
+
+static void xq_start(void) {
+    const char *e = getenv("RT_GPU_ASYNC");
+    if (e && atoi(e) == 0) { printf("[gpu] draws on the GE's thread\n"); return; }
+    xq_buf = (uint32_t *)malloc(XQ_BYTES);
+    if (!xq_buf) return;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setstacksize(&at, 256u << 10);
+    pthread_t t;
+    if (pthread_create(&t, &at, xq_main, NULL)) { free(xq_buf); xq_buf = NULL; }
+    else { pthread_detach(t); xq_on = 1; }
+    pthread_attr_destroy(&at);
+    printf("[gpu] T&L draws %s\n", xq_on ? "on the renderer's own thread (queued by the GE's)" : "on the GE's thread");
+}
+
+/* Until the renderer's thread has done every draw queued; then the renderer is the caller's */
+static void xg_drain(void) {
+    if (!xq_on) return;
+    xq_drains++;
+    uint32_t head = xq_head;
+    if (__atomic_load_n(&xq_tail, __ATOMIC_ACQUIRE) == head) return;
+    uint64_t t0 = rt_clock_us();
+    xq_waited++;
+    while (__atomic_load_n(&xq_tail, __ATOMIC_ACQUIRE) != head) xq_cpu_relax();
+    xq_wait_us += rt_clock_us() - t0;
+}
+
+/* room for `bytes` in one piece; the words where they go */
+static uint32_t *xq_room(uint32_t bytes) {
+    uint32_t head = xq_head, at = head % XQ_BYTES;
+    if (at + bytes > XQ_BYTES) {  /* no room before the end: the rest skipped */
+        uint32_t skip = XQ_BYTES - at;
+        while (XQ_BYTES - (head - __atomic_load_n(&xq_tail, __ATOMIC_ACQUIRE)) < skip + bytes) { xq_full++; xq_cpu_relax(); }
+        xq_buf[at / 4] = XQ_WRAP;
+        head += skip;
+        __atomic_store_n(&xq_head, head, __ATOMIC_RELEASE);
+        at = 0;
+    }
+    while (XQ_BYTES - (head - __atomic_load_n(&xq_tail, __ATOMIC_ACQUIRE)) < bytes) { xq_full++; xq_cpu_relax(); }
+    return xq_buf + at / 4;
+}
+
+void rt_gpu_draw_tl(const GpuDraw *d, const GpuTL *tl, int slot, const uint32_t *idx, uint32_t nidx) {
+    if (!xq_on) { xg_draw_tl_now(d, tl, slot, idx, nidx); return; }
+    if (!xg_active || !nidx) return;
+    if (nidx > 0xFFFFFFu || nidx * 4u > XQ_BYTES / 4) {  /* too big for the queue: here, the next queued with its state */
+        xg_drain();
+        xg_draw_tl_now(d, tl, slot, idx, nidx);
+        xq_last_gen = 0;
+        return;
+    }
+    uint32_t flags = 0, n = 2;
+    if (!tl->gen || tl->gen != xq_last_gen) { flags = XQ_STATE; n += (sizeof(*d) + 3) / 4 + (sizeof(*tl) + 3) / 4; }
+    else if (tl->c[0] > 0.5f) { flags = XQ_BONES; n += 96; }
+    xq_last_gen = tl->gen;
+    uint32_t bytes = (n + nidx) * 4u;
+    uint32_t *w = xq_room(bytes);
+    w[0] = nidx | flags << 24;
+    w[1] = (uint32_t)slot;
+    uint32_t k = 2;
+    if (flags & XQ_STATE) {
+        memcpy(w + k, d, sizeof(*d)); k += (sizeof(*d) + 3) / 4;
+        memcpy(w + k, tl, sizeof(*tl)); k += (sizeof(*tl) + 3) / 4;
+    } else if (flags & XQ_BONES) {
+        memcpy(w + k, tl->c + 4 * GPU_TL_NONBONE, 96 * sizeof(float)); k += 96;
+    }
+    memcpy(w + k, idx, nidx * 4u);
+    xq_queued++;
+    __atomic_store_n(&xq_head, xq_head + bytes, __ATOMIC_RELEASE);
+}
+
 int rt_gpu_texture_is_target(uint32_t addr, uint32_t pitch, int bpp) {
+    xg_drain();
     if (!xg_active) return 0;
     static int no_rtt = -1;  /* --gpu-no-rtt: targets sampled from memory after a write-back (diagnosis) */
     if (no_rtt < 0) {
@@ -1272,6 +1412,7 @@ int rt_gpu_texture_is_target(uint32_t addr, uint32_t pitch, int bpp) {
 }
 
 void rt_gpu_sync_span(uint32_t addr, uint32_t size) {
+    xg_drain();
     if (!xg_active) return;
     for (int i = 0; i < XG_SLOTS; i++)
         if (XG_OVERLAPS(&xg_t[i], addr, addr + size) && xg_t[i].dirty) { xg_st.wb_sync++; xg_write_back(i); }
@@ -1394,6 +1535,7 @@ static void xg_gpu_copy(void) {
 
 void rt_gpu_transfer_begin(uint32_t src, uint32_t spitch, int sx, int sy, uint32_t dst, uint32_t dpitch, int dx, int dy,
                            int w, int h, int bpp, int readback) {
+    xg_drain();
     (void)readback;
     xg_tx.on = 0;
     if (!xg_active || w <= 0 || h <= 0) return;
@@ -1504,6 +1646,7 @@ static void xg_reload(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int 
 }
 
 void rt_gpu_transfer_end(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int h, int bpp) {
+    xg_drain();
     if (xg_tx.on) {
         xg_tx.on = 0;
         xg_gpu_copy();
@@ -1513,6 +1656,7 @@ void rt_gpu_transfer_end(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, i
 }
 
 void rt_gpu_memory_written(uint32_t dst, uint32_t dpitch, int dx, int dy, int w, int h, int bpp) {
+    xg_drain();
     xg_reload(dst, dpitch, dx, dy, w, h, bpp);
 }
 
@@ -1573,6 +1717,7 @@ static void xg_dump(uint32_t shown_addr) {
 }
 
 void rt_gpu_present(uint32_t addr, uint32_t stride, uint32_t fmt) {
+    xg_drain();
     if (!xg_active) return;
     xg_flush_batch();
     xg_dump(addr);
@@ -1607,6 +1752,7 @@ void rt_gpu_present(uint32_t addr, uint32_t stride, uint32_t fmt) {
 /* The frame rt_gpu_present resolved, for the host to show: the texture, and the PSP screen's corner texture
  * coordinates in it (u0, v0, u1, v1); NULL to read the frame from memory. */
 const XsdkTexture *rt_gpu_xsdk_shown(float uv[4]) {
+    xg_drain();
     if (!xg_active || xg_shown < 0) return NULL;
     const XgTarget *t = &xg_t[xg_shown];
     uv[0] = 0.0f;
@@ -1617,10 +1763,12 @@ const XsdkTexture *rt_gpu_xsdk_shown(float uv[4]) {
 }
 
 int rt_gpu_read_target(uint32_t addr, uint32_t stride, uint32_t fmt, uint8_t *rgba) {
+    xg_drain();
     (void)addr; (void)stride; (void)fmt; (void)rgba;
     return 0;  /* frames are read from memory, which rt_gpu_present keeps up to date */
 }
 uint8_t *rt_gpu_read_target_full(uint32_t addr, uint32_t stride, uint32_t fmt, int *w, int *h) {
+    xg_drain();
     (void)addr; (void)stride; (void)fmt; (void)w; (void)h;
     return NULL;
 }
@@ -1629,6 +1777,7 @@ void rt_gpu_debug_compare_texture(uint32_t addr, uint32_t pitch, int bpp, int fm
 }
 
 void rt_gpu_report(void) {
+    xg_drain();
     if (!xg_active) return;
     static uint64_t last_load, last_wb, last_wait, last_draw, last_timed;
     uint64_t fr = rt_prof_frames - last_timed ? rt_prof_frames - last_timed : 1;  /* timings: the frames timed */
@@ -1637,6 +1786,15 @@ void rt_gpu_report(void) {
            "%.2f waiting for staging\n",
            (xg_st.us_draw - last_draw) / 1000.0 / fr, (xg_st.us_load - last_load) / 1000.0 / fr,
            (xg_st.us_wb - last_wb) / 1000.0 / fr, (xg_st.us_wait - last_wait) / 1000.0 / fr);
+    {
+        static uint64_t q0, d0, w0, wu0, f0;
+        double cf = (double)(xg_frame - xq_f0 ? xg_frame - xq_f0 : 1);
+        if (xq_on)
+            printf("[gpu] renderer thread: %.0f T&L draws queued a frame; the GE waited for it %.2f ms a frame, at %.0f of %.0f "
+                   "drains, %.0f times for room\n", (xq_queued - q0) / cf, (xq_wait_us - wu0) / 1000.0 / cf,
+                   (xq_waited - w0) / cf, (xq_drains - d0) / cf, (xq_full - f0) / cf);
+        q0 = xq_queued; d0 = xq_drains; w0 = xq_waited; wu0 = xq_wait_us; f0 = xq_full; xq_f0 = xg_frame;
+    }
     printf("[gpu] write-backs for: %llu transfers, %llu textures, %llu CPU reads, %llu reloads, %llu CPU writes, %llu targets\n",
            (unsigned long long)xg_st.wb_tx, (unsigned long long)xg_st.wb_tex, (unsigned long long)xg_st.wb_sync,
            (unsigned long long)xg_st.wb_reload, (unsigned long long)xg_st.wb_cpu, (unsigned long long)xg_st.wb_target);
@@ -1743,12 +1901,19 @@ int rt_gpu_init(void *window, const char *driver) {
     xsdk_gpu_set_resolve_clears(false, false);  /* write-backs leave eDRAM as it is */
     xg_tile0 = xsdk_gpu_target_tiles(1280, 720);  /* the display's colour, depth on the same tiles */
     xg_active = 1;
+    xq_start();
     printf("[gpu] Xenos renderer: %d targets in %u eDRAM tiles (the rest parked), %u MB vertex ring; hardware T&L %s\n",
            XG_SLOTS, XSDK_EDRAM_TILES - xg_tile0, XG_RING_BYTES >> 20, xg_tl_ok ? "on" : "off");
     return 1;
 }
 
 void rt_gpu_shutdown(void) {
+    xg_drain();
+    if (xq_on) {
+        xq_quit = 1;
+        while (!xq_gone) xq_cpu_relax();
+        xq_on = 0;
+    }
     if (!xg_active) return;
     xg_flush_batch();
     xsdk_gpu_wait(xsdk_gpu_fence(), XG_WAIT_MS);

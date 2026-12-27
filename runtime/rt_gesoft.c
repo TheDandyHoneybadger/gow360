@@ -1663,7 +1663,8 @@ static int rtt_tracing(void) {
     return g_rtt_trace;
 }
 
-void ge_memory_changed(void) { g_mem_gen++; g_flip++; }
+/* a carried vertex waiting (carry_resolve) is decoded before the frame's memory goes back to the game */
+void ge_memory_changed(void) { carry_resolve(); g_mem_gen++; g_flip++; }
 
 static uint64_t hash_bytes(const uint8_t *p, size_t n, uint64_t h) {
     h ^= (uint64_t)n * 0x9E3779B97F4A7C15ull;
@@ -2223,7 +2224,8 @@ static int tl_vertices(const VFmt *f, const uint8_t *vbase, uint32_t lo, uint32_
      * place in the other of two lists, the same vertices */
     static int use_cache = -1;
     if (use_cache < 0) { const char *ev = getenv("RT_TL_CACHE"); use_cache = !(ev && atoi(ev) == 0); }
-    carry_resolve();  /* the key and the decode read the carried uv and normal */
+    int carried = !X.readuv || !f->nrm;  /* the key and the decode read the carried uv or normal */
+    if (carried) carry_resolve();  /* otherwise it waits for a draw that reads it (each draw decoded one vertex) */
     uint64_t chash = tl_content_hash(p, bytes, g_draw_vaddr + lo * f->size);
     uint64_t key = chash * 0x9E3779B97F4A7C15ull ^ (uint64_t)D(GE_CMD_VERTEXTYPE) << 7 ^ (uint64_t)nv << 40;
     if (f->col < 4) key = hash_bytes((const uint8_t *)&mcol, 4, key);

@@ -41,6 +41,8 @@ precisa da sua própria ISO (UCUS98653 ou UCUS98737).
 | `--no-tl` | transformação de vértices na CPU (sem T&L por hardware) |
 | `--no-tl-join` | não junta draws com a paleta de ossos |
 | `--no-tl-cache` | sem cache de vértices na GPU |
+| `--gpu-sync` | draws de T&L na própria thread da GE, sem a thread de renderização (se a v12 travar ou mostrar lixo) |
+| `--gpu-hwthread N` | hardware thread (0-5) da thread de renderização (padrão 4) |
 | `--no-tl-memo` | refaz o hash de todas as malhas a cada draw (se aparecer geometria errada ou atrasada) |
 | `--prof-every N` | mede os tempos do log em 1 de cada N frames (padrão 8; 1 = todo frame, mais lento) |
 | `--no-xf` | transformação na CPU numa thread só |
