@@ -319,7 +319,7 @@ def main():
     # The tag quadword is already native, so only the data blocks go through the window; the SPR channels are bytes.
     t = sub(t, r"dma_sink\(ch, reinterpret_cast<u128\*>\(p\), n, c\.tag\)",
             "ch >= 8 ? dma_sink(ch, reinterpret_cast<u128*>(p), n, c.tag)\n"
-            "                    : ch == 1 && (c.chcr & 1u) ? [&] {  // to VIF1, which turns the bytes round itself\n"
+            "                    : ch < 8 && (c.chcr & 1u) && dma_handlers_[static_cast<unsigned>(ch)]->takes_bytes() ? [&] {  // VIF1 turns them round itself\n"
             "                          ::p3fes360::g_raw_quads = p;\n"
             "                          const std::size_t took = dma_sink(ch, reinterpret_cast<u128*>(p), n, c.tag);\n"
             "                          ::p3fes360::g_raw_quads = nullptr;\n"
@@ -328,6 +328,13 @@ def main():
             "                    : dma_window_[ch](reinterpret_cast<u128*>(p), n, ch == 3 || ch == 5 || !(c.chcr & 1u),\n"
             "                                      [&](u128* q) { return dma_sink(ch, q, n, c.tag); })", 1, name)
     save("kernel/dmac.cpp", t)
+    # A device says whether it can take the bytes as they are in RAM; VIF1 can, unless it is sending to memory.
+    name = "runtime/include/p3fes/hle/hw_bus.h"
+    save("p3fes/hle/hw_bus.h", sub(load(name), r"(    virtual std::size_t transfer\(u128\* data, std::size_t qwc, u64 tag\) = 0;\n)",
+                                   r"\1    virtual bool takes_bytes() const { return false; }  // finds them in p3fes360::g_raw_quads\n", 1, name))
+    name = "runtime/include/p3fes/gs/vif1.h"
+    save("p3fes/gs/vif1.h", sub(load(name), r"(class Vif1DmaHandler final(?s:.)*?u64 tag\) override;\n)",
+                                r"\1    bool takes_bytes() const override { return !(busdir_ && (*busdir_ & 1u)); }\n", 1, name))
     name = "runtime/hle/kernel/kernel_core.h"
     t = sub(load(name), r"#pragma once\n", "#pragma once\n" + words, 1, name)
     t = sub(t, r"(    kc::Fiber host_fiber_\{\};\n)", r"    ::p3fes360::DmaWindow dma_window_[8];\n\1", 1, name)
