@@ -196,9 +196,11 @@ std::string Machine::where_time_went() {
         }
     }
     const vu1::VU1AotStats& s = gs_->vu1().aot_stats();  // written by another thread: a number may be a moment old
+    const u64 slow = vu1::aot_slow_ops();
     if (const u64 now[3] = {s.compiled_runs, s.interp_runs, s.bails}; now[0] + now[1] != vu1_runs_[0] + vu1_runs_[1]) {
         out += "; vu1 runs: " + std::to_string(now[0] - vu1_runs_[0]) + " compiled, " + std::to_string(now[1] - vu1_runs_[1]) +
-               " interpreted, " + std::to_string(now[2] - vu1_runs_[2]) + " handed over";
+               " interpreted, " + std::to_string(now[2] - vu1_runs_[2]) + " handed over, " + std::to_string(slow - vu1_slow_) + " operations out of range";
+        vu1_slow_ = slow;
         std::copy(now, now + 3, vu1_runs_);
     }
     return out;

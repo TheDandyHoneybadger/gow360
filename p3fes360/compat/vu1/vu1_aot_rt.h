@@ -16,6 +16,28 @@
 
 #define P3FES_VU1_BLOCK static __attribute__((noinline))
 
+// To block `fn`, number `n`: its fast version, or for a while after that was no use the careful one. Straight there if
+// the compiler can promise it, for a jump by a table costs Xenia a search and the Xenon a wrong guess.
+#define P3FES_VU1_PICK(fn) (fn##_wait ? (--fn##_wait, fn<false>(s, host, c)) : fn<true>(s, host, c))
+#if __GNUC__ >= 15 && !defined(__clang__)
+#define P3FES_VU1_GO(fn, n)                                      \
+    {                                                            \
+        if (__builtin_expect(fn##_wait != 0, 0)) {               \
+            --fn##_wait;                                         \
+            [[gnu::musttail]] return fn<false>(s, host, c);      \
+        }                                                        \
+        [[gnu::musttail]] return fn<true>(s, host, c);           \
+    }
+#else
+#define P3FES_VU1_GO(fn, n) return n
+#endif
+#define P3FES_VU1_REDO(fn)                                       \
+    {                                                            \
+        g.undo(s, c);                                            \
+        fn##_wait = kExact ? 0 : 15;                             \
+        return fn<false>(s, host, c);                            \
+    }
+
 namespace p3fes::vu1::aot {
 
 using namespace ::p3fes::vu1::sem;
@@ -126,6 +148,98 @@ P3_VEC void isw(u8* q, u32 v) noexcept {
     if constexpr ((D & 1u) != 0) w[3] = v;
 }
 
+// ---- fast blocks ----
+// A block of a program comes in two versions. The careful one looks at every result and has the interpreter's arithmetic
+// do again what left the range of floats. Each look is a branch, for which the Xenon waits and at which Xenia gives up
+// what it holds in registers. The fast one only gathers whether any look would have failed, and asks once, before what
+// cannot be undone and before the block's results are stored; if so it takes back what it wrote to memory, and the
+// careful version runs the block from its beginning. Registers are untouched until a block's end.
+template <bool Fast, int Quads = 0, int Words = 0, bool Consts = false>
+struct Guard;
+
+template <int Quads, int Words, bool Consts>
+struct Guard<false, Quads, Words, Consts> {
+    u32& status;
+    explicit Guard(VU1State& s) noexcept : status(s.status) {}
+    static constexpr bool bad() noexcept { return false; }
+    P3_VEC void begin(const VU1State&, const V&) noexcept {}
+    P3_VEC void commit() noexcept {}
+    P3_VEC void keep(u8*) noexcept {}
+    P3_VEC void keep_word(u32&) noexcept {}
+    template <class C>
+    P3_VEC void undo(VU1State&, C&) noexcept {}
+};
+
+template <int Quads, int Words, bool Consts>
+struct Guard<true, Quads, Words, Consts> {
+    V high;  // the largest magnitude seen, as an integer
+    V was[Quads + 1];
+    V* at[Quads + 1];
+    u32 word_was[Words + 1];
+    u32* word_at[Words + 1];
+    int quads, words;
+    bool done;  // nothing before here is going to be undone
+    u32 mh, ch, i, p;
+    V i_all;
+
+    explicit Guard(VU1State&) noexcept {}
+    P3_VEC void begin(const VU1State& s, const V& ci) noexcept {
+        high = V{};
+        quads = words = 0;
+        done = false;
+        if constexpr (Words != 0) mh = s.pipe.mh, ch = s.pipe.ch;
+        if constexpr (Consts) i = s.i, p = s.p, i_all = ci;
+    }
+    P3_VEC void see(V magnitude) noexcept {
+#if defined(__ALTIVEC__)
+        high = (V)vec_max((__vector unsigned int)high, (__vector unsigned int)magnitude);
+#else
+        high = (V)(magnitude > high ? magnitude : high);
+#endif
+    }
+    P3_VEC bool bad() const noexcept {
+        const V limit = {0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu};
+#if defined(__ALTIVEC__)
+        return __builtin_expect(vec_any_gt((__vector unsigned int)high, (__vector unsigned int)limit), 0);
+#else
+        const V over = (V)(high > limit);
+        return __builtin_expect((over[0] | over[1] | over[2] | over[3]) != 0, 0);
+#endif
+    }
+    P3_VEC void commit() noexcept {
+        done = true;
+        high = V{};
+    }
+    P3_VEC void keep(u8* q) noexcept {
+        if (done) return;
+        V* m = reinterpret_cast<V*>(reinterpret_cast<std::uintptr_t>(q) & ~std::uintptr_t{15});
+        at[quads] = m;
+        was[quads++] = *m;
+    }
+    P3_VEC void keep_word(u32& w) noexcept {
+        if (done) return;
+        word_at[words] = &w;
+        word_was[words++] = w;
+    }
+    template <class C>
+    P3_VEC void undo(VU1State& s, C& c) noexcept {
+        while (quads > 0) --quads, *at[quads] = was[quads];
+        while (words > 0) --words, *word_at[words] = word_was[words];
+        if constexpr (Words != 0) s.pipe.mh = mh, s.pipe.ch = ch;
+        if constexpr (Consts) s.i = i, s.p = p, c.i = i_all;
+    }
+};
+template <u32 D, class G>
+P3_VEC void sq(G& g, u8* q, V v) noexcept {
+    g.keep(q);
+    sq<D>(q, v);
+}
+template <u32 D, class G>
+P3_VEC void isw(G& g, u8* q, u32 v) noexcept {
+    g.keep(q);
+    isw<D>(q, v);
+}
+
 // ---- arithmetic ----
 // Whether a lane is infinite or no number: an operand had the PS2's highest exponent, or the result overflowed.
 P3_VEC bool out_of_range(V r) noexcept {
@@ -172,7 +286,7 @@ P3_VEC V calc(Op op, V acc, V a, V b) noexcept {
 }
 
 // The dest lanes of an operation by the interpreter's arithmetic. An overflow sets the sticky bit OS.
-__attribute__((noinline, cold)) inline V again(Op op, u32 dest, V acc, V a, V b, u32& status) noexcept {
+static __attribute__((noinline, cold, unused)) V again(Op op, u32 dest, V acc, V a, V b, u32& status) noexcept {
     ++detail::g_aot_slow_ops;
     if constexpr (!kExact) {
         // Most often it is an unused bone's row times a weight of zero, which is zero.
@@ -215,6 +329,33 @@ template <u32 D>
 P3_VEC V vmadd(V acc, V a, V b, u32& o, u32) noexcept { return fmac<D>(Op::Madd, acc, a, b, o); }
 template <u32 D>
 P3_VEC V vmsub(V acc, V a, V b, u32& o, u32) noexcept { return fmac<D>(Op::Msub, acc, a, b, o); }
+
+// The same in a block, careful or fast.
+template <u32 D, int Q, int W, bool K>
+P3_VEC V fmac(Op op, V acc, V a, V b, Guard<false, Q, W, K>& g) noexcept { return fmac<D>(op, acc, a, b, g.status); }
+template <u32 D, int Q, int W, bool K>
+P3_VEC V fmac(Op op, V acc, V a, V b, Guard<true, Q, W, K>& g) noexcept {
+    if constexpr (kExact) {  // the tests: the exact result, and now and then a block to do again for no reason
+        static u32 n = 0;
+        u32 overflow = 0;
+        const V r = again(op, D, acc, a, b, overflow);
+        if (overflow || ++n % 41 == 0) g.see(splat(~0u));
+        return r;
+    }
+    const V r = calc(op, acc, a, b);
+    g.see(r & kAbsV() & dmask<D>());
+    return r;
+}
+template <u32 D, bool F, int Q, int W, bool K>
+P3_VEC V vmul(V a, V b, Guard<F, Q, W, K>& g, u32) noexcept { return fmac<D>(Op::Mul, a, a, b, g); }
+template <u32 D, bool F, int Q, int W, bool K>
+P3_VEC V vadd(V a, V b, Guard<F, Q, W, K>& g, u32) noexcept { return fmac<D>(Op::Add, a, a, b, g); }
+template <u32 D, bool F, int Q, int W, bool K>
+P3_VEC V vsub(V a, V b, Guard<F, Q, W, K>& g, u32) noexcept { return fmac<D>(Op::Add, a, a, b ^ kSignV(), g); }
+template <u32 D, bool F, int Q, int W, bool K>
+P3_VEC V vmadd(V acc, V a, V b, Guard<F, Q, W, K>& g, u32) noexcept { return fmac<D>(Op::Madd, acc, a, b, g); }
+template <u32 D, bool F, int Q, int W, bool K>
+P3_VEC V vmsub(V acc, V a, V b, Guard<F, Q, W, K>& g, u32) noexcept { return fmac<D>(Op::Msub, acc, a, b, g); }
 
 // fp::key: the order of the values as integers
 P3_VEC I4 keys(V x) noexcept {
@@ -273,12 +414,19 @@ P3_VEC u32 status_low(u32 mac) noexcept {
 // Programs start only once the sticky bits ZS and SS are set, as they soon are for good: they need not be kept up then.
 P3_VEC bool sticky_zs_set(const VU1State& s) noexcept { return (s.status & 0xC0u) == 0xC0u; }
 // The histories a flag read later in the program looks back through.
-P3_VEC void mac_ring(VU1State& s, u32 t, u32 mac) noexcept {
+template <class G>
+P3_VEC void mac_ring(G& g, VU1State& s, u32 t, u32 mac) noexcept {
     const u32 i = s.pipe.mh++ & 7u;
+    g.keep_word(s.pipe.mac_ts[i]), g.keep_word(s.pipe.mac_v[i]);
     s.pipe.mac_ts[i] = t;
     s.pipe.mac_v[i] = mac;
 }
-P3_VEC void clip_write(FlagPipe& p, u32 clip, u32 at) noexcept { pipe_set_clip(p, clip, at); }
+template <class G>
+P3_VEC void clip_write(G& g, FlagPipe& p, u32 clip, u32 at) noexcept {
+    const u32 i = p.ch & 7u;
+    g.keep_word(p.clip_ts[i]), g.keep_word(p.clip_v[i]);
+    pipe_set_clip(p, clip, at);
+}
 inline u32 mac_read(const FlagPipe& p, u32 t) noexcept {
     for (u32 k = 1;; ++k)
         if (const u32 i = (p.mh - k) & 7u; k == 8 || p.mac_ts[i] + 4u <= t) return p.mac_v[i];
@@ -292,18 +440,17 @@ inline u32 clip_read(const FlagPipe& p, u32 t) noexcept {
 // The Q pipe. A block works on a copy, which the compiler keeps in registers.
 struct Q {
     V now{}, next{};
+    V pending{};  // all ones if `next` waits, else zero
     u32 ready = 0;
-    bool pending = false;
 };
 P3_VEC void flush_q(Q& q) noexcept {
-    if (!q.pending) return;
-    q.now = q.next;
-    q.pending = false;
+    q.now = (q.next & q.pending) | (q.now & ~q.pending);
+    q.pending = V{};
 }
 P3_VEC void set_q(Q& q, V v, u32 ready) noexcept {
     q.next = v;
     q.ready = ready;
-    q.pending = true;
+    q.pending = splat(~0u);
 }
 // What one block hands to the next. Q and I are vectors here: from the state they would cross to the vector registers
 // at every use, which the Xenon does through memory.
@@ -315,6 +462,9 @@ struct Ctx {
     u64 steps = 0, limit = 0;
     unsigned host_csr = 0;
     AotResult res{};
+    V mlv{};  // the last result that sets flags, and its lanes: `leave` makes the flags of it
+    u32 mld = 0;
+    bool wm = false;
 };
 inline constexpr u32 kExit = 0xFFFFu;  // a block's result when the run is over
 
@@ -322,14 +472,14 @@ P3_VEC bool canonical_zero_regs(const VU1State& s) noexcept {
     return s.vf[0][0] == 0u && s.vf[0][1] == 0u && s.vf[0][2] == 0u && s.vf[0][3] == fp::kOne && s.vi[0] == 0u;
 }
 inline void enter(const VU1State& s, Ctx& c) noexcept {
-    c.qs = {splat(s.q), splat(s.pipe.q_value), s.pipe.q_ready, s.pipe.q_pending};
+    c.qs = {splat(s.q), splat(s.pipe.q_value), s.pipe.q_pending ? splat(~0u) : V{}, s.pipe.q_ready};
     c.i = splat(s.i);
 }
 // Every lane's magnitude within [2^-100, 2^100].
 P3_VEC bool moderate(V x) noexcept {
     return !any((x & kAbsV()) - 0x0D800000u > splat(0x71800000u - 0x0D800000u));
 }
-__attribute__((noinline, cold)) inline V q_again(VU1State& s, bool root, u32 a, u32 b) noexcept {
+static __attribute__((noinline, cold, unused)) V q_again(VU1State& s, bool root, u32 a, u32 b) noexcept {
     const fp::Result r = root ? fp::rsqrt(a, b) : fp::div(a, b);
     if (r.invalid) s.status |= 0x20u;
     return splat(r.value);
@@ -357,6 +507,34 @@ P3_VEC void div_q(VU1State& s, Q& q, u32 t, V fs, V ft, u32 delay) noexcept {
 #endif
     set_q(q, __builtin_expect(out_of_range(r), 0) ? q_again(s, false, lane<A>(fs), lane<B>(ft)) : r, t + delay);
 }
+// In a fast block: what is no ordinary division is left to the careful one.
+template <int A, int B, int N, int W, bool K>
+P3_VEC void div_q(Guard<false, N, W, K>&, VU1State& s, Q& q, u32 t, V fs, V ft, u32 delay) noexcept { div_q<A, B>(s, q, t, fs, ft, delay); }
+P3_VEC V immoderate(V x) noexcept { return (V)((x & kAbsV()) - 0x0D800000u > splat(0x71800000u - 0x0D800000u)); }
+#if defined(__ALTIVEC__)
+P3_VEC F4 fma(F4 x, F4 y, F4 z) noexcept { return (F4)vec_madd((__vector float)x, (__vector float)y, (__vector float)z); }
+P3_VEC F4 fnms(F4 x, F4 y, F4 z) noexcept { return (F4)vec_nmsub((__vector float)x, (__vector float)y, (__vector float)z); }
+#endif
+template <int A, int B, int N, int W, bool K>
+P3_VEC void div_q(Guard<true, N, W, K>& g, VU1State& s, Q& q, u32 t, V fs, V ft, u32 delay) noexcept {
+    if constexpr (kExact) return div_q<A, B>(s, q, t, fs, ft, delay);
+    flush_q(q);
+    s.status &= ~0x30u;
+    const V a = bc<A>(fs), b = bc<B>(ft);
+#if defined(__ALTIVEC__)
+    const F4 one = p3fes360::vec::splat(1.0f);
+    F4 inv = (F4)vec_re((__vector float)b);
+    inv = fma(fnms(F(b), inv, one), inv, inv);
+    inv = fma(fnms(F(b), inv, one), inv, inv);
+    const F4 guess = F(a) * inv;
+    const V r = (V)fma(fnms(F(b), guess, F(a)), inv, guess);
+#else
+    const V r = (V)(F(vflush(a)) / F(b));
+#endif
+    g.see((a & kAbsV()) | immoderate(b));
+    g.see(r & kAbsV());
+    set_q(q, r, t + delay);
+}
 template <int A, int B>
 P3_VEC void rsqrt_q(VU1State& s, Q& q, u32 t, V fs, V ft, u32 delay) noexcept {
     flush_q(q);
@@ -377,12 +555,33 @@ P3_VEC void rsqrt_q(VU1State& s, Q& q, u32 t, V fs, V ft, u32 delay) noexcept {
 #endif
     set_q(q, q_again(s, true, lane<A>(fs), lane<B>(ft)), t + delay);
 }
-__attribute__((noinline)) inline void ercpr(VU1State& s, unsigned host_csr, u32 x) noexcept {
+template <int A, int B, int N, int W, bool K>
+P3_VEC void rsqrt_q(Guard<false, N, W, K>&, VU1State& s, Q& q, u32 t, V fs, V ft, u32 delay) noexcept { rsqrt_q<A, B>(s, q, t, fs, ft, delay); }
+template <int A, int B, int N, int W, bool K>
+P3_VEC void rsqrt_q([[maybe_unused]] Guard<true, N, W, K>& g, VU1State& s, Q& q, u32 t, V fs, V ft, u32 delay) noexcept {
+#if defined(__ALTIVEC__)
+    if constexpr (!kExact) {
+        flush_q(q);
+        s.status &= ~0x30u;
+        const V a = bc<A>(fs), b = bc<B>(ft);
+        const F4 one = p3fes360::vec::splat(1.0f), half = p3fes360::vec::splat(0.5f);
+        F4 y = (F4)vec_rsqrte((__vector float)b);
+        for (int k = 0; k < 2; ++k) y = fma(fnms(F(b), y * y, one), y * half, y);
+        const V r = (V)(F(a) * y);
+        g.see((a & kAbsV()) | immoderate(b) | (V)((I4)b < 0));
+        g.see(r & kAbsV());
+        set_q(q, r, t + delay);
+        return;
+    }
+#endif
+    rsqrt_q<A, B>(s, q, t, fs, ft, delay);
+}
+static __attribute__((noinline, unused)) void ercpr(VU1State& s, unsigned host_csr, u32 x) noexcept {
     const CsrHost h(host_csr);
     const float v = u2f(x);
     s.p = f2u(v != 0.0f ? 1.0f / v : 3.4e38f);
 }
-__attribute__((noinline)) inline void xgkick(AotHost& host, unsigned host_csr, u32 address) {
+static __attribute__((noinline, unused)) void xgkick(AotHost& host, unsigned host_csr, u32 address) {
     const CsrHost h(host_csr);
     host.xgkick(address);
 }
@@ -393,7 +592,12 @@ inline void leave(VU1State& s, const Ctx& c, u32 pc, u32 npc, u32 t, u32 pw, u32
     s.q = c.qs.now[0];
     s.pipe.q_value = c.qs.next[0];
     s.pipe.q_ready = c.qs.ready;
-    s.pipe.q_pending = c.qs.pending;
+    s.pipe.q_pending = c.qs.pending[0] != 0;
+    if (c.wm) {
+        s.mac = mac_of(c.mlv, c.mld);
+        const u32 low = status_low(s.mac);
+        s.status = (s.status & 0xFF0u) | low | (low << 6);
+    }
     s.pipe.t = t;
     s.pc = pc & kMicroMask;
     s.npc = npc & kMicroMask;
@@ -402,7 +606,7 @@ inline void leave(VU1State& s, const Ctx& c, u32 pc, u32 npc, u32 t, u32 pw, u32
     s.vi_delay_live = pl;
 }
 // The interpreter goes on from here.
-__attribute__((noinline)) inline AotResult bail(VU1State& s, const Ctx& c, u32 pc, u32 npc, u32 t, u32 pw, u32 pv, bool pl, bool ending,
+static __attribute__((noinline, unused)) AotResult bail(VU1State& s, const Ctx& c, u32 pc, u32 npc, u32 t, u32 pw, u32 pv, bool pl, bool ending,
                                                 u64 steps) noexcept {
     if (!steps) return {};  // the state start() made
     leave(s, c, pc, npc, t, pw, pv, pl);
@@ -411,7 +615,7 @@ __attribute__((noinline)) inline AotResult bail(VU1State& s, const Ctx& c, u32 p
     return {false, steps};
 }
 // The pair after the one with E has run.
-__attribute__((noinline)) inline AotResult finish(VU1State& s, Ctx& c, u32 pc, u32 npc, u32 t, u32 pw, u32 pv, bool pl, u64 steps) noexcept {
+static __attribute__((noinline, unused)) AotResult finish(VU1State& s, Ctx& c, u32 pc, u32 npc, u32 t, u32 pw, u32 pv, bool pl, u64 steps) noexcept {
     flush_q(c.qs);
     leave(s, c, pc, npc, t, pw, pv, pl);
     s.tpc = s.pc;

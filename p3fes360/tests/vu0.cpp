@@ -3,8 +3,12 @@
 #include <doctest.h>
 
 #include "p3fes/ee/vu0.h"
+#include "p3fes/ee_memory.h"
+#include "p3fes360/skin.h"
 #include "p3fes_recomp_rt.h"
 
+#include <bit>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <random>
@@ -66,4 +70,58 @@ TEST_CASE("every operation leaves the decomp's bits") {
         check([&](EEContext& c) { rt::vopmsub(c, 14, d, s, t); }, [&](VU0State& v) { vu0::opmsub(v, d, s, t); });
     }
     for (u64 x : bad) CHECK(x == 0);
+}
+
+// compat/skin.cpp rounds to nearest: within a few units in the last place of the game's own instructions.
+TEST_CASE("a bone's matrix is the game's but for the last bits") {
+    std::mt19937 g(12);
+    auto mem = std::make_unique<EEMemory>();
+    auto c = std::make_unique<EEContext>();
+    c->memory = mem.get();
+    constexpr u32 kBone = 0x200000, kInverse = 0x201000, kOut = 0x202000;
+    const auto value = [&] { return static_cast<float>(static_cast<int>(g() % 200001) - 100000) / 700.0f; };
+    const auto put = [&](u32 at, u32 bits) {
+        for (unsigned b = 0; b < 4; ++b) mem->main_ram()[at + b] = static_cast<u8>(bits >> (8 * b));
+    };
+    const auto get = [&](u32 at) {
+        u32 v = 0;
+        for (unsigned b = 0; b < 4; ++b) v |= u32{mem->main_ram()[at + b]} << (8 * b);
+        return std::bit_cast<float>(v);
+    };
+    for (int k = 0; k < 4000; ++k) {
+        const bool world = k & 1;
+        float m[3][4][4];
+        for (auto& a : m)
+            for (auto& col : a)
+                for (float& x : col) x = value();
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) {
+                put(kBone + i * 16 + j * 4, ee::fpu::bits(m[0][i][j])), put(kInverse + i * 16 + j * 4, ee::fpu::bits(m[1][i][j]));
+                c->vu0.vf[13 + i][j] = ee::fpu::bits(m[2][i][j]);
+            }
+        REQUIRE(p3fes360::skin_step(*c, kBone, kInverse, kOut, world));
+        const auto product = [](const auto& a, const auto& b, double (&r)[4][4], double (&size)[4][4]) {
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j) {
+                    r[i][j] = size[i][j] = 0;
+                    for (int n = 0; n < 4; ++n) {
+                        const double p = double(a[n][j]) * (n == 3 ? (i == 3 ? 1.0 : 0.0) : double(b[i][n]));
+                        r[i][j] += p, size[i][j] += std::fabs(p);
+                    }
+                }
+        };
+        double local[4][4], s1[4][4], all[4][4], s2[4][4], big[4][4], unused[4][4];
+        product(m[1], m[0], local, s1);
+        product(m[2], local, all, s2);
+        float a2[4][4];
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) a2[i][j] = std::fabs(m[2][i][j]);
+        product(a2, s1, big, unused);
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j)
+                REQUIRE(std::fabs(get(kOut + i * 16 + j * 4) - (world ? all : local)[i][j]) <= (world ? big : s1)[i][j] * 1e-6);
+    }
+    put(kBone, 0x7F800001u);  // no ordinary number: left to the game's instructions
+    CHECK_FALSE(p3fes360::skin_step(*c, kBone, kInverse, kOut, true));
+    CHECK_FALSE(p3fes360::skin_step(*c, EEMemory::kMainRamSize - 16, kInverse, kOut, true));
 }

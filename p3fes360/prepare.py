@@ -268,7 +268,8 @@ def main():
             dst.write_text(text, encoding="utf-8")
 
     guest = "::p3fes::guest_copy("
-    for f in ("p3fes/ee_types.h", "p3fes360/words.h", "p3fes360/place.h", "p3fes360/draws.h", "p3fes360/compose.h", "p3fes360/spans.inc"):
+    for f in ("p3fes/ee_types.h", "p3fes360/words.h", "p3fes360/place.h", "p3fes360/draws.h", "p3fes360/compose.h", "p3fes360/spans.inc",
+              "p3fes360/unpack.h", "p3fes360/skin.h", "p3fes360/registers.h"):
         save(f, (HERE / "overlay" / f).read_text(encoding="utf-8"))
 
     # EEMemory::read / write: values in guest order.
@@ -318,6 +319,12 @@ def main():
     # The tag quadword is already native, so only the data blocks go through the window; the SPR channels are bytes.
     t = sub(t, r"dma_sink\(ch, reinterpret_cast<u128\*>\(p\), n, c\.tag\)",
             "ch >= 8 ? dma_sink(ch, reinterpret_cast<u128*>(p), n, c.tag)\n"
+            "                    : ch == 1 && (c.chcr & 1u) ? [&] {  // to VIF1, which turns the bytes round itself\n"
+            "                          ::p3fes360::g_raw_quads = p;\n"
+            "                          const std::size_t took = dma_sink(ch, reinterpret_cast<u128*>(p), n, c.tag);\n"
+            "                          ::p3fes360::g_raw_quads = nullptr;\n"
+            "                          return took;\n"
+            "                      }()\n"
             "                    : dma_window_[ch](reinterpret_cast<u128*>(p), n, ch == 3 || ch == 5 || !(c.chcr & 1u),\n"
             "                                      [&](u128* q) { return dma_sink(ch, q, n, c.tag); })", 1, name)
     save("kernel/dmac.cpp", t)
@@ -376,7 +383,9 @@ def main():
     t = sub(t, r"reinterpret_cast<const u128\*>\(p\)", port + "qwords_of(p, count)", 1, name)
     t = sub(t, r"reinterpret_cast<const u32\*>\(q\.data\(\)\)", port + "words_of(q)", 1, name)
     t = sub(t, r"q\.u32, q\.u32 \+ 4", "{q.u32[0], q.u32[1], q.u32[2], q.u32[3]}", 1, name)
-    save("gs/vif1.cpp", words + t)
+    t = sub(t, r"\n    u32 cyc = 0;\n    for \(u32 n = 0; n < num; \+\+n\) \{\n        u32 val\[4\] = \{0, 0, 0, 0\};\n        for \(u32 j = 0; j < Comps;.*?\n    \}\n\}\n",
+            f"\n    {port}unpack<Comps, Bytes, Usn>(num, addr, cl, wl, mode, src, mem, row);\n}}\n", 1, name)
+    save("gs/vif1.cpp", words + '#include "p3fes360/unpack.h"\n' + t)
     name = "runtime/gs/gs_pipeline.cpp"  # its queues hold native words; the microprogram goes back to bytes
     t = sub(load(name), r"std::span<const u8>\(p \+ sizeof r, bytes\)",
             f"std::span<const u8>({port}bytes_of(reinterpret_cast<const u32*>(p + sizeof r), bytes / 4u), bytes)", 1, name)
@@ -394,7 +403,20 @@ def main():
     name = "runtime/vu1/vu1_interp.cpp"
     t = sub(load(name), r"std::memcpy\((?!was|s_\.vi_before)", guest, 11, name)
     t = sub(t, r"std::memcmp\((bytes_\.data\(\)[^,]*, src\.data\(\)[^,]*, \w+)\) == 0", port + r"same_bytes(\1)", 2, name)
-    save("vu1/vu1_interp.cpp", '#include "bytes.h"\n' + t)
+    # The programs are compiled to use every vector register and save none (CMakeLists.txt): this function's caller has
+    # those that are to survive a call saved here.
+    t = sub(t, r"(    const AotResult r = p->fn\(s_, host, s_\.pc, step_limit\);\n)", r"\1    P3FES360_VECTORS_LOST();\n", 1, name)
+    # XGKICK copies a packet a run at a time.
+    t = sub(t, r"(?s)        for \(u32 k = 0; k < body && count < kDataQwords; \+\+k\) \{\n.*?\n        \}\n", """\
+        for (u32 left = std::min(body, kDataQwords - count); left;) {
+            const u32 n = std::min(left, kDataQwords - q);
+            if constexpr (kBigEndianHost) ::p3fes360::turned_copy<8>(&buf[count], qword(s_, q), n * 16u);
+            else std::memcpy(&buf[count], qword(s_, q), n * 16u);
+            count += n, left -= n;
+            q = (q + n) & (kDataQwords - 1u);
+        }
+""", 1, name)
+    save("vu1/vu1_interp.cpp", '#include "p3fes360/registers.h"\n#include "p3fes360/words.h"\n#include <algorithm>\n' + '#include "bytes.h"\n' + t)
     name = "runtime/vu1/vu1_profile.cpp"
     save("vu1/vu1_profile.cpp", sub(load(name), r"std::memcpy\(", guest, 2, name))
     name = "runtime/vu1/vu1_aot.cpp"
@@ -428,6 +450,55 @@ def main():
             blk.q_used = sofar.q_used = true;
 """, 1, name)
     t = sub(t, r'(\n        if \(blk\.acc_used\) dest <<)', r'\n        if (blk.q_used) dest << "    Q q = c.qs;\\n";\1', 1, name)
+    t = sub(t, r"if \(q\.pending && t >= q\.ready\) flush_q", "if (t >= q.ready) flush_q", 1, name)
+    # Two versions of each block, the fast one with a single look at its results (compat/vu1/vu1_aot_rt.h, Guard).
+    t = sub(t, r"(    bool loop = false;     // the block branches[^\n]*\n)", r"""\1    // of the block being written: whether XGKICK or the last look are behind, operations that can fail, stores, ring
+    // writes, whether it sets I or P; `total` is what the dry run counted
+    struct Tally {
+        bool kicked = false, committed = false, consts = false;
+        int fallible = 0, quads = 0, words = 0;
+    } tally, total;
+    const char* G() const { return tally.kicked ? "h" : "g"; }
+    static constexpr const char* kLook = "if (g.bad()) goto redo; ";
+    void before_store() {
+        ++tally.quads;
+        if (tally.kicked || tally.committed || tally.fallible < total.fallible) return;
+        *out << "    " << kLook << "g.commit();\\n";
+        tally.committed = true;
+    }
+""", 1, name)
+    t = sub(t, r'(const std::string SP = ")(, s\.status, " \+)', r'\1, " + std::string(G()) + ", " +', 1, name)
+    t = sub(t, r"(\n +)(\+\+vector_ops;\n +break;)", r"\1++tally.fallible;\1\2", 2, name)
+    t = sub(t, r"if \(dsc\.flags\) \+\+vector_ops;", "if (dsc.flags) ++vector_ops, ++tally.fallible;", 1, name)
+    t = sub(t, r"(        const Fp& f = loop \? full : sofar;\n        std::string r)(;\n)", r"\1 = kLook\2", 1, name)
+    t = sub(t, r'r \+= "if \(wm\) \{ const u32 ml_[^"]*"\s*"s\.status[^"]*";', 'r += "if (wm) { c.mlv = mlv; c.mld = mld; c.wm = true; } ";', 1, name)
+    t = sub(t, r"(case L::(?:SQ|ISW|ISWR): )(w << [^\n]*)( break;)", r"\1before_store(); \2\3", 3, name)
+    t = sub(t, r'\n( +)(w << "    sq<" << D << ">\(" << addr\(it, false\))', r"\n\1before_store();\n\1\2", 2, name)
+    t = sub(t, r'(w << "    (?:sq|isw)<" << D << ">\()"', r'\1" << G() << ", "', 5, name)
+    t = sub(t, r'(_q<" << int\(l\.fsf\) << ", " << int\(l\.ftf\) << ">\()s, q', r'\1" << G() << ", s, q', 2, name)
+    t = sub(t, r"(case L::(?:DIV|RSQRT):\n)", r"\1                    ++tally.fallible;\n", 2, name)
+    t = sub(t, r'case L::XGKICK: w << "    xgkick', 'case L::XGKICK:\n                    if (!tally.kicked && !tally.committed) w << "    " << kLook << "g.commit();\\\\n";\n                    tally.kicked = true;\n                    w << "    xgkick', 1, name)
+    t = sub(t, r"case L::ERCPR: w <<", "case L::ERCPR: tally.consts = true; w <<", 1, name)
+    t = sub(t, r'(\n        if \(d\.i\) \{\n)( +w << "    s\.i = ")', r"\1            tally.consts = true;\n\2", 1, name)
+    t = sub(t, r'" clip_write\(s\.pipe, (")', r'" clip_write(" << (tally.words += 2, G()) << ", s.pipe, \1', 1, name)
+    t = sub(t, r'" clip_write\(s\.pipe, uc"', r'" clip_write(" << (tally.words += 2, G()) << ", s.pipe, uc"', 1, name)
+    t = sub(t, r'" mac_ring\(s, t, m_\);"', r'" mac_ring(" << (tally.words += 2, G()) << ", s, t, m_);"', 1, name)
+    t = sub(t, r'(return "\{ " \+ sync\(\) \+ kSave \+ ")( return " \+ std::to_string\(t_pair\) \+ "u; \}";)',
+            r'\1 P3FES_VU1_GO(blk_" + va8(p.code_va) + "_" + std::to_string(t_pair) + ", " + std::to_string(t_pair) + "u); }";', 1, name)
+    t = sub(t, r'(\+ "u", false\) \+\n +)" goto top; \}";', r'\1" if constexpr (Fast) { " + sync() + kSave + " g.begin(s, c.i); } goto top; }";', 1, name)
+    t = sub(t, r"(\n        cur = k;\n)", r"\1        tally = Tally{};\n", 1, name)
+    t = sub(t, r'dest << "P3FES_VU1_BLOCK u32 blk_', 'dest << "template <bool Fast>\\\\nP3FES_VU1_BLOCK u32 blk_', 1, name)
+    t = sub(t, r'(\n        if \(loop\) dest << "top:\\n";)', r"""
+        const std::string sizes = std::to_string(tally.quads) + ", " + std::to_string(tally.words) + ", " + (tally.consts ? "true" : "false");
+        dest << "    Guard<Fast, " << sizes << "> g(s);\\n    Guard<false> h(s);\\n    (void)h;\\n    g.begin(s, c.i);\\n"
+             << "    if (false) {\\n    redo:\\n        P3FES_VU1_REDO(blk_" << va << "_" << k << ")\\n    }\\n";\1""", 1, name)
+    t = sub(t, r"(\n        const std::string va = va8\(p\.code_va\);\n)(        for \(u32 k : labels\) \{\n)", r"""\1        for (u32 k : labels)
+            o << "template <bool Fast>\\nstatic u32 blk_" << va << "_" << k << "(VU1State& s, AotHost& host, Ctx& __restrict c);\\n"
+              << "static u8 blk_" << va << "_" << k << "_wait;\\n";
+\2            total = Tally{false, false, false, 1 << 30, 0, 0};
+""", 1, name)
+    t = sub(t, r"(\n            full = blk;)", r"\1\n            total = tally;", 1, name)
+    t = sub(t, r'": b = blk_" << va << "_" << k << "\(s, host, c\); break;', '": b = P3FES_VU1_PICK(blk_" << va << "_" << k << "); break;', 1, name)
     save("vu1/vu1_aotgen.cpp", t)
 
     # IPU FIFOs are bytes.
@@ -557,6 +628,11 @@ struct near {
     save("p3fes/game/render_im2d.h", sub(t, r"#pragma once\n", "#pragma once\n" + words, 1, name))
     name = "game/include/p3fes/game/render_game2.h"
     save("p3fes/game/render_game2.h", sub(load(name), r"std::memcpy\(p, &x", guest + "p, &x", 1, name))
+    name = "game/src/render/mesh.cpp"  # the bones of a model: compat/skin.cpp
+    t = sub(load(name), r"(?s)(\n +charge\(ctx, (?:43|30)\);\n)( +lqc2\(vf1, (a2|a1), 0\);\n(?:(?! lqc2\(vf1, | backedge).)*? sqc2\(vf(4|12), (a0|v1), 48\);\n)",
+            lambda m: f"{m[1]}                    if (!::p3fes360::skin_step(ctx, {m[3]}.u(), {'a1' if m[3] == 'a2' else 'a0'}.u(), {m[5]}.u(), "
+                      f"{'true' if m[4] == '4' else 'false'})) {{\n{m[2]}                    }}\n", 2, name)
+    save("game/mesh.cpp", '#include "p3fes360/skin.h"\n' + t)
     save("game/dispatch.cpp", dispatch(load("game/replaced.txt"), load("game/forwarders.txt")))
 
     name = "runtime/audio/wav.cpp"  # PCM goes to the file as bytes

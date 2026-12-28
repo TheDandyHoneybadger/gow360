@@ -27,7 +27,8 @@ if((DEFINED ADAPTED_HEADERS OR EXISTS ${CMAKE_BINARY_DIR}/.ninja_log) AND NOT AD
 endif()
 set(ADAPTED_HEADERS "${ADAPTED}" CACHE INTERNAL "the headers prepare.py adapted last time")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  prepare.py overlay/p3fes/ee_types.h overlay/p3fes360/words.h overlay/p3fes360/place.h overlay/p3fes360/draws.h overlay/p3fes360/compose.h overlay/p3fes360/spans.inc)
+  prepare.py overlay/p3fes/ee_types.h overlay/p3fes360/words.h overlay/p3fes360/place.h overlay/p3fes360/draws.h overlay/p3fes360/compose.h overlay/p3fes360/spans.inc
+  overlay/p3fes360/unpack.h overlay/p3fes360/skin.h overlay/p3fes360/registers.h)
 
 # The adapted headers first, then the decomp's own. The FPU model works on exact bits, so no contraction to fmadd.
 include_directories(BEFORE ${BE})  # before any directory a target adds itself
@@ -41,7 +42,7 @@ target_compile_options(p3_common INTERFACE -fno-strict-aliasing -ffp-contract=of
 add_library(p3_core STATIC
   ${D}/runtime/src/ee_memory.cpp ${D}/runtime/rt/rt_hooks.cpp ${D}/runtime/rt/rt_core.cpp
   ${BE}/rt/rt_mem.cpp ${D}/runtime/rt/rt_mmi.cpp ${D}/runtime/rt/rt_fpu.cpp ${BE}/rt/rt_vu0.cpp
-  compat/vu0.cpp
+  compat/vu0.cpp compat/skin.cpp
   compat/pinned_heap.cpp)
 target_link_libraries(p3_core PUBLIC p3_common)
 
@@ -105,6 +106,15 @@ macro(p3_host_tool out)  # runs on this machine, whatever it builds for
 endmacro()
 p3_host_tool(${AOTGEN} ${BE}/vu1/vu1_aotgen.cpp ${DECODE})
 set(VU1_COMPILED ${V}/vu1_aot_none.cpp)
+# On the console a function has to leave v14 and up as they were, and each block of a program would save and load up to 18
+# registers for it. These files may lose them; their only caller saves them all once (prepare.py: P3FES360_VECTORS_LOST).
+set(VU1_OPTIONS -O2 -w)
+if(XSDK)
+  list(APPEND VU1_OPTIONS -fno-tree-vectorize -fno-tree-slp-vectorize)
+  foreach(R RANGE 14 31)
+    list(APPEND VU1_OPTIONS -fcall-used-v${R})
+  endforeach()
+endif()
 if(P3FES_VU1_DUMPS)
   file(GLOB DUMPS CONFIGURE_DEPENDS ${P3FES_VU1_DUMPS}/*.bin)
   if(NOT DUMPS)
@@ -122,7 +132,7 @@ if(P3FES_VU1_DUMPS)
   endforeach()
   add_custom_command(OUTPUT ${VU1_COMPILED} DEPENDS ${AOTGEN} ${DUMPS} ${CENSUS} VERBATIM
     COMMAND ${AOTGEN} --dumps ${P3FES_VU1_DUMPS} --census ${CENSUS} --out ${OUT} > ${CMAKE_BINARY_DIR}/vu1_aotgen.log)
-  set_source_files_properties(${VU1_COMPILED} PROPERTIES COMPILE_OPTIONS "-O2;-w")
+  set_source_files_properties(${VU1_COMPILED} PROPERTIES COMPILE_OPTIONS "${VU1_OPTIONS}")
 endif()
 target_sources(p3_gs PRIVATE ${VU1_COMPILED})
 find_package(Threads REQUIRED)
@@ -140,7 +150,8 @@ target_link_libraries(p3_ipu PUBLIC p3_core Threads::Threads)
 
 # The game's functions. Unused ones are not dropped here: this target is also the measure of the code's size.
 file(GLOB_RECURSE GAME ${D}/game/src/*.cpp)
-add_library(p3_game STATIC EXCLUDE_FROM_ALL ${GAME})
+list(REMOVE_ITEM GAME ${D}/game/src/render/mesh.cpp)  # adapted
+add_library(p3_game STATIC EXCLUDE_FROM_ALL ${GAME} ${BE}/game/mesh.cpp)
 target_include_directories(p3_game PRIVATE ${D}/game/include)
 target_compile_options(p3_game PRIVATE -O2 -w -ffunction-sections)
 target_sources(p3_game PRIVATE ${BE}/game/dispatch.cpp)
@@ -200,6 +211,7 @@ p3_test(rt_tests ${T}/rt/test_main.cpp ${T}/rt/test_rt_core.cpp ${BE}/tests/test
   ${T}/rt/test_rt_units.cpp ${T}/rt/test_rt_coverage.cpp)
 p3_test(guest_bytes_test tests/guest_bytes.cpp)
 p3_test(vu0_test tests/vu0.cpp)
+p3_test(unpack_test tests/unpack.cpp)
 
 # Kernel and devices, by the decomp's tests of each. Its cases that need the game's files skip themselves without them.
 macro(p3_lib_test name libs)
@@ -239,9 +251,13 @@ p3_host_tool(${CMAKE_BINARY_DIR}/vu1_programs_tool ${CMAKE_SOURCE_DIR}/tests/vu1
 add_custom_command(OUTPUT ${T1_SOURCES} DEPENDS ${CMAKE_BINARY_DIR}/vu1_programs_tool ${AOTGEN} VERBATIM
   COMMAND ${CMAKE_BINARY_DIR}/vu1_programs_tool ${T1}/dumps
   COMMAND ${AOTGEN} --dumps ${T1}/dumps --census ${T1}/dumps/census.json --out ${T1} > ${T1}.log)
-set_source_files_properties(${T1_SOURCES} PROPERTIES COMPILE_OPTIONS "-O1;-w")
+set_source_files_properties(${T1_SOURCES} PROPERTIES COMPILE_OPTIONS "${VU1_OPTIONS};-O1")
 p3_lib_test(vu1_aot_test p3_gs ${BE}/tests/vu1/vu1_test_main.cpp ${BE}/tests/vu1/test_vu1_aot.cpp ${T1_SOURCES})
 target_compile_definitions(vu1_aot_test PRIVATE P3FES_VU1_AOT=1 P3FES360_VU1_EXACT=1)
+if(XSDK)  # what those files share with the rest of the program must keep the registers they may lose
+  add_test(NAME weak_vectors_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/xenon/weak_vectors.py
+    ${CMAKE_OBJDUMP} ${CMAKE_NM} $<FILTER:$<TARGET_OBJECTS:vu1_aot_test>,INCLUDE,vu1_test_programs> COMMAND_EXPAND_LISTS)
+endif()
 p3_lib_test(ipu_tests p3_ipu ${BE}/tests/ipu/main.cpp ${BE}/tests/ipu/test_vlc.cpp ${BE}/tests/ipu/test_idct_iq.cpp ${BE}/tests/ipu/test_csc_pack.cpp
   ${BE}/tests/ipu/test_core.cpp ${BE}/tests/ipu/test_system.cpp)
 target_link_libraries(ipu_tests PRIVATE p3_kernel)

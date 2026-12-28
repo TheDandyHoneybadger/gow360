@@ -5,8 +5,9 @@ Camada big-endian para rodar no Xenon o código do
 
 **Ainda não é jogável.** O `p3fes.xex` compila (29 MB: jogo, kernel, IOP, GS, VU1, IPU, vídeo, som e controle), e o jogo
 inicia com a cópia do usuário no PC e no Xenia. Com o desenho pela GPU, a abertura e os menus rodaram a 100% da velocidade
-no Xenia; filmes ficaram entre 13% e 39%, e o 3D em 7%. O decodificador de filmes e o VU1 compilado descritos abaixo são a
-resposta a isso, e a velocidade com eles ainda não foi medida. Num console ainda não foi testado.
+no Xenia; depois, com o decodificador de filmes e o VU1 compilado, os filmes chegaram a 100% e o 3D da tela inicial a 25 dos
+30 quadros por segundo. Os blocos rápidos do VU1 e as matrizes dos esqueletos, descritos abaixo, são a resposta a isso, e a
+velocidade com eles ainda não foi medida. Num console ainda não foi testado.
 
 Aqui só há código nosso. O decomp não declara licença para o próprio código, então nada dele é copiado: o
 `prepare.py` adapta os arquivos necessários a partir do **seu** checkout, na pasta de build. O jogo também vem da sua
@@ -141,6 +142,13 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
 - `compat/vu1/vu1_aot_rt.h`: o que os programas do VU1 convertidos pelo gerador do decomp chamam, em vetores do Xenon. Ele
   arredonda ao mais próximo, e o PS2 trunca: o último bit pode diferir. Com essa parte trocada pela aritmética exata, o
   `vu1_aot_test` compara programas inventados com o interpretador, bit a bit; os do jogo não podem estar aqui.
+  Cada bloco de um programa tem duas versões: a rápida não desvia a cada conta, só junta os sinais de resultado fora da faixa
+  e pergunta uma vez no fim; se houve algum, desfaz o que gravou, e a cuidadosa refaz o bloco. Em cinco dos programas
+  inventados, com 134 blocos, isso são 33% menos instruções e 57% menos comparações com desvio. `operations out of range`
+  no log conta as contas refeitas uma a uma.
+- `compat/skin.cpp`: as matrizes dos ossos de um modelo, que ocupavam um quinto do tempo do código do jogo numa cena.
+  Arredonda ao mais próximo, então os últimos bits diferem do PS2 (até 2 em 10 milhões, no teste).
+- `overlay/p3fes360/unpack.h`: os dados que o VIF1 desempacota para o VU1, em vetores; o `unpack_test` compara com as regras.
 - No console: jogo na thread de hardware 0, VU1 na 2, imagem na 3, GS na 4 e som na 5. Num filme, as threads 2 a 5 ajudam a decodificar.
 
 ## Resultados

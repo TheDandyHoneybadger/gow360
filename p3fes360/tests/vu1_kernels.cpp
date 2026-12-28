@@ -98,7 +98,7 @@ TEST_CASE("DIV and RSQRT") {
         const a::V x = {1, n, 2, 3}, y = {4, 5, 6, d};
         a::div_q<1, 3>(*s, q, 10, x, y, 7);
         const fp::Result div = fp::div(n, d);
-        bad += !close(q.next[0], div.value) || q.next[2] != q.next[0] || q.ready != 17 || !q.pending;
+        bad += !close(q.next[0], div.value) || q.next[2] != q.next[0] || q.ready != 17 || !q.pending[0];
         flags += ((s->status & 0x20u) != 0) != div.invalid;
         a::rsqrt_q<1, 3>(*s, q, 10, x, y, 13);
         const fp::Result root = fp::rsqrt(n, d);
@@ -107,4 +107,44 @@ TEST_CASE("DIV and RSQRT") {
     }
     CHECK(bad == 0);
     CHECK(flags == 0);
+}
+
+TEST_CASE("a fast block's operations are the careful one's, or it is done again") {
+    std::mt19937 g(8);
+    const a::CsrScope csr;
+    const auto s = std::make_unique<VU1State>();
+    u64 bad = 0, again = 0, needless = 0;
+    for (int k = 0; k < 300000; ++k) {
+        a::V x, y, c;
+        for (int i = 0; i < 4; ++i) x[i] = word(g), y[i] = word(g), c[i] = word(g);
+        if (k % 8)
+            for (int i = 0; i < 4; ++i)
+                for (a::V* v : {&x, &y, &c}) (*v)[i] = ((*v)[i] & 0x80FFFFFFu) | ((0x38u + g() % 14) << 23);
+        a::Guard<false> h(*s);
+        const auto both = [&](auto&& op) {
+            a::Guard<true> f(*s);
+            f.begin(*s, x);
+            const u64 slow = detail::g_aot_slow_ops;
+            const a::V fast = op(f), careful = op(h);
+            if (f.bad()) {
+                ++again;
+                needless += detail::g_aot_slow_ops == slow;
+                return;
+            }
+            for (int i = 0; i < 4; ++i) bad += fast[i] != careful[i];
+        };
+        both([&](auto& z) { return a::vmul<15u>(x, y, z, 0); });
+        both([&](auto& z) { return a::vadd<15u>(x, y, z, 0); });
+        both([&](auto& z) { return a::vsub<15u>(x, y, z, 0); });
+        both([&](auto& z) { return a::vmadd<15u>(c, x, y, z, 0); });
+        both([&](auto& z) { return a::vmsub<15u>(c, x, y, z, 0); });
+        both([&](auto& z) { return a::vmul<4u>(x, y, z, 0) & a::dmask<4u>(); });
+        const u64 before = again;
+        both([&](auto& z) { a::Q q; a::div_q<1, 3>(z, *s, q, 10, x, y, 7); return q.next; });
+        both([&](auto& z) { a::Q q; a::rsqrt_q<1, 3>(z, *s, q, 10, x, y & 0x7FFFFFFFu, 13); return q.next; });
+        needless -= again - before;  // a division counts no slow operation
+    }
+    CHECK(bad == 0);
+    CHECK(needless == 0);
+    CHECK(again > 1000);
 }

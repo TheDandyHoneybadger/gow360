@@ -35,13 +35,17 @@ inline void turned_copy(void* to, const void* from, std::size_t n) {
     for (std::size_t i = 0; i < n; ++i) d[i] = s[Halves ? i ^ 4u : i ^ (Unit - 1u)];
 }
 
+// The quadwords VIF1 is being given, when they are still bytes in the game's memory.
+inline thread_local const void* g_raw_quads = nullptr;
+
 // Quadwords as the stream of words VIF1 reads.
 inline const std::uint32_t* words_of(std::span<const u128> q) {
     if constexpr (!kBigEndianHost) return reinterpret_cast<const std::uint32_t*>(q.data());
     static thread_local std::vector<u128> buf;  // u128 for its alignment
     if (buf.size() < q.size()) buf.resize(q.size());
     auto* w = reinterpret_cast<std::uint32_t*>(buf.data());
-    turned_copy<8, true>(w, q.data(), q.size() * 16);
+    if (q.data() == g_raw_quads) turned_copy<4>(w, q.data(), q.size() * 16);
+    else turned_copy<8, true>(w, q.data(), q.size() * 16);
     return w;
 }
 
