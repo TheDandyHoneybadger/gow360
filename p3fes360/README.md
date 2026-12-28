@@ -155,7 +155,7 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
 
 | Medida | Resultado |
 |---|---|
-| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 20 de 20 executáveis no x86 e no PowerPC Linux (qemu), 21 de 21 com o compilador do console (qemu, kernel substituto) |
+| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 21 de 21 executáveis no x86 e no PowerPC Linux (qemu), 23 de 23 com o compilador do console (qemu, kernel substituto) |
 | Cada função do jogo com estado aleatório, x86 contra PowerPC | 929.472 execuções idênticas (64 sementes) |
 | O mesmo, x86 contra o código do console | 14.523 execuções idênticas (1 semente) |
 | Alcance da comparação com 64 sementes | 12.272 de 14.523 entradas foram até o fim ao menos uma vez; as outras param antes nos dois |
