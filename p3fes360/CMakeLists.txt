@@ -1,7 +1,7 @@
 # Persona 3 FES on the Xbox 360: big-endian build of the decomp's EE core. See README.md.
 #   cmake -B build -DP3FES_DECOMP=<checkout> [-DCMAKE_TOOLCHAIN_FILE=cmake/ppc-linux.cmake]
 cmake_minimum_required(VERSION 3.22)
-project(p3fes360 CXX)
+project(p3fes360 C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_EXTENSIONS ON)
 if(NOT CMAKE_BUILD_TYPE)
@@ -18,14 +18,17 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(BE ${CMAKE_BINARY_DIR}/be)
 execute_process(COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/prepare.py --decomp ${D} --out ${BE}
                 COMMAND_ERROR_IS_FATAL ANY)
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS prepare.py overlay/p3fes/ee_types.h)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  prepare.py overlay/p3fes/ee_types.h overlay/p3fes360/words.h)
 
 # The adapted headers first, then the decomp's own. The FPU model works on exact bits, so no contraction to fmadd.
+include_directories(BEFORE ${BE})  # before any directory a target adds itself
 add_library(p3_common INTERFACE)
 target_include_directories(p3_common INTERFACE ${BE} ${D}/runtime/include ${D}/recomp/include ${D}/runtime/rt/include
-                                               ${D}/runtime/rt ${CMAKE_SOURCE_DIR}/compat)
+                                               ${D}/runtime/rt ${CMAKE_SOURCE_DIR}/compat ${CMAKE_SOURCE_DIR})
 target_compile_definitions(p3_common INTERFACE P3FES_EE_MMI_USE_SSE2=0)
-target_compile_options(p3_common INTERFACE -fno-strict-aliasing -ffp-contract=off -Wall -Wno-unknown-pragmas)
+target_compile_options(p3_common INTERFACE -fno-strict-aliasing -ffp-contract=off -Wall -Wno-unknown-pragmas
+  $<$<COMPILE_LANGUAGE:CXX>:-include${CMAKE_SOURCE_DIR}/compat/crt.h>)
 
 add_library(p3_core STATIC
   ${D}/runtime/src/ee_memory.cpp ${D}/runtime/rt/rt_hooks.cpp ${D}/runtime/rt/rt_core.cpp
@@ -33,11 +36,76 @@ add_library(p3_core STATIC
   compat/pinned_heap.cpp)
 target_link_libraries(p3_core PUBLIC p3_common)
 
+# The EE kernel, on this repository's fibers.
+set(K ${D}/runtime/hle/kernel)
+add_library(p3_kernel STATIC
+  ${BE}/kernel/bus_timebase.cpp ${BE}/kernel/intc_timers.cpp ${BE}/kernel/interrupts.cpp ${BE}/kernel/syscalls.cpp ${BE}/kernel/kernel.cpp
+  ${BE}/kernel/dmac.cpp ${BE}/kernel/scheduler.cpp ${D}/runtime/native/kernel/native_kernel.cpp
+  compat/kernel_fibers.cpp ../runtime/rt_fiber.c)
+target_include_directories(p3_kernel BEFORE PUBLIC ${BE}/kernel ${D}/runtime/native/kernel PRIVATE ../runtime)
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "ppc")
+  set_source_files_properties(../runtime/rt_fiber.c PROPERTIES COMPILE_DEFINITIONS RT_FIBER_PPC_ASM)
+endif()
+target_link_libraries(p3_kernel PUBLIC p3_core)
+
+# Disc, IOP and memory card. The mods overlay stays out.
+set(H ${D}/runtime/hle)
+add_library(p3_disc STATIC
+  compat/host_file.cpp ${H}/iso9660.cpp ${H}/disc_source.cpp ${H}/iso_file_source.cpp ${H}/extracted_volumes_source.cpp
+  ${H}/cdvd.cpp ${H}/read_log.cpp)
+target_include_directories(p3_disc PUBLIC ${H})
+target_link_libraries(p3_disc PUBLIC p3_core)
+
+set(I ${H}/sif/iop)
+add_library(p3_iop STATIC
+  ${H}/sif/sif.cpp ${I}/iop_core.cpp ${I}/srv_system.cpp ${I}/srv_cdvdfsv.cpp ${I}/srv_padman.cpp ${I}/srv_dbcman.cpp
+  ${I}/srv_sdr.cpp ${I}/mc_mc2s1.cpp ${I}/iop_state.cpp ${BE}/sif/iop/srv_adxi.cpp ${BE}/sif/iop/r3000.cpp
+  ${BE}/sif/iop/irx_loader.cpp ${BE}/sif/iop/libsd_hle.cpp ${BE}/sif/iop/iop_kernel_hle.cpp
+  ${H}/memcard/ecc.cpp ${H}/memcard/card.cpp ${H}/memcard/fs.cpp ${H}/memcard/source.cpp
+  ${D}/runtime/audio/audio_sink.cpp ${BE}/audio/wav.cpp ${D}/runtime/audio/adx_decoder.cpp
+  ${D}/runtime/audio/host_audio.cpp ${D}/runtime/audio/spu2_voice.cpp
+  ${D}/runtime/formats/formats.cpp ${D}/runtime/formats/adx.cpp)
+target_include_directories(p3_iop PUBLIC ${H}/sif/include ${H}/memcard/include ${I})
+target_link_libraries(p3_iop PUBLIC p3_disc)
+
+# GS (software rasteriser), GIF, VIF1, VU1 (interpreter) and IPU.
+set(G ${D}/runtime/gs)
+set(V ${D}/runtime/vu1)
+add_library(p3_gs STATIC
+  ${BE}/gs/gs_mem.cpp ${BE}/gs/gs_core.cpp ${BE}/gs/gs_raster.cpp ${BE}/gs/gs_stream.cpp ${BE}/gs/vif1.cpp
+  ${BE}/gs/gs_pipeline.cpp ${G}/gs_raster_ref.cpp ${G}/gs_priv.cpp ${G}/gs_output.cpp ${G}/gif.cpp ${G}/gs_system.cpp
+  ${G}/gs_state.cpp ${G}/gs_selftest.cpp ${G}/gs_ops.cpp
+  ${V}/vu1_decode.cpp ${V}/vu1_qtiming.cpp ${V}/vu1_aot_none.cpp ${BE}/vu1/vu1_interp.cpp ${BE}/vu1/vu1_aot.cpp
+  ${BE}/vu1/vu1_profile.cpp)
+target_include_directories(p3_gs PUBLIC ${G} ${V})
+find_package(Threads REQUIRED)
+target_link_libraries(p3_gs PUBLIC p3_core Threads::Threads)
+if(CMAKE_SYSTEM_PROCESSOR STREQUAL "ppc")  # 64-bit atomics; the console build is -mpowerpc64 and has them
+  target_link_libraries(p3_gs PUBLIC atomic)
+endif()
+target_link_libraries(p3_kernel PUBLIC Threads::Threads)
+
+add_library(p3_ipu STATIC ${D}/runtime/ipu/vlc_tables.cpp ${D}/runtime/ipu/mpeg2.cpp ${D}/runtime/ipu/ipu_system.cpp
+  ${BE}/ipu/ipu_core.cpp)
+target_link_libraries(p3_ipu PUBLIC p3_core)
+
 # The game's functions. Unused ones are not dropped here: this target is also the measure of the code's size.
 file(GLOB_RECURSE GAME ${D}/game/src/*.cpp)
 add_library(p3_game STATIC EXCLUDE_FROM_ALL ${GAME})
 target_include_directories(p3_game PRIVATE ${D}/game/include)
 target_compile_options(p3_game PRIVATE -Os -w -ffunction-sections)
+target_sources(p3_game PRIVATE ${BE}/game/dispatch.cpp)
+
+# The game itself. `p3boot` runs the user's copy without video; `game_diff` prints what every function of the game does
+# to a pseudo-random machine, to compare one host's output with another's.
+add_executable(p3boot EXCLUDE_FROM_ALL host/boot.cpp ${D}/recomp/src/elf_image.cpp)
+target_include_directories(p3boot PRIVATE ${D}/recomp/src)
+target_link_libraries(p3boot PRIVATE p3_game p3_kernel p3_iop p3_gs p3_ipu p3_game p3_core)
+add_executable(game_diff EXCLUDE_FROM_ALL host/game_diff.cpp)
+target_link_libraries(game_diff PRIVATE p3_game p3_core Threads::Threads)
+foreach(t p3boot game_diff)
+  target_link_options(${t} PRIVATE -Wl,--gc-sections)
+endforeach()
 target_link_libraries(p3_game PUBLIC p3_common)
 
 enable_testing()
@@ -57,3 +125,26 @@ p3_test(vector_tests ${T}/test_main.cpp ${T}/ee/test_pcsx2_vectors.cpp)
 p3_test(rt_tests ${T}/rt/test_main.cpp ${T}/rt/test_rt_core.cpp ${BE}/tests/test_rt_mem.cpp ${T}/rt/test_rt_hooks.cpp
   ${T}/rt/test_rt_units.cpp ${T}/rt/test_rt_coverage.cpp)
 p3_test(guest_bytes_test tests/guest_bytes.cpp)
+
+# Kernel and devices, by the decomp's tests of each. Its cases that need the game's files skip themselves without them.
+macro(p3_lib_test name libs)
+  p3_test(${name} ${ARGN})
+  target_link_libraries(${name} PRIVATE ${libs})
+endmacro()
+set(TK ${BE}/tests/kernel)
+p3_lib_test(kernel_tests p3_kernel ${TK}/main.cpp ${TK}/test_bus_time.cpp ${TK}/test_interrupts.cpp ${TK}/test_dmac.cpp
+  ${TK}/test_scheduler.cpp ${TK}/test_syscalls.cpp ${TK}/test_native_kernel.cpp)
+p3_lib_test(disc_tests p3_disc ${T}/hle/main.cpp ${T}/hle/test_disc_sources.cpp ${T}/hle/test_cdvd_hle.cpp)
+p3_lib_test(iop_tests p3_iop ${BE}/tests/sif/main.cpp ${BE}/tests/sif/test_protocol.cpp ${BE}/tests/sif/test_sif_core.cpp
+  ${BE}/tests/sif/test_servers.cpp ${BE}/tests/sif/test_cdvdfsv.cpp ${BE}/tests/sif/test_adxi.cpp ${BE}/tests/sif/test_dbcman.cpp)
+p3_lib_test(audio_tests p3_iop ${BE}/tests/audio/main.cpp ${BE}/tests/audio/test_adx_decoder.cpp ${BE}/tests/audio/test_spu2_voice.cpp)
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/tmp)
+target_compile_definitions(audio_tests PRIVATE P3FES_TEST_TMP_DIR="${CMAKE_BINARY_DIR}/tmp")
+p3_lib_test(gs_tests p3_gs ${BE}/tests/gs/gs_test_main.cpp ${BE}/tests/gs/test_gs_mem.cpp ${BE}/tests/gs/test_gif.cpp ${BE}/tests/gs/test_gs_draw.cpp
+  ${BE}/tests/gs/test_gs_tex.cpp ${BE}/tests/gs/test_gs_fast.cpp ${BE}/tests/gs/test_vif1.cpp ${BE}/tests/gs/test_gs_priv.cpp
+  ${BE}/tests/gs/test_gs_output.cpp ${BE}/tests/gs/test_gs_stream.cpp ${BE}/tests/gs/test_gs_pipeline.cpp)
+p3_lib_test(vu1_tests p3_gs ${BE}/tests/vu1/vu1_test_main.cpp ${BE}/tests/vu1/test_vu1_decode.cpp ${BE}/tests/vu1/test_vu1_census.cpp
+  ${BE}/tests/vu1/test_vu1_semantics.cpp ${BE}/tests/vu1/test_vu1_batch.cpp)
+p3_lib_test(ipu_tests p3_ipu ${BE}/tests/ipu/main.cpp ${BE}/tests/ipu/test_vlc.cpp ${BE}/tests/ipu/test_idct_iq.cpp ${BE}/tests/ipu/test_csc_pack.cpp
+  ${BE}/tests/ipu/test_core.cpp ${BE}/tests/ipu/test_system.cpp)
+target_link_libraries(ipu_tests PRIVATE p3_kernel)

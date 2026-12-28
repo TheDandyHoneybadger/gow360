@@ -74,21 +74,27 @@ inline T guest_swap(T v) noexcept {
     }
 }
 
-// Stand-in for memcpy where one side is guest bytes and the other typed values: `n` bytes are n / sizeof(T) values.
+// Stand-in for memcpy between guest bytes and typed values: `n` bytes are n / sizeof(value) values. Bytes to bytes is
+// memcpy; values to values has no guest side and does not compile.
 template <typename T>
-inline void guest_copy(T* dst, const std::uint8_t* src, std::size_t n) noexcept {
-    for (std::size_t i = 0; i < n / sizeof(T); ++i) {
-        T v;
-        std::memcpy(&v, src + i * sizeof(T), sizeof(T));
-        dst[i] = guest_swap(v);
-    }
-}
-template <typename T>
-    requires(!std::is_same_v<T, std::uint8_t>)
-inline void guest_copy(std::uint8_t* dst, const T* src, std::size_t n) noexcept {
-    for (std::size_t i = 0; i < n / sizeof(T); ++i) {
-        const T v = guest_swap(src[i]);
-        std::memcpy(dst + i * sizeof(T), &v, sizeof(T));
+inline constexpr bool kIsByte = std::is_same_v<T, std::uint8_t> || std::is_same_v<T, std::byte> || std::is_same_v<T, char>;
+
+template <typename D, typename S>
+inline void guest_copy(D* dst, const S* src, std::size_t n) noexcept {
+    static_assert(kIsByte<D> || kIsByte<S>, "neither side is guest bytes");
+    if constexpr (!kBigEndianHost || (kIsByte<D> && kIsByte<S>)) {
+        std::memcpy(dst, src, n);
+    } else if constexpr (kIsByte<S>) {
+        for (std::size_t i = 0; i < n / sizeof(D); ++i) {
+            D v;
+            std::memcpy(&v, src + i * sizeof(D), sizeof(D));
+            dst[i] = guest_swap(v);
+        }
+    } else {
+        for (std::size_t i = 0; i < n / sizeof(S); ++i) {
+            const S v = guest_swap(src[i]);
+            std::memcpy(dst + i * sizeof(S), &v, sizeof(S));
+        }
     }
 }
 
