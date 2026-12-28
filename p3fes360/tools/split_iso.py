@@ -1,27 +1,60 @@
 #!/usr/bin/env python3
-"""Cuts your disc image into the pieces the console reads: p3fes.iso.000, p3fes.iso.001, ... of 1 GiB.
+"""Checks your disc image and cuts it into the pieces the console reads: p3fes.iso.000, p3fes.iso.001, ... of 1 GiB.
 
     python3 split_iso.py "Persona 3 FES.iso" FOLDER
 
 Copy the pieces beside p3fes.xex. (A file on the console's drive ends at 4 GB; the disc has 4.6.)"""
+import hashlib
 import pathlib
 import sys
 
 PIECE = 1 << 30
 CHUNK = 1 << 24
+SECTOR = 2048
+PROGRAM = b"SLUS_216.21"
+SHA256 = "d1b163eb20cb72d8764d2b94a8751abfc9e82fce7ae9e692dfaf97d64e3957bc"  # the USA disc's
+
+
+def why_not(image: pathlib.Path) -> str:
+    """What is wrong with the image, or nothing."""
+    if image.stat().st_size % SECTOR:
+        return "não é uma ISO simples (o tamanho não é múltiplo de 2048)"
+    with image.open("rb") as f:
+        f.seek(16 * SECTOR)
+        volume = f.read(SECTOR)
+        if volume[:6] != b"\x01CD001":
+            return "não é uma ISO de DVD (se for .bin ou .zip, converta para .iso)"
+        at, size = (int.from_bytes(volume[156 + o:160 + o], "little") for o in (2, 10))
+        f.seek(at * SECTOR)
+        root = f.read(min(size, CHUNK))
+        names = []
+        for start in range(0, len(root), SECTOR):  # an entry never crosses a sector; a length of 0 ends one
+            i = start
+            while i < min(start + SECTOR, len(root)) and root[i]:
+                name = root[i + 33:i + 33 + root[i + 32]].split(b";")[0]
+                names.append(name)
+                if name == PROGRAM:
+                    where, length = (int.from_bytes(root[i + o:i + o + 4], "little") for o in (2, 10))
+                    f.seek(where * SECTOR)
+                    if hashlib.sha256(f.read(min(length, 4 * CHUNK))).hexdigest() == SHA256:
+                        return ""
+                    return "o SLUS_216.21 foi modificado; é preciso a ISO original"
+                i += root[i]
+    found = [n.decode("ascii", "replace") for n in names if n[4:5] == b"_"]
+    return f"não é Persona 3 FES americano (SLUS_216.21); achei {', '.join(found) or 'outro disco'}"
 
 
 def main() -> None:
     if len(sys.argv) != 3:
         raise SystemExit(__doc__)
     image, folder = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+    if wrong := why_not(image):
+        raise SystemExit(f"{image}: {wrong}")
     size = image.stat().st_size
-    if size % 2048:
-        raise SystemExit(f"{image}: not a plain ISO (its size is not a multiple of 2048)")
     folder.mkdir(parents=True, exist_ok=True)
     pieces = (size + PIECE - 1) // PIECE
     if (folder / f"p3fes.iso.{pieces:03}").exists():
-        raise SystemExit(f"{folder}: holds pieces of another image; remove them first")
+        raise SystemExit(f"{folder}: já tem pedaços de outra imagem; apague os p3fes.iso.* dali")
     with image.open("rb") as src:
         for k in range(pieces):
             left = min(PIECE, size - k * PIECE)
@@ -29,10 +62,10 @@ def main() -> None:
                 while left:
                     data = src.read(min(CHUNK, left))
                     if not data:
-                        raise SystemExit(f"{image}: ended early")
+                        raise SystemExit(f"{image}: acabou antes da hora")
                     dst.write(data)
                     left -= len(data)
-            print(f"p3fes.iso.{k:03}")
+            print(f"p3fes.iso.{k:03} ({k + 1} de {pieces})", flush=True)
 
 
 if __name__ == "__main__":

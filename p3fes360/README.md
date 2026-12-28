@@ -10,7 +10,23 @@ Aqui só há código nosso. O decomp não declara licença para o próprio códi
 `prepare.py` adapta os arquivos necessários a partir do **seu** checkout, na pasta de build. O jogo também vem da sua
 própria cópia (SLUS_216.21, USA).
 
-## Compilar e testar (Linux ou WSL)
+## Jeito fácil (Windows 10 ou 11)
+
+1. Baixe o repositório inteiro (não só esta pasta).
+2. Arraste a sua ISO em cima do `p3fes360.bat`. Serve `.iso` ou `.chd` da versão americana, SLUS-21621.
+3. O resultado sai em `saida_xbox360`: o `p3fes.xex` e o disco em pedaços. Copie a pasta para o console.
+
+O `.bat` instala o WSL com Debian se faltar, confere e corta o disco, baixa o decomp, compila e testa no PC, e compila o
+SDK e o `.xex`. Na primeira vez o SDK leva de 30 a 90 minutos, a menos que o `mhtri360.bat` já o tenha compilado. Se
+parar, rode de novo: ele continua de onde estava. Reserve uns 20 GB livres. No Linux, é `tools/build_all.sh <iso> <pasta>`.
+
+O teste no PC roda o jogo sozinho por 1.800 quadros e deixa na mesma pasta o `diagnostico.txt` e a `tela_pc.png`. Se
+algo falhar, são eles que dizem onde.
+
+O código do jogo não sai da ISO: o decomp já o traz convertido para C++. Da ISO vêm os dados e o programa original, que
+o port carrega na memória.
+
+## Compilar e testar à mão (Linux ou WSL)
 
 ```
 sudo apt install g++-powerpc-linux-gnu qemu-user cmake ninja-build python3
@@ -29,7 +45,7 @@ ninja -C build/x86 game_diff && ninja -C build/ppc game_diff
 tests/game_diff.sh build/x86 build/ppc
 ```
 
-## O `.xex`
+## O `.xex` à mão, e as opções
 
 Precisa do [xsdk](https://github.com/xenosworks/xsdk) (testado no commit `6fc9217`) com a toolchain dele e o
 glslang-xenon: `docs/GETTING_STARTED.md` do xsdk, ou o resumo em [`../docs/XBOX360.md`](../docs/XBOX360.md).
