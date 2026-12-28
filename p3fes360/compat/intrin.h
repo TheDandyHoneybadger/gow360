@@ -6,7 +6,7 @@
 #define P3FES360_DECLSPEC_noinline __attribute__((noinline))
 #define P3FES360_DECLSPEC_noreturn __attribute__((noreturn))
 #define _ReturnAddress() __builtin_return_address(0)
-#if defined(__powerpc__)
+#if defined(_ARCH_PPC)
 // Only the zone profiler reads these. No CPUID: it then falls back to steady_clock.
 inline std::uint64_t __rdtsc() {
     std::uint32_t hi, lo, again;

@@ -3,8 +3,8 @@
 Camada big-endian para rodar no Xenon o código do
 [P3FES-Decompilation](https://github.com/C-GBL/P3FES-Decompilation) (testado no commit `78bb577`).
 
-**Ainda não é jogável:** não gera `.xex`. Hoje o programa inteiro (jogo, kernel, IOP, GS por software, VU1 e IPU) linka
-em PowerPC big-endian e passa nos testes. O boot com a sua cópia do jogo ainda não foi testado.
+**Ainda não é jogável.** O `p3fes.xex` compila (29 MB: jogo, kernel, IOP, GS por software, VU1, IPU, vídeo, som e
+controle), mas nunca rodou num console nem no Xenia, e o boot com uma cópia do jogo ainda não foi testado.
 
 Aqui só há código nosso. O decomp não declara licença para o próprio código, então nada dele é copiado: o
 `prepare.py` adapta os arquivos necessários a partir do **seu** checkout, na pasta de build. O jogo também vem da sua
@@ -29,21 +29,54 @@ ninja -C build/x86 game_diff && ninja -C build/ppc game_diff
 tests/game_diff.sh build/x86 build/ppc
 ```
 
-## Boot com a sua cópia
+## O `.xex`
 
-O `p3boot` roda o jogo sem vídeo, som nem controle. Precisa da sua ISO e do `SLUS_216.21`, que está na raiz dela.
+Precisa do [xsdk](https://github.com/xenosworks/xsdk) (testado no commit `6fc9217`) com a toolchain dele e o
+glslang-xenon: `docs/GETTING_STARTED.md` do xsdk, ou o resumo em [`../docs/XBOX360.md`](../docs/XBOX360.md).
 
 ```
-7z e jogo.iso SLUS_216.21
+cmake -G Ninja -B build/xex -DP3FES_DECOMP=$HOME/p3fes -DCMAKE_TOOLCHAIN_FILE=$HOME/xsdk/cmake/xsdk.cmake -DXSDK_TOOLCHAIN=$HOME/xsdk-gcc
+ninja -C build/xex p3fes
+python3 tools/split_iso.py jogo.iso pasta
+```
+
+Num console RGH/JTAG, ponha `p3fes.xex` e os pedaços `p3fes.iso.000`, `.001`... na mesma pasta (o disco do console não
+aceita arquivos acima de 4 GB). O `.xex` contém o código do jogo: não o publique.
+
+O cartão de memória é `p3fes.ps2`, criado sozinho. O log é `p3fes.log`; a cada 5 segundos ele diz a velocidade.
+Back+Start+LB+RB por 2 segundos sai do jogo. Um `p3fes.txt` opcional, com uma opção por linha, muda o resto:
+
+| Opção | Efeito |
+|---|---|
+| `disc=ARQ`, `card=ARQ` | outros nomes para o disco e o cartão |
+| `threads=0`, `1` ou `2` | threads do vídeo por software (padrão 2) |
+| `wide` | estica a imagem 4:3 na tela toda |
+| `mute` | sem som |
+| `unpaced` | sem limite de velocidade, para medir |
+| `vblanks=N` | sai depois de N quadros |
+| `smoke` | roda sem disco até o programa sentir falta dos dados; confere só a base |
+| `fibers=0` ou `1` | como trocar entre as threads do jogo (escolhido sozinho) |
+
+No Xenia o resultado do jogo não vale como teste: ele pula, sem avisar, duas instruções (`rldic` e `mcrf`) que o
+compilador usa em 186 lugares deste programa. O build lista quais.
+
+`ctest --test-dir build/xex` roda os testes compilados para o console no qemu (`sudo apt install qemu-system-ppc`), sobre
+um kernel substituto (`tests/xenon`): arquivos em memória, threads que se revezam, sem vídeo nem som.
+
+## Boot com a sua cópia, no PC
+
+O `p3boot` roda o jogo sem vídeo, som nem controle. Só precisa da sua ISO.
+
+```
 ninja -C build/x86 p3boot && ninja -C build/ppc p3boot
-build/x86/p3boot --elf SLUS_216.21 --disc jogo.iso --vblanks 600 --out x86 --trace x86.txt
-qemu-ppc build/ppc/p3boot --elf SLUS_216.21 --disc jogo.iso --vblanks 600 --out ppc --trace ppc.txt
+build/x86/p3boot --disc jogo.iso --vblanks 600 --out x86 --trace x86.txt
+qemu-ppc build/ppc/p3boot --disc jogo.iso --vblanks 600 --out ppc --trace ppc.txt
 cmp x86.txt ppc.txt
 ```
 
 `x86/frame.png` e `ppc/frame.png` são a imagem na tela ao parar. Os `.txt` têm uma linha por quadro com o hash da RAM e
 da memória de vídeo; a primeira linha diferente é onde o PowerPC se separou do x86. Não publique as pastas geradas: elas
-contêm dados do jogo. Com `--smoke` no lugar de `--elf` e `--disc`, só confere se os dois param no mesmo ponto sem o jogo.
+contêm dados do jogo. Com `--smoke` no lugar de `--disc`, só confere se os dois param no mesmo ponto sem o jogo.
 
 ## Como funciona
 
@@ -56,28 +89,30 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
   sempre little-endian. O DMA converte na entrada e na saída.
 - `compat/`: fibers do kernel sobre o `runtime/rt_fiber.c` do gow360, arquivos sem Windows.
 - Despacho: todas as funções do jogo já são C++ no decomp, então o `prepare.py` o gera das listas de endereços, sem o ELF.
-- `host/`: o `p3boot` e o `game_diff`.
+- `host/`: a máquina montada (`machine.cpp`), o `p3boot` e o `game_diff`; em `host/xenon`, o programa do console.
+- `compat/xenon_tls.cpp`: na toolchain do console, a memória `thread_local` era liberada antes de seus destrutores
+  rodarem, o que quebrava o fim das threads do vídeo. O arquivo acerta a ordem.
+- No console: jogo na thread de hardware 0, VU1 na 2, imagem na 3, GS na 4 e som na 5.
 
 ## Resultados
 
 | Medida | Resultado |
 |---|---|
-| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 12 de 12 executáveis, no x86 e no PowerPC (qemu) |
+| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 14 de 14 executáveis, no x86, no PowerPC Linux (qemu) e com o compilador do console (qemu, kernel substituto) |
 | Cada função do jogo com estado aleatório, x86 contra PowerPC | 929.472 execuções idênticas (64 sementes) |
-| Alcance dessa comparação | 12.272 de 14.523 entradas foram até o fim ao menos uma vez; as outras param antes nos dois |
-| `p3boot --smoke` | os dois param no mesmo ciclo, com a mesma RAM |
+| O mesmo, x86 contra o código do console | 14.523 execuções idênticas (1 semente) |
+| Alcance da comparação com 64 sementes | 12.272 de 14.523 entradas foram até o fim ao menos uma vez; as outras param antes nos dois |
+| `p3boot --smoke` | os três param no mesmo ciclo, com a mesma RAM e memória de vídeo; no x86 e no console, com 0 e com 2 threads |
 
 Os testes que montam dados com `memcpy` rodam em cópias adaptadas, porque supõem um PC little-endian. Casos que precisam
 dos arquivos do jogo se pulam sozinhos. Ficam de fora: as camadas `--native` do decomp, os mods e os estados salvos.
 
-Nada foi medido em velocidade, nem rodou no console ou no Xenia.
+Não testado: vídeo, som, controle, disco e threads num console de verdade; o jogo em si; a velocidade.
 
 ## O que falta, em ordem
 
-1. **Boot com o jogo:** rodar o `p3boot` acima e corrigir o que aparecer.
-2. **Memória e tamanho:** o executável passa de 30 MB de código e o jogo usa 32 MB de RAM, nos 512 MB do console.
-3. **xsdk:** `.xex`, controle, áudio e disco, a partir do host do gow360.
-4. **Vídeo no Xenos:** o renderer do decomp usa D3D11 com rasterizer-ordered views, que o Xenos não tem. É preciso um
-   renderer novo; o do gow360 serve de base, mas o GS do PS2 não é a GE do PSP.
-5. **Velocidade:** o maior risco. O próprio decomp diz que o código do jogo na thread do EE é o gargalo no PC, e um
-   núcleo do Xenon é bem mais lento.
+1. **Boot com o jogo:** rodar o `p3boot` ou o `.xex` com a sua cópia e corrigir o que aparecer.
+2. **Velocidade:** o maior risco. O próprio decomp diz que o código do jogo na thread do EE é o gargalo no PC, e um
+   núcleo do Xenon é bem mais lento. O `p3fes.log` dá a primeira medida.
+3. **Vídeo no Xenos:** hoje o GS é todo por software. O renderer do decomp usa D3D11 com rasterizer-ordered views, que o
+   Xenos não tem. É preciso um renderer novo; o do gow360 serve de base, mas o GS do PS2 não é a GE do PSP.

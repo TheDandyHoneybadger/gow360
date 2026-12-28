@@ -1,0 +1,175 @@
+#include "machine.h"
+
+#include "elf_image.h"
+#include "iso9660.h"
+#include "p3fes/hle/memcard/iop_slot.h"
+#include "p3fes/hle/memcard/source.h"
+#include "p3fes/rt/rt_adapter.h"
+#include "p3fes/rt_hooks.h"
+#include "p3fes_recomp_rt.h"
+
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <vector>
+
+namespace p3fes360 {
+
+namespace {
+
+constexpr const char* kProgram = "SLUS_216.21;1";
+constexpr u32 kMaxProgramBytes = 32u << 20;
+
+u32 le(const std::byte* p, int bytes) {
+    u32 v = 0;
+    for (int i = bytes; i-- > 0;) v = v << 8 | static_cast<u32>(p[i]);
+    return v;
+}
+
+std::string message(const formats::Error& e) {
+    return std::string(formats::error_name(e.code)) + " " + std::string(e.detail);
+}
+
+} // namespace
+
+std::function<void(std::string_view)> Machine::log(const char* who) {
+    return [this, who](std::string_view s) {
+        if (opt_.log) opt_.log("[" + std::string(who) + "] " + std::string(s));
+    };
+}
+
+std::string Machine::load_program() {
+    std::vector<std::byte> file;
+    if (!opt_.elf.empty()) {
+        std::FILE* f = std::fopen(opt_.elf.c_str(), "rb");
+        if (!f) return "cannot open " + opt_.elf;
+        std::vector<std::byte> chunk(1u << 16);
+        for (std::size_t n; (n = std::fread(chunk.data(), 1, chunk.size(), f)) > 0;) file.insert(file.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(n));
+        std::fclose(f);
+    } else {
+        auto vol = hle::iso9660::read_volume(*disc_);
+        if (!vol) return "disc: " + message(vol.error());
+        auto rec = hle::iso9660::find(*disc_, vol.value(), kProgram);
+        if (!rec) return "disc: " + message(rec.error());
+        if (!rec.value()) return std::string("disc: no ") + kProgram;
+        auto bytes = hle::iso9660::read_file(*disc_, *rec.value(), kMaxProgramBytes);
+        if (!bytes) return "disc: " + message(bytes.error());
+        file = std::move(bytes).value();
+    }
+    char sha[65];
+    recomp::sha256_hex(reinterpret_cast<const std::uint8_t*>(file.data()), file.size(), sha);
+    if (std::strcmp(sha, recomp::kSlusSha256) != 0) return std::string("the program is not the USA disc's SLUS_216.21 (sha256 ") + sha + ")";
+
+    // That digest leaves one file, so its headers hold.
+    const std::byte* p = file.data();
+    entry_ = le(p + 24, 4);
+    const u32 table = le(p + 28, 4), step = le(p + 42, 2), count = le(p + 44, 2);
+    for (u32 i = 0; i < count; ++i) {
+        const std::byte* h = p + table + i * step;
+        if (le(h, 4) != 1) continue;  // PT_LOAD
+        const u32 at = le(h + 4, 4), va = le(h + 8, 4), in_file = le(h + 16, 4), in_ram = le(h + 20, 4);
+        if (!in_ram) continue;
+        u8* dst = mem_->ram_ptr(va, in_ram);
+        if (!dst || in_file > in_ram || at > file.size() || in_file > file.size() - at) return "a segment of the program does not fit";
+        std::memset(dst, 0, in_ram);
+        std::memcpy(dst, p + at, in_file);
+    }
+    return {};
+}
+
+std::string Machine::init(MachineOptions o) {
+    opt_ = std::move(o);
+    if (!opt_.smoke) {
+        // A whole image or the first piece of one; folders go through the decomp's own way in.
+        std::error_code ec;
+        const bool folder = std::filesystem::is_directory(opt_.disc, ec);
+        if (folder) {
+            auto d = hle::open_user_disc(opt_.disc);
+            if (!d) return opt_.disc + ": " + message(d.error());
+            disc_ = std::move(d).value();
+        } else {
+            auto d = hle::IsoFileSource::open(opt_.disc);
+            if (!d) return opt_.disc + ": " + message(d.error());
+            disc_ = std::move(d).value();
+        }
+    }
+    mem_ = std::make_unique<EEMemory>();
+    ctx_ = std::make_unique<EEContext>();
+    ctx_->memory = mem_.get();
+    if (!opt_.smoke)
+        if (std::string why = load_program(); !why.empty()) return why;
+
+    hle::KernelOptions ko;
+    ko.fatal_sink = [this](const hle::FatalInfo& i) {
+        char where[96];
+        std::snprintf(where, sizeof where, " (pc %08x, ra %08x, thread %d)", static_cast<unsigned>(i.pc),
+                      static_cast<unsigned>(ctx_->gpr[31].u64[0]), static_cast<int>(i.thread));
+        fatal_ = i.message + where;
+    };
+    ko.log_sink = log("kernel");
+    kernel_ = std::make_unique<hle::Kernel>(*mem_, *ctx_, std::move(ko));
+    auto trap = [this](const std::string& what) { kernel_->hooks().fatal(*ctx_, ctx_->pc, what.c_str()); };
+
+    gs_ = std::make_unique<gs::GsSystem>();
+    gs_->attach(kernel_->bus());
+    // A texture upload the VIF1 stream has just unmasked runs at once, before the draw that follows it.
+    gs_->set_path3_ready_callback([this] { kernel_->retry_dma_now(2); });
+    gs_->set_trap_handler([trap](const gs::VifTrap& t) { trap(std::string("VIF1/GS: ") + gs::to_string(t.kind)); });
+    kernel_->set_vu_control_handler([this](u32 reg, u32 v) {
+        if (reg == 28 && (v & 0x200u)) gs_->vu1_reset();
+    });
+
+    ipu_ = std::make_unique<ipu::IpuSystem>();
+    ipu_->attach(kernel_->bus());
+    ipu_->set_trap_handler([trap](const ipu::IpuTrap& t) { trap("IPU: " + t.message); });
+    kernel_->add_device_service([this] { return ipu_->service(); });
+
+    hle::sif::IopConfig ic;
+    ic.log = log("iop");
+    if (!opt_.memcard.empty()) {
+        hle::memcard::OpenResult card = hle::memcard::open_or_create(opt_.memcard);
+        if (card.ok) {
+            auto slot = std::make_shared<hle::memcard::IopSlotConfig>();
+            slot->slot1 = card.card;
+            ic.memcard = slot;
+            log("card")(card.description);
+        } else {
+            log("card")(card.error + ": the game runs without a memory card");
+        }
+    }
+    sif_ = std::make_unique<hle::sif::SifHle>(*mem_, kernel_->bus(), ic, disc_.get());
+    if (opt_.audio) sif_->iop().set_audio_output(opt_.audio);
+    sif_->attach();
+    hle::sif::install_sif_syscalls(*kernel_, *sif_);
+    kernel_->add_device_service([this] {
+        sif_->service();
+        return sif_->next_event_cycles();
+    });
+    kernel_->add_device_service([this] {
+        if (const u64 now = kernel_->bus().time().vblanks; now != vblanks_) {
+            vblanks_ = now;
+            if (opt_.on_vblank) opt_.on_vblank();
+        }
+        return ~0ull;
+    });
+    if (opt_.gs_threads) {
+        gs::GsPipelineOptions po;
+        po.threads = opt_.gs_threads;
+        po.max_batches = 64;
+        gs_->start_pipeline(po);
+    }
+    return {};
+}
+
+hle::RunResult Machine::run() {
+    set_hooks(&kernel_->hooks());
+    rt::bind_context(ctx_.get());
+    kernel_->start(rt::lookup_func(entry_));
+    const hle::RunResult r = kernel_->run_until(nullptr);
+    gs_->stop_pipeline();
+    if (opt_.audio) opt_.audio->flush();
+    set_hooks(nullptr);
+    return r;
+}
+
+} // namespace p3fes360

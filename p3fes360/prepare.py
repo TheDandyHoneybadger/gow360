@@ -92,7 +92,7 @@ def main():
             dst.write_text(text, encoding="utf-8")
 
     guest = "::p3fes::guest_copy("
-    for f in ("p3fes/ee_types.h", "p3fes360/words.h"):
+    for f in ("p3fes/ee_types.h", "p3fes360/words.h", "p3fes360/place.h"):
         save(f, (HERE / "overlay" / f).read_text(encoding="utf-8"))
 
     # EEMemory::read / write: values in guest order.
@@ -175,7 +175,10 @@ def main():
     name = "runtime/gs/gs_pipeline.cpp"  # its queues hold native words; the microprogram goes back to bytes
     t = sub(load(name), r"std::span<const u8>\(p \+ sizeof r, bytes\)",
             f"std::span<const u8>({port}bytes_of(reinterpret_cast<const u32*>(p + sizeof r), bytes / 4u), bytes)", 1, name)
-    save("gs/gs_pipeline.cpp", words + t)
+    # The console keeps a new thread on its creator's hardware thread until it moves.
+    t = sub(t, r"\[this\] \{ (vu|gs)_thread\(\); \}",
+            lambda m: f"[this] {{ {port}place_worker({'2' if m[1] == 'vu' else '4'}); {m[1]}_thread(); }}", 2, name)
+    save("gs/gs_pipeline.cpp", words + "#include \"p3fes360/place.h\"\n" + t)
 
     # VU1 data and micro memory are bytes; the VI register snapshots are not.
     name = "runtime/vu1/vu1_interp.cpp"

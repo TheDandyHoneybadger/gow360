@@ -19,7 +19,7 @@ set(BE ${CMAKE_BINARY_DIR}/be)
 execute_process(COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/prepare.py --decomp ${D} --out ${BE}
                 COMMAND_ERROR_IS_FATAL ANY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  prepare.py overlay/p3fes/ee_types.h overlay/p3fes360/words.h)
+  prepare.py overlay/p3fes/ee_types.h overlay/p3fes360/words.h overlay/p3fes360/place.h)
 
 # The adapted headers first, then the decomp's own. The FPU model works on exact bits, so no contraction to fmadd.
 include_directories(BEFORE ${BE})  # before any directory a target adds itself
@@ -38,6 +38,10 @@ target_link_libraries(p3_core PUBLIC p3_common)
 
 # The EE kernel, on this repository's fibers.
 set(K ${D}/runtime/hle/kernel)
+if(XSDK)
+  target_sources(p3_core PRIVATE compat/xenon_tls.cpp)
+  target_link_options(p3_core INTERFACE -Wl,-u,p3fes360_thread_exit_order)
+endif()
 add_library(p3_kernel STATIC
   ${BE}/kernel/bus_timebase.cpp ${BE}/kernel/intc_timers.cpp ${BE}/kernel/interrupts.cpp ${BE}/kernel/syscalls.cpp ${BE}/kernel/kernel.cpp
   ${BE}/kernel/dmac.cpp ${BE}/kernel/scheduler.cpp ${D}/runtime/native/kernel/native_kernel.cpp
@@ -98,16 +102,35 @@ target_sources(p3_game PRIVATE ${BE}/game/dispatch.cpp)
 
 # The game itself. `p3boot` runs the user's copy without video; `game_diff` prints what every function of the game does
 # to a pseudo-random machine, to compare one host's output with another's.
-add_executable(p3boot EXCLUDE_FROM_ALL host/boot.cpp ${D}/recomp/src/elf_image.cpp)
-target_include_directories(p3boot PRIVATE ${D}/recomp/src)
-target_link_libraries(p3boot PRIVATE p3_game p3_kernel p3_iop p3_gs p3_ipu p3_game p3_core)
+add_library(p3_machine STATIC EXCLUDE_FROM_ALL host/machine.cpp ${D}/recomp/src/elf_image.cpp)
+target_include_directories(p3_machine PUBLIC host ${D}/recomp/src)
+target_link_libraries(p3_machine PUBLIC p3_game p3_kernel p3_iop p3_gs p3_ipu p3_game p3_core)
+add_executable(p3boot EXCLUDE_FROM_ALL host/boot.cpp)
+target_link_libraries(p3boot PRIVATE p3_machine)
 add_executable(game_diff EXCLUDE_FROM_ALL host/game_diff.cpp)
 target_link_libraries(game_diff PRIVATE p3_game p3_core Threads::Threads)
-foreach(t p3boot game_diff)
+set(PROGRAMS p3boot game_diff)
+
+# The console's title, p3fes.xex, with xsdk: -DCMAKE_TOOLCHAIN_FILE=<xsdk>/cmake/xsdk.cmake.
+if(XSDK)
+  add_executable(p3fes EXCLUDE_FROM_ALL host/xenon/xenon_main.cpp host/xenon/screen.cpp host/xenon/sound.cpp)
+  target_include_directories(p3fes PRIVATE host/xenon ../runtime)
+  target_link_libraries(p3fes PRIVATE p3_machine)
+  xsdk_add_shaders(p3fes ${CMAKE_SOURCE_DIR}/../runtime/x360/xenon/blit.vert ${CMAKE_SOURCE_DIR}/../runtime/x360/xenon/blit.frag)
+  xsdk_add_xex(p3fes TITLE_ID 0x50334645 NAME "Persona 3 FES")
+  list(APPEND PROGRAMS p3fes)
+endif()
+foreach(t ${PROGRAMS})
   target_link_options(${t} PRIVATE -Wl,--gc-sections)
 endforeach()
 target_link_libraries(p3_game PUBLIC p3_common)
 
+if(XSDK)  # the console's own code under qemu-system-ppc64, on a stand-in for the console's kernel
+  set(CMAKE_CROSSCOMPILING_EMULATOR ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/xenon/run.py
+      --xsdk ${XSDK_ROOT} --toolchain ${XSDK_TOOLCHAIN} --timeout 1000
+      --file ${D}/tests/ee/vectors/pcsx2_vectors.json --file ${D}/recomp/include/p3fes_recomp_rt.h)
+  add_compile_definitions(DOCTEST_CONFIG_NO_POSIX_SIGNALS)
+endif()
 enable_testing()
 function(p3_test name)
   add_executable(${name} ${ARGN})
@@ -135,6 +158,9 @@ set(TK ${BE}/tests/kernel)
 p3_lib_test(kernel_tests p3_kernel ${TK}/main.cpp ${TK}/test_bus_time.cpp ${TK}/test_interrupts.cpp ${TK}/test_dmac.cpp
   ${TK}/test_scheduler.cpp ${TK}/test_syscalls.cpp ${TK}/test_native_kernel.cpp)
 p3_lib_test(disc_tests p3_disc ${T}/hle/main.cpp ${T}/hle/test_disc_sources.cpp ${T}/hle/test_cdvd_hle.cpp)
+p3_lib_test(host_file_test p3_disc tests/host_file.cpp)
+p3_lib_test(sound_test p3_iop tests/sound.cpp host/xenon/sound.cpp)
+target_include_directories(sound_test PRIVATE host/xenon tests/xsdk_stub)
 p3_lib_test(iop_tests p3_iop ${BE}/tests/sif/main.cpp ${BE}/tests/sif/test_protocol.cpp ${BE}/tests/sif/test_sif_core.cpp
   ${BE}/tests/sif/test_servers.cpp ${BE}/tests/sif/test_cdvdfsv.cpp ${BE}/tests/sif/test_adxi.cpp ${BE}/tests/sif/test_dbcman.cpp)
 p3_lib_test(audio_tests p3_iop ${BE}/tests/audio/main.cpp ${BE}/tests/audio/test_adx_decoder.cpp ${BE}/tests/audio/test_spu2_voice.cpp)

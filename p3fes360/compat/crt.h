@@ -10,7 +10,7 @@ inline int _dupenv_s(char** out, std::size_t* len, const char* name) {
     if (len) *len = v ? std::strlen(v) + 1 : 0;
     return 0;
 }
-#if defined(__powerpc__)
+#if defined(_ARCH_PPC)
 inline void _mm_pause() { __asm__ volatile("or 27,27,27"); }  // yields the hardware thread
 #else
 #include <immintrin.h>

@@ -11,6 +11,7 @@
 #include "p3fes/rt/rt_adapter.h"
 #include "p3fes/rt_hooks.h"
 
+#include <algorithm>
 #include <csetjmp>
 #include <csignal>
 #include <cstdio>
@@ -19,8 +20,10 @@
 #include <memory>
 #include <vector>
 
+#ifndef __XSDK__
 #include <pthread.h>
 #include <sys/mman.h>
+#endif
 
 using namespace p3fes;
 
@@ -66,6 +69,11 @@ u32 plausible(u64 r) {
     }
 }
 
+#ifdef __XSDK__  // no signals and no page protection: the written pages are found by comparing all of RAM
+using sigjmp_buf = jmp_buf;
+#define sigsetjmp(out, mask) setjmp(out)
+#define siglongjmp longjmp
+#endif
 sigjmp_buf g_out;
 char g_why[64];
 [[noreturn]] void leave(const char* why, u32 at) {
@@ -156,6 +164,20 @@ u8 *g_lo, *g_hi;  // the whole pages inside main RAM
 std::vector<u8> g_pristine;
 std::vector<u32> g_dirty;
 
+#ifdef __XSDK__
+void watch_writes() {}
+void protect(u8*, std::size_t) {}
+void find_dirty(std::size_t head) {
+    const std::size_t pages = static_cast<std::size_t>(g_hi - g_lo) / kPage;
+    for (std::size_t p = 0; p < pages; ++p) {
+        const auto* a = reinterpret_cast<const u64*>(g_lo + p * kPage);
+        const auto* b = reinterpret_cast<const u64*>(g_pristine.data() + head + p * kPage);
+        u64 d = 0;
+        for (std::size_t i = 0; i < kPage / 8; i += 4) d |= (a[i] ^ b[i]) | (a[i + 1] ^ b[i + 1]) | (a[i + 2] ^ b[i + 2]) | (a[i + 3] ^ b[i + 3]);
+        if (d) g_dirty.push_back(static_cast<u32>(p));
+    }
+}
+#else
 void on_segv(int, siginfo_t* si, void*) {
     auto* p = static_cast<u8*>(si->si_addr);
     if (p >= g_lo && p < g_hi) {
@@ -167,9 +189,7 @@ void on_segv(int, siginfo_t* si, void*) {
     leave("host-fault", 0);
 }
 
-int g_seeds = 1, g_part = 0, g_parts = 1;
-
-void* run(void*) {
+void watch_writes() {
     stack_t alt{};
     alt.ss_size = 1 << 16;
     alt.ss_sp = std::malloc(alt.ss_size);
@@ -179,7 +199,24 @@ void* run(void*) {
     sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigaction(SIGSEGV, &sa, nullptr);
     sigaction(SIGBUS, &sa, nullptr);
+}
+void protect(u8* p, std::size_t n) { mprotect(p, n, PROT_READ); }
+// The fault handler noted them. A page written with what it held is not one that changed.
+void find_dirty(std::size_t head) {
+    std::sort(g_dirty.begin(), g_dirty.end());
+    std::erase_if(g_dirty, [&](u32 p) {
+        u8* at = g_lo + p * kPage;
+        if (std::memcmp(at, g_pristine.data() + head + p * kPage, kPage) != 0) return false;
+        protect(at, kPage);
+        return true;
+    });
+}
+#endif
 
+int g_seeds = 1, g_part = 0, g_parts = 1;
+
+void* run(void*) {
+    watch_writes();
     static EEMemory mem;
     static EEContext ctx;
     static Machine m;
@@ -195,7 +232,7 @@ void* run(void*) {
     g_hi = g_ram + (kRam - (base + kRam) % kPage);
     const std::size_t head = static_cast<std::size_t>(g_lo - g_ram), tail = static_cast<std::size_t>(g_ram + kRam - g_hi);
     if (head || tail) std::fprintf(stderr, "note: %zu + %zu bytes at the ends of RAM are not compared\n", head, tail);
-    mprotect(g_lo, static_cast<std::size_t>(g_hi - g_lo), PROT_READ);
+    protect(g_lo, static_cast<std::size_t>(g_hi - g_lo));
     set_hooks(&m);
     p3fes360::g_not_a_function = no_function;
     rt::bind_context(&ctx);
@@ -227,6 +264,7 @@ void* run(void*) {
             std::strcpy(g_why, "return");
             if (sigsetjmp(g_out, 1) == 0) fn.fn(ctx);
 
+            find_dirty(head);
             Hash regs, ram;
             for (const u128& q : ctx.gpr) regs.add(q.u64[0]), regs.add(q.u64[1]);
             regs.add(ctx.hi.u64[0]), regs.add(ctx.hi.u64[1]), regs.add(ctx.lo.u64[0]), regs.add(ctx.lo.u64[1]);
@@ -239,7 +277,7 @@ void* run(void*) {
                 u8* p = g_lo + page * kPage;
                 ram.add(page), ram.bytes(p, kPage);
                 std::memcpy(p, g_pristine.data() + head + page * kPage, kPage);
-                mprotect(p, kPage, PROT_READ);
+                protect(p, kPage);
             }
             std::memcpy(g_ram, g_pristine.data(), head);
             std::memcpy(g_hi, g_pristine.data() + kRam - tail, tail);
@@ -258,10 +296,14 @@ void* run(void*) {
 int main(int argc, char** argv) {
     if (argc > 1) g_seeds = std::atoi(argv[1]);
     if (argc > 3) g_part = std::atoi(argv[2]), g_parts = std::atoi(argv[3]);
+#ifdef __XSDK__
+    run(nullptr);  // on the 256 MB the stand-in kernel gives the first thread (tests/xenon)
+#else
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, std::size_t{256} << 20);  // the game recurses on random data
     pthread_t t;
     if (pthread_create(&t, &attr, run, nullptr) != 0) return std::perror("pthread_create"), 1;
     pthread_join(t, nullptr);
+#endif
 }

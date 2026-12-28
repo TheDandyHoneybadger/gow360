@@ -1,0 +1,65 @@
+// The whole console the game sees, put together from the user's own copy: what the headless host (boot.cpp) and the
+// Xbox 360 host (xenon_main.cpp) share.
+#pragma once
+
+#include "p3fes/audio/audio_sink.h"
+#include "p3fes/ee_context.h"
+#include "p3fes/ee_memory.h"
+#include "p3fes/gs/gs_system.h"
+#include "p3fes/hle/disc_source.h"
+#include "p3fes/hle/kernel.h"
+#include "p3fes/hle/sif/sif.h"
+#include "p3fes/ipu/ipu_system.h"
+
+#include <functional>
+#include <memory>
+#include <string>
+
+namespace p3fes360 {
+
+using namespace p3fes;
+
+struct MachineOptions {
+    std::string disc;     // the image, whole or in pieces (host_file.cpp), or a folder with the disc's files
+    std::string elf;      // SLUS_216.21; empty: the disc's
+    std::string memcard;  // 8 MB image of the card in slot 1, made when missing; empty: no card
+    bool smoke = false;   // neither: the program starts on empty RAM
+    unsigned gs_threads = 0;  // GsPipelineOptions::threads
+    audio::AudioSink* audio = nullptr;
+    std::function<void(const std::string&)> log;  // may be empty
+    // Every vertical blank, on the machine's thread and between two of its instructions.
+    std::function<void()> on_vblank;
+};
+
+class Machine {
+public:
+    // Gives an empty string, or why the game cannot start.
+    std::string init(MachineOptions o);
+    // Until request_stop from on_vblank, the end of the program or an error, told by fatal().
+    hle::RunResult run();
+    const std::string& fatal() const { return fatal_; }
+
+    EEMemory& mem() { return *mem_; }
+    EEContext& ctx() { return *ctx_; }
+    gs::GsSystem& gs() { return *gs_; }
+    hle::Kernel& kernel() { return *kernel_; }
+    hle::sif::SifHle& sif() { return *sif_; }
+
+private:
+    std::string load_program();
+    std::function<void(std::string_view)> log(const char* who);
+
+    MachineOptions opt_;
+    std::string fatal_;
+    u32 entry_ = 0x00100008u;
+    u64 vblanks_ = 0;
+    std::unique_ptr<EEMemory> mem_;
+    std::unique_ptr<EEContext> ctx_;
+    std::unique_ptr<hle::Kernel> kernel_;
+    std::unique_ptr<gs::GsSystem> gs_;
+    std::unique_ptr<ipu::IpuSystem> ipu_;
+    std::unique_ptr<hle::DiscSource> disc_;
+    std::unique_ptr<hle::sif::SifHle> sif_;
+};
+
+} // namespace p3fes360
