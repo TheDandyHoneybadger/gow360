@@ -10,11 +10,13 @@
 #include "p3fes/rt_hooks.h"
 #include "p3fes_recomp_rt.h"
 #include "p3fes360/draws.h"
+#include "p3fes360/place.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <thread>
 #include <vector>
 
 namespace p3fes360 {
@@ -159,6 +161,7 @@ std::string Machine::init(MachineOptions o) {
         }
         return ~0ull;
     });
+    native::movies::movie_helpers(static_cast<unsigned>(opt_.movies_on.size()), opt_.movies_on.data());
     raster_helpers(static_cast<unsigned>(opt_.raster_on.size()), opt_.raster_on.data());
     if (opt_.gs_threads) {
         gs::GsPipelineOptions po;
@@ -201,6 +204,27 @@ std::string Machine::where_time_went() {
     return out;
 }
 
+std::string Machine::busiest() {
+    std::vector<std::pair<u32, u32>> top;
+    u32 looks;
+    {
+        const std::lock_guard lock(watch_m_);
+        for (const auto& [at, n] : seen_) top.emplace_back(n, at);
+        looks = looks_;
+        seen_.clear();
+        looks_ = 0;
+    }
+    std::string out;
+    std::sort(top.rbegin(), top.rend());
+    if (top.size() > 12) top.resize(12);
+    for (const auto& [n, at] : top) {
+        char s[32];
+        std::snprintf(s, sizeof s, "%s%08x %u%%", out.empty() ? "" : ", ", static_cast<unsigned>(at), static_cast<unsigned>((n * 100 + looks / 2) / looks));
+        out += s;
+    }
+    return out;
+}
+
 hle::RunResult Machine::run() {
     // Where the time goes: the decomp's zones, on the processor's own counter, which costs far less than the clock.
     for (prof::State* s : {&prof::g_prof, &prof::g_prof_threads[0], &prof::g_prof_threads[1]}) {
@@ -210,9 +234,33 @@ hle::RunResult Machine::run() {
     set_hooks(&kernel_->hooks());
     rt::bind_context(ctx_.get());
     kernel_->start(rt::lookup_func(entry_));
+    std::thread watch;
+    if (opt_.watch_on >= 0) {
+        watching_ = true;
+        watch = std::thread([this] {
+            place_worker(static_cast<unsigned>(opt_.watch_on));
+            std::unique_lock lock(watch_m_);
+            while (watching_) {
+                watch_cv_.wait_for(lock, std::chrono::milliseconds(2));
+                // Read while the game writes them: now and then a look is wrong.
+                const u8 zone = static_cast<const volatile u8&>(prof::g_prof.cur);
+                const u32 at = static_cast<u32>(static_cast<const volatile u64&>(ctx_->gpr[31].u64[0]));
+                if (zone == static_cast<u8>(prof::Zone::Ee)) ++seen_[at], ++looks_;
+            }
+        });
+    }
     const hle::RunResult r = kernel_->run_until(nullptr);
+    if (watch.joinable()) {
+        {
+            const std::lock_guard lock(watch_m_);
+            watching_ = false;
+        }
+        watch_cv_.notify_one();
+        watch.join();
+    }
     gs_->stop_pipeline();
     raster_helpers(0);
+    native::movies::movie_helpers(0);
     if (opt_.audio) opt_.audio->flush();
     set_hooks(nullptr);
     return r;

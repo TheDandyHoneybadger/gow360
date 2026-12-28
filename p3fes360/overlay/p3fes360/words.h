@@ -6,6 +6,7 @@
 #pragma once
 
 #include "p3fes/ee_types.h"
+#include "vec.h"
 
 #include <span>
 #include <vector>
@@ -15,14 +16,32 @@ namespace p3fes360 {
 using p3fes::kBigEndianHost;
 using p3fes::u128;
 
+// `n` bytes from one place to another, the bytes of each `Unit` of them turned round, or its 32-bit halves changed over.
+template <unsigned Unit, bool Halves = false>
+inline void turned_copy(void* to, const void* from, std::size_t n) {
+    using namespace vec;
+    auto* d = static_cast<std::uint8_t*>(to);
+    const auto* s = static_cast<const std::uint8_t*>(from);
+    const auto turn = [](U16 v) {
+        if constexpr (Halves) return (U16)__builtin_shufflevector((U4)v, (U4)v, 1, 0, 3, 2);
+        else if constexpr (Unit == 8) return __builtin_shufflevector(v, v, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
+        else return __builtin_shufflevector(v, v, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    };
+    for (; n >= 64; d += 64, s += 64, n -= 64) {
+        const U16 a = turn(load16(s)), b = turn(load16(s + 16)), c = turn(load16(s + 32)), e = turn(load16(s + 48));
+        store16(d, a), store16(d + 16, b), store16(d + 32, c), store16(d + 48, e);
+    }
+    for (; n >= 16; d += 16, s += 16, n -= 16) store16(d, turn(load16(s)));
+    for (std::size_t i = 0; i < n; ++i) d[i] = s[Halves ? i ^ 4u : i ^ (Unit - 1u)];
+}
+
 // Quadwords as the stream of words VIF1 reads.
 inline const std::uint32_t* words_of(std::span<const u128> q) {
     if constexpr (!kBigEndianHost) return reinterpret_cast<const std::uint32_t*>(q.data());
     static thread_local std::vector<u128> buf;  // u128 for its alignment
     if (buf.size() < q.size()) buf.resize(q.size());
     auto* w = reinterpret_cast<std::uint32_t*>(buf.data());
-    for (std::size_t i = 0; i < q.size(); ++i)
-        for (unsigned k = 0; k < 4; ++k) w[i * 4 + k] = q[i].u32[k];
+    turned_copy<8, true>(w, q.data(), q.size() * 16);
     return w;
 }
 
@@ -31,8 +50,7 @@ inline const u128* qwords_of(const std::uint32_t* w, std::size_t n) {
     if constexpr (!kBigEndianHost) return reinterpret_cast<const u128*>(w);
     static thread_local std::vector<u128> buf;
     if (buf.size() < n) buf.resize(n);
-    for (std::size_t i = 0; i < n; ++i)
-        for (unsigned k = 0; k < 4; ++k) buf[i].u32[k] = w[i * 4 + k];
+    turned_copy<8, true>(buf.data(), w, n * 16);
     return buf.data();
 }
 
@@ -53,7 +71,9 @@ inline const std::uint8_t* bytes_of(const T* v, std::size_t n) {
     if constexpr (!kBigEndianHost) return reinterpret_cast<const std::uint8_t*>(v);
     static thread_local std::vector<std::uint8_t> buf;
     if (buf.size() < n * sizeof(T)) buf.resize(n * sizeof(T));
-    p3fes::guest_copy(buf.data(), v, n * sizeof(T));
+    if constexpr (sizeof(T) == 4) turned_copy<4>(buf.data(), v, n * 4);
+    else if constexpr (sizeof(T) == 16) turned_copy<8>(buf.data(), v, n * 16);
+    else p3fes::guest_copy(buf.data(), v, n * sizeof(T));
     return buf.data();
 }
 
@@ -66,9 +86,9 @@ public:
         if constexpr (!kBigEndianHost) return run(ram);
         if (buf_.size() < n) buf_.resize(n);
         auto* bytes = reinterpret_cast<std::uint8_t*>(ram);
-        p3fes::guest_copy(buf_.data(), bytes, n * 16);
+        turned_copy<8>(buf_.data(), bytes, n * 16);
         const std::size_t done = run(buf_.data());
-        if (to_ram) p3fes::guest_copy(bytes, buf_.data(), (done < n ? done : n) * 16);
+        if (to_ram) turned_copy<8>(bytes, buf_.data(), (done < n ? done : n) * 16);
         return done;
     }
 

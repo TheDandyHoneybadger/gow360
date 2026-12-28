@@ -13,9 +13,12 @@
 #include "p3fes/ipu/ipu_system.h"
 #include "p3fes/prof.h"
 
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace p3fes360 {
@@ -29,6 +32,8 @@ struct MachineOptions {
     bool smoke = false;   // neither: the program starts on empty RAM
     unsigned gs_threads = 0;  // GsPipelineOptions::threads
     std::vector<unsigned> raster_on;  // a thread that helps the GS draw for each: the console's hardware thread it runs on
+    std::vector<unsigned> movies_on;  // the same for those that help to decode a movie
+    int watch_on = -1;                // where a thread runs that looks at what the game does, for the log; -1: none
     audio::AudioSink* audio = nullptr;
     std::function<void(const std::string&)> log;  // may be empty
     // Every vertical blank, on the machine's thread and between two of its instructions.
@@ -44,6 +49,8 @@ public:
     const std::string& fatal() const { return fatal_; }
     // What each thread did since the last call, from the most to the least, in percent of its time.
     std::string where_time_went();
+    // The functions of the game running most since then, by the address each was called from. Needs watch_on.
+    std::string busiest();
 
     EEMemory& mem() { return *mem_; }
     EEContext& ctx() { return *ctx_; }
@@ -61,6 +68,11 @@ private:
     u64 vblanks_ = 0;
     u64 ticks_[3][prof::kZones] = {};
     std::uint64_t vu1_runs_[3] = {};  // aot_stats() as last reported
+    std::mutex watch_m_;
+    std::condition_variable watch_cv_;
+    std::unordered_map<u32, u32> seen_;  // how often the watching thread found each return address
+    u32 looks_ = 0;
+    bool watching_ = false;
     std::unique_ptr<EEMemory> mem_;
     std::unique_ptr<EEContext> ctx_;
     std::unique_ptr<hle::Kernel> kernel_;

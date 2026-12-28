@@ -272,7 +272,7 @@ void* run(void*) {
             for (u32 v : ctx.fpr) regs.add(v);
             for (const auto& v : ctx.vu0.vf) for (u32 w : v) regs.add(w);
             for (u32 w : ctx.vu0.acc) regs.add(w);
-            regs.add(ctx.vu0.q), regs.add(ctx.vu0.mac), regs.add(ctx.vu0.status), regs.add(ctx.vu0.clip);
+            regs.add(ctx.vu0.q), regs.add(ctx.vu0.clip);  // not MAC and STATUS: the game never reads them, and compat/vu0.cpp keeps none
             for (u32 page : g_dirty) {
                 u8* p = g_lo + page * kPage;
                 ram.add(page), ram.bytes(p, kPage);

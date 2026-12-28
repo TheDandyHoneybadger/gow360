@@ -40,7 +40,8 @@ target_compile_options(p3_common INTERFACE -fno-strict-aliasing -ffp-contract=of
 
 add_library(p3_core STATIC
   ${D}/runtime/src/ee_memory.cpp ${D}/runtime/rt/rt_hooks.cpp ${D}/runtime/rt/rt_core.cpp
-  ${BE}/rt/rt_mem.cpp ${D}/runtime/rt/rt_mmi.cpp ${D}/runtime/rt/rt_fpu.cpp ${D}/runtime/rt/rt_vu0.cpp
+  ${BE}/rt/rt_mem.cpp ${D}/runtime/rt/rt_mmi.cpp ${D}/runtime/rt/rt_fpu.cpp ${BE}/rt/rt_vu0.cpp
+  compat/vu0.cpp
   compat/pinned_heap.cpp)
 target_link_libraries(p3_core PUBLIC p3_common)
 
@@ -135,13 +136,13 @@ target_link_libraries(p3_kernel PUBLIC Threads::Threads)
 add_library(p3_ipu STATIC ${D}/runtime/ipu/vlc_tables.cpp ${BE}/ipu/mpeg2.cpp ${D}/runtime/ipu/ipu_system.cpp
   ${BE}/ipu/ipu_core.cpp ${BE}/movies/native_movies.cpp ${BE}/movies/mpeg_video.cpp compat/movies.cpp)
 target_include_directories(p3_ipu PUBLIC ${BE}/movies)
-target_link_libraries(p3_ipu PUBLIC p3_core)
+target_link_libraries(p3_ipu PUBLIC p3_core Threads::Threads)
 
 # The game's functions. Unused ones are not dropped here: this target is also the measure of the code's size.
 file(GLOB_RECURSE GAME ${D}/game/src/*.cpp)
 add_library(p3_game STATIC EXCLUDE_FROM_ALL ${GAME})
 target_include_directories(p3_game PRIVATE ${D}/game/include)
-target_compile_options(p3_game PRIVATE -Os -w -ffunction-sections)
+target_compile_options(p3_game PRIVATE -O2 -w -ffunction-sections)
 target_sources(p3_game PRIVATE ${BE}/game/dispatch.cpp)
 
 # The GS on a GPU: what it would draw as batches for a device, and a device in plain C++.
@@ -198,6 +199,7 @@ p3_test(vector_tests ${T}/test_main.cpp ${T}/ee/test_pcsx2_vectors.cpp)
 p3_test(rt_tests ${T}/rt/test_main.cpp ${T}/rt/test_rt_core.cpp ${BE}/tests/test_rt_mem.cpp ${T}/rt/test_rt_hooks.cpp
   ${T}/rt/test_rt_units.cpp ${T}/rt/test_rt_coverage.cpp)
 p3_test(guest_bytes_test tests/guest_bytes.cpp)
+p3_test(vu0_test tests/vu0.cpp)
 
 # Kernel and devices, by the decomp's tests of each. Its cases that need the game's files skip themselves without them.
 macro(p3_lib_test name libs)

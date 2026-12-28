@@ -266,6 +266,7 @@ private:
                     static_cast<unsigned long long>(vblanks), 100.0 * game / secs, 100.0 - static_cast<double>(waited_) / 1e4 / secs, static_cast<double>(drawing_) / 1e4 / secs,
                     screen_.pictures_shown() + presented_.load(std::memory_order_relaxed), screen_.pictures_dropped());
         std::printf("[time] %s\n", m_.where_time_went().c_str());
+        if (const std::string top = m_.busiest(); !top.empty()) std::printf("[ee] called from: %s\n", top.c_str());
         if (renderer_) {
             auto tell = [this] { std::printf("[gpu] %s; %s\n", renderer_->report().c_str(), gpu_->report().c_str()); };
             if (gs::GsPipeline* pipe = m_.gs().pipeline()) pipe->call_on_gs(tell);
@@ -334,6 +335,8 @@ int main() {
     // Beside the GS's own thread (4): the sound's and the screen's, which mostly wait, then the one next to the game's.
     static constexpr unsigned kHelpers[] = {5, 3, 1};
     if (!s.gpu) o.raster_on.assign(kHelpers, kHelpers + s.raster);
+    o.movies_on = {2, 4, 3, 5};  // during a movie VU1 and the GS have next to nothing to do
+    o.watch_on = 5;
     o.log = [](const std::string& line) { std::printf("%s\n", line.c_str()); };
     o.on_vblank = [&] { pacer.tick(); };
     if (!s.mute && sound.open(5)) o.audio = &sound;

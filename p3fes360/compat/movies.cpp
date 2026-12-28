@@ -2,6 +2,7 @@
 // compensation and the sum with the residual. The last three give the decomp's very bytes. Its IDCT is the defining sum in
 // doubles; this one is two passes in floats, which rounds the odd sample to its neighbour (tests/movies.cpp).
 #include "mpeg_video.h"
+#include "pool.h"
 #include "vec.h"
 
 #include <algorithm>
@@ -206,6 +207,72 @@ void MpegDecoder::store_mb(Frame& dst, unsigned mbx, unsigned mby, const u8* py,
     sum_plane<16>(dst.y, w, std::size_t{mby} * 16 * w + mbx * 16, py, raw16);
     sum_plane<8>(dst.cb, w / 2, at, pcb, raw16 ? raw16 + 256 : nullptr);
     sum_plane<8>(dst.cr, w / 2, at, pcr, raw16 ? raw16 + 320 : nullptr);
+}
+
+namespace {
+p3fes360::Pool g_helpers;
+}
+void movie_helpers(unsigned count, const unsigned* hardware) { g_helpers.start(count, hardware); }
+unsigned movie_helpers() { return g_helpers.size(); }
+
+// A picture's slices, several at a time. `e` stands at the first one's start code and ends at the first start code that
+// is no slice's, as when they are decoded in turn. They need nothing of one another, unless one runs on into the next
+// one's macroblocks: then the order counts, and as after any error the caller does the whole picture again in turn
+// (false, with `e` where it was).
+bool MpegDecoder::slices(DirectEngine& e, Frame& dst) {
+    struct Work {
+        DirectEngine from;
+        unsigned row;
+        int last;
+    };
+    std::vector<Work> work;
+    DirectEngine at = e;
+    for (;;) {
+        if (!at.next_code()) return false;
+        const unsigned code = at.peek(32) & 0xFFu;
+        if (code < 0x01 || code > 0xAF) break;
+        at.skip(32);
+        work.push_back({at, code - 1u, 0});
+    }
+    std::atomic<unsigned> next{0};
+    std::atomic<bool> failed{false};
+    std::vector<SliceState> done(g_helpers.size() + 1);
+    g_helpers.share([&](unsigned who) {
+        SliceState s = slice_;
+        s.st = {};
+        for (unsigned i; !failed.load(std::memory_order_relaxed) && (i = next.fetch_add(1, std::memory_order_relaxed)) < work.size();) {
+            if (slice(work[i].from, dst, work[i].row, s) != Status::Shown) failed = true;
+            work[i].last = s.last;
+        }
+        done[who] = s;
+    });
+    if (failed) return false;
+    for (std::size_t i = 1; i < work.size(); ++i)
+        if (work[i - 1].last >= static_cast<int>(work[i].row * mbw_)) return false;
+    for (const SliceState& s : done) st_.add(s.st);
+    e = at;
+    return true;
+}
+
+void MpegDecoder::output(Engine& e, const Frame& f, bool rgb32, u8* out) const {
+    const std::size_t w = std::size_t{mbw_} * 16, cw = w / 2, each = rgb32 ? 1024 : 384;
+    std::atomic<unsigned> next{0};
+    const auto columns = [&](unsigned) {
+        alignas(16) u8 raw8[384];
+        for (unsigned c; (c = next.fetch_add(1, std::memory_order_relaxed)) < mbw_;)
+            for (unsigned r = 0; r < mbh_; ++r) {
+                for (unsigned y = 0; y < 16; ++y) store16(raw8 + y * 16, load16(f.y.data() + (r * 16 + y) * w + c * 16));
+                for (unsigned y = 0; y < 8; ++y) {
+                    store8(raw8 + 256 + y * 8, load8(f.cb.data() + (r * 8 + y) * cw + c * 8));
+                    store8(raw8 + 320 + y * 8, load8(f.cr.data() + (r * 8 + y) * cw + c * 8));
+                }
+                u8* to = out + (std::size_t{c} * mbh_ + r) * each;
+                if (rgb32) e.csc(raw8, 1, to);
+                else std::memcpy(to, raw8, 384);
+            }
+    };
+    if (e.direct()) g_helpers.share(columns);
+    else columns(0);
 }
 
 } // namespace p3fes::native::movies

@@ -283,6 +283,20 @@ def main():
     name = "runtime/rt/rt_mem.cpp"
     save("rt/rt_mem.cpp", sub(load(name), r"std::memcpy\(", guest, 2, name))
 
+    # An address in main RAM, naturally aligned, is one test.
+    name = "runtime/include/p3fes/ee_memory.h"
+    t = (out / "p3fes/ee_memory.h").read_text(encoding="utf-8")
+    save("p3fes/ee_memory.h", sub(t, r"(    u8\* fast_ptr\(u32 vaddr, u32 len\) noexcept \{\n)", r"""\1        if (__builtin_expect(!(vaddr & (~(kMainRamSize - 1u) | (len - 1u))), 1)) {
+            u8* p = main_ram_.get() + vaddr;
+            if (!p) __builtin_unreachable();
+            return p;
+        }
+""", 1, name))
+    # VU0's arithmetic is in compat/vu0.cpp.
+    name = "runtime/rt/rt_vu0.cpp"
+    t = sub(load(name), r"\nP3FES_RT_V(?:3|3BC|2ACC|2ACCBC)\(v(?:add|sub|mul|madd|msub)a?(?:_bc)?, \w+\)", "", 18, name)
+    save("rt/rt_vu0.cpp", sub(t, r"\nvoid v(?:addi|muli|mulq|opmula|opmsub)\([^\n]*", "", 5, name))
+
     # MMI: the scalar path only, and QFSRV's byte buffer in guest order.
     name = "runtime/include/p3fes/ee/mmi.h"
     t = sub(load(name), r"std::memcpy\(", guest, 3, name)
@@ -378,12 +392,20 @@ def main():
 
     # VU1 data and micro memory are bytes; the VI register snapshots are not.
     name = "runtime/vu1/vu1_interp.cpp"
-    save("vu1/vu1_interp.cpp", sub(load(name), r"std::memcpy\((?!was|s_\.vi_before)", guest, 11, name))
+    t = sub(load(name), r"std::memcpy\((?!was|s_\.vi_before)", guest, 11, name)
+    t = sub(t, r"std::memcmp\((bytes_\.data\(\)[^,]*, src\.data\(\)[^,]*, \w+)\) == 0", port + r"same_bytes(\1)", 2, name)
+    save("vu1/vu1_interp.cpp", '#include "bytes.h"\n' + t)
     name = "runtime/vu1/vu1_profile.cpp"
     save("vu1/vu1_profile.cpp", sub(load(name), r"std::memcpy\(", guest, 2, name))
     name = "runtime/vu1/vu1_aot.cpp"
     t = sub(load(name), r"std::memcpy\(", guest, 2, name)
-    save("vu1/vu1_aot.cpp", sub(t, r"__builtin_cpu_supports\(\"sse4\.1\"\)", "true", 1, name))
+    t = sub(t, r"__builtin_cpu_supports\(\"sse4\.1\"\)", "true", 1, name)
+    # Every change of program looks at all of micro memory: by vectors, and the program found last time goes first.
+    t = sub(t, r"= fnv1a\(out, n\);", f"= {port}sum_of(out, n);", 1, name)
+    t = sub(t, r"\nu64 fnv1a\(.*?\n\}\n", "\n", 1, name)
+    t = sub(t, r"std::memcmp\((v\.outside\.data\(\), out, n|m, p\.image, p\.pairs \* 8u)\) == 0", port + r"same_bytes(\1)", 2, name)
+    t = sub(t, r"std::memcmp\(m, p\.image, 8\) != 0", f"!{port}same_8(m, p.image)", 1, name)
+    save("vu1/vu1_aot.cpp", '#include "bytes.h"\n' + t)
     # The programs compiled ahead of time call compat/vu1/vu1_aot_rt.h, which keeps Q and I in vectors.
     name = "runtime/vu1/aotgen/vu1_aotgen.cpp"
     t = sub(load(name), r'#include "\.\./(vu1_\w+\.h)"', r'#include "\1"', 2, name)
@@ -421,7 +443,7 @@ def main():
     t = sub(load(name), r"\nvoid idct(\([^;]*;)", r"\nvoid idct\1\nvoid idct_fast\1", 1, name)
     save("p3fes/ipu/mpeg2.h", sub(t, r"\nvoid csc(\([^;]*;)", r"\nvoid csc\1\nvoid csc_reference\1", 1, name))
     name = "runtime/native/movies/mpeg_video.cpp"
-    t = sub(load(name), r"\nvoid MpegDecoder::(predict|store_mb)\(", r"\nvoid MpegDecoder::\1_reference(", 2, name)
+    t = sub(load(name), r"\nvoid MpegDecoder::(predict|store_mb|output)\(", r"\nvoid MpegDecoder::\1_reference(", 3, name)
     t = sub(t, r"m2::idct\(", "m2::idct_fast(", 1, name)
     t = sub(t, r"(u32 DirectEngine::window\(\) const \{\n    const u64 byte = pos_ >> 3;\n)",
             r"""\1    if (byte + 8 <= size_) {
@@ -443,14 +465,75 @@ def main():
             ::p3fes::guest_copy(out + std::size_t{got} * 16u, part.data(), n * 16u);
             got += static_cast<unsigned>(n);
         }""", 1, name)
+    # What a slice changes is a state of its own, so that several can be decoded at a time (compat/movies.cpp).
+    head, rest = t.split("\nStatus MpegDecoder::slice(", 1)
+    body, tail = rest.split("\n}\n", 1)
+    body = sub(body, r"^Engine& e, Frame& dst, unsigned row\)", "Engine& e, Frame& dst, unsigned row, SliceState& own)", 1, name)
+    body = re.sub(r"\b(pmv|mv|last_dir|qsc|st)_\b", r"own.\1", body)
+    body = sub(body, r"(\n        addr \+= inc;)", r"\1\n        own.last = addr;", 1, name)
+    tail = sub(tail, r"slice\(e, dst, code - 1u\)", "slice(e, dst, code - 1u, slice_)", 1, name)
+    tail = sub(tail, r"(\n    if \(decode_it\) e\.set_mode\(mode_\);)", r"""\1
+    if (DirectEngine* d = decode_it && !trace && movie_helpers() ? e.direct() : nullptr; d && slices(*d, dst)) return Status::Shown;
+    slice_.st = {};
+    const struct Count {
+        MpegDecoder& d;
+        ~Count() { d.st_.add(d.slice_.st); }
+    } count{*this};""", 1, name)
+    tail = sub(tail, r"\bpmv_, mv_, last_dir_, qsc_\b", "slice_.pmv, slice_.mv, slice_.last_dir, slice_.qsc", 1, name)
+    t = head + "\nStatus MpegDecoder::slice(" + body + "\n}\n" + tail
     save("movies/mpeg_video.cpp", t)
     name = "runtime/native/movies/mpeg_video.h"
-    t = sub(load(name), r"\n(    void (predict|store_mb))(\([^;]*;)", r"\n\1\3\n\1_reference\3", 2, name)
+    t = sub(load(name), r"\n(    void (predict|store_mb|output))(\([^;]*;)", r"\n\1\3\n\1_reference\3", 3, name)
+    t = sub(t, r"\n    Status slice\(Engine& e, Frame& dst, unsigned row\);", """
+    struct SliceState {
+        int pmv[2][2] = {}, mv[2][2] = {};
+        unsigned last_dir = 0, qsc = 1;
+        int last = 0;  // the macroblock it came to
+        DecoderStats st;
+    };
+    Status slice(Engine& e, Frame& dst, unsigned row, SliceState& own);
+    bool slices(DirectEngine& e, Frame& dst);""", 1, name)
+    t = sub(t, r"\n    // macroblock state within a slice\n    int pmv_[^\n]*\n    int mv_[^\n]*\n    unsigned last_dir_[^\n]*\n    unsigned qsc_ = 1;",
+            "\n    SliceState slice_;", 1, name)
+    t = sub(t, r"(    u64 mb_intra = 0, mb_fwd = 0[^\n]*\n)", r"""\1    void add(const DecoderStats& o) {
+        macroblocks += o.macroblocks, skipped_mbs += o.skipped_mbs, blocks += o.blocks;
+        mb_intra += o.mb_intra, mb_fwd += o.mb_fwd, mb_bwd += o.mb_bwd, mb_bi += o.mb_bi, mb_nomc += o.mb_nomc;
+    }
+""", 1, name)
+    t = sub(t, r"(\nclass Engine \{\npublic:\n)", r"""
+class DirectEngine;
+void movie_helpers(unsigned count, const unsigned* hardware = nullptr);  // threads that help to decode: compat/movies.cpp
+unsigned movie_helpers();
+\1    virtual DirectEngine* direct() { return nullptr; }
+""", 1, name)
+    t = sub(t, r"(\n    bool overrun\(\) const override \{ return overrun_; \}\n)(\nprivate:\n    u32 window)", r"""\1    DirectEngine* direct() override { return this; }
+    // To the next start code, from a whole byte on; false if there is none.
+    bool next_code() {
+        for (std::size_t k = (pos_ + 7) >> 3; k + 4 <= size_;) {
+            if (data_[k + 2] > 1) k += 3;
+            else if (data_[k] == 0 && data_[k + 1] == 0 && data_[k + 2] == 1) {
+                pos_ = u64{k} * 8;
+                return true;
+            } else ++k;
+        }
+        pos_ = end_bits_ + 8;
+        overrun_ = true;
+        return false;
+    }
+\2""", 1, name)
     save("movies/mpeg_video.h", sub(t, r"(    Frame frames_\[4\];)", r"\1\n    friend struct MovieTest;", 1, name))
     for f in ("native_movies.h", "native_movies.cpp"):
         save("movies/" + f, load("runtime/native/movies/" + f))
     name = "tests/app/test_native_movies.cpp"
     t = sub(load(name), r"CHECK\((n\.frames\[k\]|r\.frames\[3\]) == ", r"CHECK(near{\1} == ", 2, name)  # the IDCT's odd sample
+    t = sub(t, r"(\n        const Shown n = decode_all<DirectEngine>\(s, true\);)", r"""\1
+        movie_helpers(3);  // several threads give the same pictures, and leave the stream at the same place
+        for (int k = 0; k < 40; ++k) {
+            const Shown shared = decode_all<DirectEngine>(s, true);
+            CHECK(shared.frames == n.frames);
+            CHECK(shared.types == n.types);
+        }
+        movie_helpers(0);""", 1, name)
     save("tests/test_native_movies.cpp", sub(t, r"\nnamespace \{\n", r"""\nnamespace {
 struct near {
     const std::vector<u8>& a;

@@ -70,7 +70,8 @@ Num console RGH/JTAG, ponha `p3fes.xex` e os pedaços `p3fes.iso.000`, `.001`...
 aceita arquivos acima de 4 GB). O `.xex` contém o código do jogo: não o publique.
 
 O cartão de memória é `p3fes.ps2`, criado sozinho. O log é `p3fes.log`; a cada 5 segundos ele diz a velocidade e
-o que ocupou cada thread (`[time]`: `ee` é o código do jogo, `ipu` o vídeo, `gs_raster` o desenho, `gs_wait` espera; `vu1 runs`: quantos programas do VU1 rodaram compilados e quantos interpretados).
+o que ocupou cada thread (`[time]`: `ee` é o código do jogo, `ipu` o vídeo, `gs_raster` o desenho, `gs_wait` espera; `vu1 runs`: quantos programas do VU1 rodaram compilados e quantos interpretados). A linha `[ee] called from:` diz em que parte do código do jogo
+o tempo foi gasto, por endereço.
 Back+Start+LB+RB por 2 segundos sai do jogo. Um `p3fes.txt` opcional, com uma opção por linha, muda o resto:
 
 | Opção | Efeito |
@@ -132,17 +133,21 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
   não inclui o que a GPU desenhou. O log conta cada caso na linha `[gpu]`.
 - `compat/movies.cpp`: os filmes são decodificados sem emular o IPU, pelo decodificador do próprio decomp, com as contas
   pesadas refeitas em vetores do Xenon. Compensação de movimento, soma e cor dão os mesmos bytes; a IDCT difere em 1 em
-  uma amostra a cada 5.500, no teste.
+  uma amostra a cada 5.500, no teste. As fatias de cada imagem e a conversão de cor são divididas entre as threads que
+  ficam livres durante um filme; o resultado é igual ao de uma thread só, e fatias que se sobrepõem voltam a ser feitas em ordem.
+- `compat/vu0.cpp`: as matrizes e vetores do jogo (VU0 em modo macro) em vetores do Xenon, com os mesmos bits do decomp.
+  Os flags MAC e STATUS não são mantidos, porque o jogo não os lê.
+- `compat/bytes.h` e `overlay/p3fes360/words.h`: comparações e cópias de blocos inteiros em vetores.
 - `compat/vu1/vu1_aot_rt.h`: o que os programas do VU1 convertidos pelo gerador do decomp chamam, em vetores do Xenon. Ele
   arredonda ao mais próximo, e o PS2 trunca: o último bit pode diferir. Com essa parte trocada pela aritmética exata, o
   `vu1_aot_test` compara programas inventados com o interpretador, bit a bit; os do jogo não podem estar aqui.
-- No console: jogo na thread de hardware 0, VU1 na 2, imagem na 3, GS na 4 e som na 5.
+- No console: jogo na thread de hardware 0, VU1 na 2, imagem na 3, GS na 4 e som na 5. Num filme, as threads 2 a 5 ajudam a decodificar.
 
 ## Resultados
 
 | Medida | Resultado |
 |---|---|
-| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 19 de 19 executáveis no x86 e no PowerPC Linux (qemu), 20 de 20 com o compilador do console (qemu, kernel substituto) |
+| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 20 de 20 executáveis no x86 e no PowerPC Linux (qemu), 21 de 21 com o compilador do console (qemu, kernel substituto) |
 | Cada função do jogo com estado aleatório, x86 contra PowerPC | 929.472 execuções idênticas (64 sementes) |
 | O mesmo, x86 contra o código do console | 14.523 execuções idênticas (1 semente) |
 | Alcance da comparação com 64 sementes | 12.272 de 14.523 entradas foram até o fim ao menos uma vez; as outras param antes nos dois |
