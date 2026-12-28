@@ -18,11 +18,11 @@ própria cópia (SLUS_216.21, USA).
 2. Arraste a sua ISO em cima do `p3fes360.bat`. Serve `.iso` ou `.chd` da versão americana, SLUS-21621.
 3. O resultado sai em `saida_xbox360`: o `p3fes.xex` e o disco em pedaços. Copie a pasta para o console.
 
-O `.bat` instala o WSL com Debian se faltar, confere e corta o disco, baixa o decomp, compila e testa no PC, e compila o
+O `.bat` instala o WSL com Debian se faltar, confere e corta o disco, baixa o decomp, e compila o
 SDK e o `.xex`. Na primeira vez o SDK leva de 30 a 90 minutos, a menos que o `mhtri360.bat` já o tenha compilado. Se
 parar, rode de novo: ele continua de onde estava. Reserve uns 20 GB livres. No Linux, é `tools/build_all.sh <iso> <pasta>`.
 
-O teste no PC roda o jogo sozinho por 1.800 quadros e deixa na mesma pasta o `diagnostico.txt`, a `tela_pc.png` e a
+Com `PC_TEST=1` antes de `tools/build_all.sh`, ele também roda o jogo sozinho no PC por 1.800 quadros e deixa na mesma pasta o `diagnostico.txt`, a `tela_pc.png` e a
 `tela_gpu.png` (a mesma imagem desenhada pelo caminho da GPU, num modelo dela). Se algo falhar, são eles que dizem onde.
 
 O código principal do jogo não sai da ISO: o decomp já o traz convertido para C++. Da ISO vêm os dados, o programa

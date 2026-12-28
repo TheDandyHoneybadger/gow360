@@ -1,7 +1,7 @@
 #!/bin/bash
 # Da ISO ao .xex, dentro do WSL ou do Linux. Chamado pelo p3fes360.bat:
 #   build_all.sh <disco .iso ou .chd> <pasta de saida>
-# Rodando de novo, pula o que ja esta pronto. SKIP_PC=1 pula o teste no PC; SKIP_XEX=1 para antes do Xbox 360.
+# Rodando de novo, pula o que ja esta pronto. PC_TEST=1 roda tambem o jogo no PC; SKIP_XEX=1 para antes do Xbox 360.
 set -euo pipefail
 
 DISC="${1:?uso: build_all.sh <disco> <pasta de saida>}"
@@ -87,8 +87,8 @@ if [ "$(cat "$VU1/.ok" 2>/dev/null || true)" != "$MARK" ]; then
 fi
 
 step "4/7 Teste no PC -> diagnostico.txt e tela_pc.png"
-if [ -n "${SKIP_PC:-}" ]; then
-	echo "SKIP_PC: pulado"
+if [ -z "${PC_TEST:-}" ]; then
+	echo "Pulado: so serve para diagnostico (PC_TEST=1 o liga)"
 else
 	# Uma falha aqui nao impede o .xex: o que aparecer fica no diagnostico
 	rm -rf "$WORK/pc-saida" "$OUT/tela_pc.png" "$OUT/tela_gpu.png"
