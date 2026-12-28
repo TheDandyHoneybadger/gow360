@@ -50,9 +50,9 @@ struct Hash {
 u32 plausible(u64 r) {
     const u32 v = static_cast<u32>(r >> 16);
     switch (r % 16) {
-    case 0: case 1: case 2: case 3: case 4: return 0x00600000u + (v % 0x01900000u & ~15u);
-    case 5: case 6: case 7: return v % 4;
-    case 8: case 9: return v % 300;
+    case 0: case 1: case 2: case 3: case 4: case 5: case 6: return 0x00600000u + (v % 0x01900000u & ~15u);
+    case 7: case 8: return v % 4;
+    case 9: return v % 300;
     case 10: case 11: case 12: {
         static constexpr float kScale[4] = {1.0f, 0.001f, 100.0f, -10.0f};
         const float f = static_cast<float>(v % 4096) / 1024.0f * kScale[(r >> 8) % 4];
@@ -88,7 +88,11 @@ public:
     const u64* deadline_ptr() const override { return &deadline_; }
     HwBus& bus() override { return *this; }
     void trap(EEContext&, u32 pc, u32, u32) override { leave("trap", pc); }
-    [[noreturn]] void fatal(EEContext&, u32 pc, const char*) override { leave("fatal", pc); }
+    [[noreturn]] void fatal(EEContext&, u32 pc, const char* what) override {
+        static const bool say = std::getenv("GAME_DIFF_SAY") != nullptr;
+        if (say) std::fprintf(stderr, "%s\n", what);
+        leave("fatal", pc);
+    }
     void vu_control_write(EEContext&, u32 r, u32 v) override { io.add(r), io.add(v); }
 
     void map(u32, u32, hle::HwDevice*) override {}
@@ -124,6 +128,27 @@ private:
     u64 deadline_ = kBudget;
     hle::Timebase time_{};
 };
+
+// A word of the initial RAM: mostly something that can be followed, or runs would end at their second load.
+u32 ram_word(u64 r) {
+    const u64 q = r >> 8;
+    switch (r % 32) {
+    case 0: return plausible(15 + 16 * q);           // noise
+    case 1: case 2: return plausible(10 + 16 * q);   // float
+    case 3: return plausible(13 + 16 * q);           // code
+    case 4: return plausible(9 + 16 * q);            // number
+    case 5: case 6: case 7: case 8: return 0;
+    case 9: case 10: case 11: return static_cast<u32>(q % 64) * 4;
+    default: return plausible(16 * q);               // pointer
+    }
+}
+
+// What an indirect call to something that is no function does.
+void no_function(EEContext& c) {
+    c.cycles += 8;
+    if (c.cycles >= kBudget) leave("budget", 0);
+    c.gpr[2].u64[0] = c.gpr[4].u64[0] & 0x01FFFFF0u;
+}
 
 // Main RAM is write-protected; the first write to a page notes it and lets it through.
 u8* g_ram;
@@ -161,7 +186,7 @@ void* run(void*) {
     constexpr std::size_t kRam = EEMemory::kMainRamSize;
     g_ram = mem.main_ram();
     for (std::size_t i = 0; i < kRam; i += 4) {
-        const u32 v = plausible(mix(i * 0x9E3779B97F4A7C15ull + 1));
+        const u32 v = ram_word(mix(i * 0x9E3779B97F4A7C15ull + 1));
         for (unsigned k = 0; k < 4; ++k) g_ram[i + k] = static_cast<u8>(v >> (8 * k));
     }
     g_pristine.assign(g_ram, g_ram + kRam);
@@ -172,6 +197,7 @@ void* run(void*) {
     if (head || tail) std::fprintf(stderr, "note: %zu + %zu bytes at the ends of RAM are not compared\n", head, tail);
     mprotect(g_lo, static_cast<std::size_t>(g_hi - g_lo), PROT_READ);
     set_hooks(&m);
+    p3fes360::g_not_a_function = no_function;
     rt::bind_context(&ctx);
 
     for (std::size_t f = 0; f < p3fes360::kFunctionCount; ++f) {
@@ -186,6 +212,8 @@ void* run(void*) {
                 ctx.gpr[i].u64[0] = static_cast<u64>(static_cast<s64>(static_cast<s32>(plausible(next()))));
                 ctx.gpr[i].u64[1] = next();
             }
+            // A quarter of the runs get pointers, or numbers, in all of $a0..$t3.
+            for (unsigned i = 4; i < 12 && s % 4 < 2; ++i) ctx.gpr[i].u64[0] = plausible((s % 4 ? 7 + 16 * (next() >> 8) : 16 * (next() >> 8)));
             ctx.gpr[28].u64[0] = 0x7D2CF0u;    // $gp, as in the game
             ctx.gpr[29].u64[0] = 0x01FF0000u;  // $sp
             for (u32& v : ctx.fpr) v = plausible(10 + 16 * (next() >> 8));

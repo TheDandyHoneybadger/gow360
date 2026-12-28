@@ -12,4 +12,6 @@ struct Function {
 };
 extern const Function kFunctions[];
 extern const std::size_t kFunctionCount;
+// What rt::lookup_func returns for an address that is no function. Null (the default): the fatal lookup miss.
+extern void (*g_not_a_function)(p3fes::EEContext&);
 } // namespace p3fes360

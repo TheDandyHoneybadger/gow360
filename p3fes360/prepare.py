@@ -59,12 +59,16 @@ extern const Function kFunctions[] = {{
 {nl.join(f'    {{0x{va:08x}u, {fn}, "{n}"}},' for va, fn, n in table)}
 }};
 extern const std::size_t kFunctionCount = std::size(kFunctions);
+void (*g_not_a_function)(EEContext&) = nullptr;
 }}
 p3fes::rt::Fn p3fes::rt::lookup_func(std::uint32_t va) {{
     using namespace p3fes360;
     const Function* end = kFunctions + kFunctionCount;
     const Function* f = std::lower_bound(kFunctions, end, va, [](const Function& a, std::uint32_t v) {{ return a.va < v; }});
-    if (f == end || f->va != va) lookup_miss(va);
+    if (f == end || f->va != va) {{
+        if (g_not_a_function) return g_not_a_function;
+        lookup_miss(va);
+    }}
     return f->fn;
 }}
 """

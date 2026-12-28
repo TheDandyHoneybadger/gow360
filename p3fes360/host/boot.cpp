@@ -2,7 +2,8 @@
 //   p3boot --elf SLUS_216.21 --disc game.iso [--vblanks N] [--out DIR] [--trace FILE] [--quiet]
 // DIR receives eeMemory.bin (32 MiB of RAM), gsMemory.bin (4 MiB of GS memory) and frame.png (the picture shown).
 // FILE receives a line per vertical blank with hashes of both: the first line that differs between two hosts is where
-// they part. Everything the game sees is a function of its own cycle count, so runs repeat exactly.
+// they part. With --smoke instead of --elf and --disc the program starts on empty RAM and without a disc: it gets no
+// further than its missing data lets it, but both hosts must get equally far. Everything the game sees is a function of its own cycle count, so runs repeat exactly.
 #include "elf_image.h"
 #include "p3fes/ee_context.h"
 #include "p3fes/ee_memory.h"
@@ -30,7 +31,7 @@ namespace {
 struct Options {
     std::string elf, disc, out = "p3boot-out", trace;
     u64 vblanks = 600;
-    bool quiet = false;
+    bool quiet = false, smoke = false;
 };
 
 [[noreturn]] void die(const std::string& what) {
@@ -46,6 +47,10 @@ Options parse(int argc, char** argv) {
             o.quiet = true;
             continue;
         }
+        if (a == "--smoke") {
+            o.smoke = true;
+            continue;
+        }
         if (i + 1 >= argc) die("usage: p3boot --elf FILE --disc FILE [--vblanks N] [--out DIR] [--trace FILE] [--quiet]");
         const char* v = argv[++i];
         if (a == "--elf") o.elf = v;
@@ -55,7 +60,7 @@ Options parse(int argc, char** argv) {
         else if (a == "--vblanks") o.vblanks = std::strtoull(v, nullptr, 0);
         else die("unknown option " + a);
     }
-    if (o.elf.empty() || o.disc.empty()) die("--elf and --disc are needed: the files of your own copy of the game");
+    if (!o.smoke && (o.elf.empty() || o.disc.empty())) die("--elf and --disc are needed: the files of your own copy of the game");
     return o;
 }
 
@@ -95,8 +100,8 @@ int main(int argc, char** argv) {
     auto mem = std::make_unique<EEMemory>();
     auto ctx = std::make_unique<EEContext>();
     ctx->memory = mem.get();
-    u32 entry = 0;
-    load_elf(opt.elf, *mem, entry);
+    u32 entry = 0x00100008u;
+    if (!opt.smoke) load_elf(opt.elf, *mem, entry);
 
     std::string fatal;
     auto log = [&](const char* who) {
@@ -128,11 +133,15 @@ int main(int argc, char** argv) {
     ipu->set_trap_handler([&](const ipu::IpuTrap& t) { trap("IPU: " + t.message); });
     kernel->add_device_service([&] { return ipu->service(); });
 
-    auto disc = hle::open_user_disc(opt.disc);
-    if (!disc) die(opt.disc + ": " + std::string(formats::error_name(disc.code())) + " " + disc.detail());
+    std::unique_ptr<hle::DiscSource> disc;
+    if (!opt.smoke) {
+        auto d = hle::open_user_disc(opt.disc);
+        if (!d) die(opt.disc + ": " + std::string(formats::error_name(d.code())) + " " + d.detail());
+        disc = std::move(d).value();
+    }
     hle::sif::IopConfig ic;
     ic.log = log("iop");
-    auto sif = std::make_unique<hle::sif::SifHle>(*mem, kernel->bus(), ic, disc.value().get());
+    auto sif = std::make_unique<hle::sif::SifHle>(*mem, kernel->bus(), ic, disc.get());
     sif->attach();
     hle::sif::install_sif_syscalls(*kernel, *sif);
     kernel->add_device_service([&] {
