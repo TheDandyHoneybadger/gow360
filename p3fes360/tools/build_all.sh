@@ -75,6 +75,16 @@ fi
 
 step "3/7 Codigo do jogo (P3FES-Decompilation)"
 checkout "$WORK/decomp" https://github.com/C-GBL/P3FES-Decompilation "$DECOMP_REV"
+# Os programas do VU1 (a geometria em 3D) vao compilados no .xex: saem do programa do jogo, na sua ISO
+VU1="$WORK/vu1"
+if [ "$(cat "$VU1/.ok" 2>/dev/null || true)" != "$MARK" ]; then
+	rm -rf "$VU1"
+	mkdir -p "$VU1"
+	python3 "$SRC/tools/split_iso.py" --elf "$ISO" "$WORK/SLUS_216.21"
+	python3 -I "$WORK/decomp/tools/ours/vu1/vu1_dump.py" --elf "$WORK/SLUS_216.21" --repo "$WORK/decomp" --out "$VU1" >"$WORK/vu1.log" ||
+		{ tail -n 5 "$WORK/vu1.log"; die "nao consegui tirar os programas do VU1 do disco (o motivo esta acima)"; }
+	echo "$MARK" >"$VU1/.ok"
+fi
 
 step "4/7 Teste no PC -> diagnostico.txt e tela_pc.png"
 if [ -n "${SKIP_PC:-}" ]; then
@@ -83,7 +93,7 @@ else
 	# Uma falha aqui nao impede o .xex: o que aparecer fica no diagnostico
 	rm -rf "$WORK/pc-saida" "$OUT/tela_pc.png" "$OUT/tela_gpu.png"
 	same_source "$WORK/pc"
-	if cmake -S "$SRC" -B "$WORK/pc" -G Ninja -DP3FES_DECOMP="$WORK/decomp" >/dev/null && build "$WORK/pc" p3boot; then
+	if cmake -S "$SRC" -B "$WORK/pc" -G Ninja -DP3FES_DECOMP="$WORK/decomp" -DP3FES_VU1_DUMPS="$VU1" >/dev/null && build "$WORK/pc" p3boot; then
 		CODE=0
 		timeout -k 5 300 "$WORK/pc/p3boot" --disc "$ISO" --vblanks 1800 --gpu --out "$WORK/pc-saida" >"$WORK/diagnostico" 2>&1 || CODE=$?
 		{ head -c 1000000 "$WORK/diagnostico"; echo; echo "== fim do registro:"; tail -n 15 "$WORK/diagnostico"
@@ -143,7 +153,7 @@ make -C "$XSDK" -j "$JOBS" TOOLCHAIN="$XGCC/bin/powerpc-xsdk-elf-" build/libxsdk
 
 step "7/7 Compilando o jogo e o .xex"
 same_source "$WORK/x360"
-cmake -S "$SRC" -B "$WORK/x360" -G Ninja -DP3FES_DECOMP="$WORK/decomp" -DCMAKE_TOOLCHAIN_FILE="$XSDK/cmake/xsdk.cmake" \
+cmake -S "$SRC" -B "$WORK/x360" -G Ninja -DP3FES_DECOMP="$WORK/decomp" -DP3FES_VU1_DUMPS="$VU1" -DCMAKE_TOOLCHAIN_FILE="$XSDK/cmake/xsdk.cmake" \
 	-DXSDK_TOOLCHAIN="$XGCC" -DXSDK_GLSLANG="$GLSLANG" >/dev/null
 build "$WORK/x360" p3fes
 cp "$WORK/x360/p3fes.xex" "$OUT/"

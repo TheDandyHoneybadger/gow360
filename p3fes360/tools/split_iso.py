@@ -2,6 +2,7 @@
 """Checks your disc image and cuts it into the pieces the console reads: p3fes.iso.000, p3fes.iso.001, ... of 1 GiB.
 
     python3 split_iso.py "Persona 3 FES.iso" FOLDER
+    python3 split_iso.py --elf "Persona 3 FES.iso" FILE    # only the game's program, for tools/build_all.sh
 
 Copy the pieces beside p3fes.xex. (A file on the console's drive ends at 4 GB; the disc has 4.6.)"""
 import hashlib
@@ -15,15 +16,15 @@ PROGRAM = b"SLUS_216.21"
 SHA256 = "d1b163eb20cb72d8764d2b94a8751abfc9e82fce7ae9e692dfaf97d64e3957bc"  # the USA disc's
 
 
-def why_not(image: pathlib.Path) -> str:
-    """What is wrong with the image, or nothing."""
+def program(image: pathlib.Path) -> tuple[str, bytes]:
+    """What is wrong with the image, or nothing and the game's program."""
     if image.stat().st_size % SECTOR:
-        return "não é uma ISO simples (o tamanho não é múltiplo de 2048)"
+        return "não é uma ISO simples (o tamanho não é múltiplo de 2048)", b""
     with image.open("rb") as f:
         f.seek(16 * SECTOR)
         volume = f.read(SECTOR)
         if volume[:6] != b"\x01CD001":
-            return "não é uma ISO de DVD (se for .bin ou .zip, converta para .iso)"
+            return "não é uma ISO de DVD (se for .bin ou .zip, converta para .iso)", b""
         at, size = (int.from_bytes(volume[156 + o:160 + o], "little") for o in (2, 10))
         f.seek(at * SECTOR)
         root = f.read(min(size, CHUNK))
@@ -36,20 +37,28 @@ def why_not(image: pathlib.Path) -> str:
                 if name == PROGRAM:
                     where, length = (int.from_bytes(root[i + o:i + o + 4], "little") for o in (2, 10))
                     f.seek(where * SECTOR)
-                    if hashlib.sha256(f.read(min(length, 4 * CHUNK))).hexdigest() == SHA256:
-                        return ""
-                    return "o SLUS_216.21 foi modificado; é preciso a ISO original"
+                    elf = f.read(min(length, 4 * CHUNK))
+                    if hashlib.sha256(elf).hexdigest() == SHA256:
+                        return "", elf
+                    return "o SLUS_216.21 foi modificado; é preciso a ISO original", b""
                 i += root[i]
     found = [n.decode("ascii", "replace") for n in names if n[4:5] == b"_"]
-    return f"não é Persona 3 FES americano (SLUS_216.21); achei {', '.join(found) or 'outro disco'}"
+    return f"não é Persona 3 FES americano (SLUS_216.21); achei {', '.join(found) or 'outro disco'}", b""
 
 
 def main() -> None:
-    if len(sys.argv) != 3:
+    args = sys.argv[1:]
+    if only_elf := args[:1] == ["--elf"]:
+        del args[0]
+    if len(args) != 2:
         raise SystemExit(__doc__)
-    image, folder = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-    if wrong := why_not(image):
+    image, folder = map(pathlib.Path, args)
+    wrong, elf = program(image)
+    if wrong:
         raise SystemExit(f"{image}: {wrong}")
+    if only_elf:
+        folder.write_bytes(elf)
+        return
     size = image.stat().st_size
     folder.mkdir(parents=True, exist_ok=True)
     pieces = (size + PIECE - 1) // PIECE

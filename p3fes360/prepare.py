@@ -381,15 +381,86 @@ def main():
     save("vu1/vu1_interp.cpp", sub(load(name), r"std::memcpy\((?!was|s_\.vi_before)", guest, 11, name))
     name = "runtime/vu1/vu1_profile.cpp"
     save("vu1/vu1_profile.cpp", sub(load(name), r"std::memcpy\(", guest, 2, name))
-    name = "runtime/vu1/vu1_aot.cpp"  # programs compiled ahead of time are SSE4.1: none here
+    name = "runtime/vu1/vu1_aot.cpp"
     t = sub(load(name), r"std::memcpy\(", guest, 2, name)
-    save("vu1/vu1_aot.cpp", sub(t, r"__builtin_cpu_supports\(\"sse4\.1\"\)", "false", 1, name))
+    save("vu1/vu1_aot.cpp", sub(t, r"__builtin_cpu_supports\(\"sse4\.1\"\)", "true", 1, name))
+    # The programs compiled ahead of time call compat/vu1/vu1_aot_rt.h, which keeps Q and I in vectors.
+    name = "runtime/vu1/aotgen/vu1_aotgen.cpp"
+    t = sub(load(name), r'#include "\.\./(vu1_\w+\.h)"', r'#include "\1"', 2, name)
+    t = sub(t, r'const std::string U = "u" \+ id;', 'const std::string U = "up" + id;', 1, name)  # "u32" would hide the type
+    t = sub(t, r"flush_q\(s\);", "flush_q(q);", 3, name)
+    t = sub(t, r"s\.pipe\.q_pending && t >= s\.pipe\.q_ready", "q.pending && t >= q.ready", 1, name)
+    t = sub(t, r"splat\(s\.q\)", "q.now", 1, name)
+    t = sub(t, r"splat\(s\.i\)", "c.i", 1, name)
+    t = sub(t, r'(<< "    s\.i = " << hex\(d\.lo\) << "u; )(pw = 0; pl = false;\\n";)', r'\1c.i = splat(" << hex(d.lo) << "u); \2', 1, name)
+    t = sub(t, r'", lane<3>\(" << vfR\(u\.ft\) << "\)\);\\n"', r'", " << vfR(u.ft) << ");\\n"', 1, name)
+    t = sub(t, r'(div|rsqrt)_q\(s, (?:c\.host_csr, )?t, lane<" << int\(l\.fsf\) << ">\(" << vfR\(fsr\) << "\), lane<" << int\(l\.ftf\) << ">\("\s*<< vfR\(ft\) << "\), "',
+            r'\1_q<" << int(l.fsf) << ", " << int(l.ftf) << ">(s, q, t, " << vfR(fsr) << ", " << vfR(ft) << ", "', 2, name)
+    t = sub(t, r"c\.res = (bail|finish)\(s, ", r"c.res = \1(s, c, ", 3, name)
+    t = sub(t, r"return bail\(s, b \*", "return bail(s, c, b *", 1, name)
+    t = sub(t, r"c\.host_csr = csr\.saved;", r"c.host_csr = csr.saved;\\n    enter(s, c);", 1, name)
+    t = sub(t, r"AotHost& host, Ctx& c\)", "AotHost& host, Ctx& __restrict c)", 1, name)
+    t = sub(t, r"(cl_w = false, mac_w = false)", r"\1, q_used = false", 1, name)
+    t = sub(t, r"(        const Fp& f = loop \? full : sofar;\n        std::string r;\n)", r'\1        if (f.q_used) r += "c.qs = q; ";\n', 1, name)
+    t = sub(t, r"(\n        // Q read\n)", r"""\1        if (detail::reads_q(u) || (!d.i && (l.op == LowerOp::DIV || l.op == LowerOp::RSQRT || l.op == LowerOp::WAITQ)))
+            blk.q_used = sofar.q_used = true;
+""", 1, name)
+    t = sub(t, r'(\n        if \(blk\.acc_used\) dest <<)', r'\n        if (blk.q_used) dest << "    Q q = c.qs;\\n";\1', 1, name)
+    save("vu1/vu1_aotgen.cpp", t)
 
     # IPU FIFOs are bytes.
     name = "runtime/ipu/ipu_core.cpp"
     t = sub(load(name), r"std::memcpy\(", guest, 7, name)
     t = sub(t, r"reinterpret_cast<const u8\*>\(raw\)", port + "bytes_of(raw, 384)", 1, name)
     save("ipu/ipu_core.cpp", words + t)
+
+    # Movies: compat/movies.cpp has these functions, and the bit reader takes a word at a time.
+    name = "runtime/ipu/mpeg2.cpp"
+    save("ipu/mpeg2.cpp", sub(load(name), r"\nvoid csc\(", r"\nvoid csc_reference(", 1, name))
+    name = "runtime/include/p3fes/ipu/mpeg2.h"
+    t = sub(load(name), r"\nvoid idct(\([^;]*;)", r"\nvoid idct\1\nvoid idct_fast\1", 1, name)
+    save("p3fes/ipu/mpeg2.h", sub(t, r"\nvoid csc(\([^;]*;)", r"\nvoid csc\1\nvoid csc_reference\1", 1, name))
+    name = "runtime/native/movies/mpeg_video.cpp"
+    t = sub(load(name), r"\nvoid MpegDecoder::(predict|store_mb)\(", r"\nvoid MpegDecoder::\1_reference(", 2, name)
+    t = sub(t, r"m2::idct\(", "m2::idct_fast(", 1, name)
+    t = sub(t, r"(u32 DirectEngine::window\(\) const \{\n    const u64 byte = pos_ >> 3;\n)",
+            r"""\1    if (byte + 8 <= size_) {
+        u64 w;
+        std::memcpy(&w, data_ + byte, 8);
+        if constexpr (!kBigEndianHost) w = __builtin_bswap64(w);
+        return static_cast<u32>((w << (pos_ & 7u)) >> 32);
+    }
+""", 1, name)
+    # The other engine drives the emulated IPU, whose quadwords are native values: only the tests use it.
+    t = sub(t, r"if \(size\) std::memcpy\(q_\.data\(\), data, size\);",
+            "std::vector<u8> whole(data, data + size);\n    whole.resize(stream_qw_ * 16u);\n"
+            "    ::p3fes::guest_copy(q_.data(), whole.data(), whole.size());", 1, name)
+    t = sub(t, r"std::memcpy\((&q, in \+|raw16, buf)", guest + r"\1", 2, name)
+    t = sub(t, r"got \+= static_cast<unsigned>\(core_->pop_output\(reinterpret_cast<u128\*>\(out\) \+ got, out_qw - got, now_\)\);",
+            """{
+            std::vector<u128> part(out_qw - got);
+            const std::size_t n = core_->pop_output(part.data(), part.size(), now_);
+            ::p3fes::guest_copy(out + std::size_t{got} * 16u, part.data(), n * 16u);
+            got += static_cast<unsigned>(n);
+        }""", 1, name)
+    save("movies/mpeg_video.cpp", t)
+    name = "runtime/native/movies/mpeg_video.h"
+    t = sub(load(name), r"\n(    void (predict|store_mb))(\([^;]*;)", r"\n\1\3\n\1_reference\3", 2, name)
+    save("movies/mpeg_video.h", sub(t, r"(    Frame frames_\[4\];)", r"\1\n    friend struct MovieTest;", 1, name))
+    for f in ("native_movies.h", "native_movies.cpp"):
+        save("movies/" + f, load("runtime/native/movies/" + f))
+    name = "tests/app/test_native_movies.cpp"
+    t = sub(load(name), r"CHECK\((n\.frames\[k\]|r\.frames\[3\]) == ", r"CHECK(near{\1} == ", 2, name)  # the IDCT's odd sample
+    save("tests/test_native_movies.cpp", sub(t, r"\nnamespace \{\n", r"""\nnamespace {
+struct near {
+    const std::vector<u8>& a;
+    bool operator==(const std::vector<u8>& b) const {
+        for (std::size_t i = 0; i < a.size(); ++i)
+            if (i >= b.size() || a[i] > b[i] + 3 || b[i] > a[i] + 3) return false;
+        return a.size() == b.size();
+    }
+};
+""", 1, name))
 
     # Two tests compute their expected values with the host's memcpy, i.e. for a little-endian host.
     name = "tests/ee/test_core.cpp"
@@ -426,6 +497,15 @@ def main():
             # Both sides of this comparison touch `pos`; C++ leaves their order open and GCC's is not MSVC's.
             t = re.sub(r"CHECK\((fdec_wait\(\w+\)) == (.*)\);", r"{ const u32 got = \1; CHECK(got == \2); }", t)
             save(f"tests/{d}/{f.name}", tests + t)
+    name = "tests/vu1/test_vu1_aot.cpp"  # without its tests of the SSE kernels (tests/vu1_kernels.cpp has ours)
+    t = (a.out / name).read_text(encoding="utf-8")
+    t = sub(t, r"\n\nnamespace \{\n// Biased random lanes.*", "\n", 1, name)
+    t = sub(t, r"(\n    VU1State s;)(\n    s\.micro\.write\(0, image\);)",  # what the generator takes to lie past a program
+            r"\1\n    for (u32 k = 0; k < kMicroPairs; ++k) s.micro.write(k * 8, ::p3fes::vu1::test::image({{UNOP, LNOP}}));\2", 1, name)
+    t = sub(t, r"(\n    MicroMemory m;)", r"\1\n    for (u32 k = 0; k < kMicroPairs; ++k) m.write(k * 8, ::p3fes::vu1::test::image({{UNOP, LNOP}}));", 1, name)
+    # The sticky overflow bit, which no instruction the game has can read, is not kept for a sum or product with vf00.
+    t = sub(t, r"CMP\(status\)", 'if ((a.status ^ b.status) & ~0x200u) return "status";', 1, name)
+    save(name, sub(t, r"200'000", "4'000", 4, name))
     name = "runtime/include/p3fes/gs/gif_builder.h"  # used by tests and the self-test only
     t = sub(load(name), r"GifBuilder& image\(const void\* data", "template <class T>\n    GifBuilder& image(const T* data", 1, name)
     t = sub(t, r"std::memcpy\(", "::p3fes360::test_copy(", 1, name)

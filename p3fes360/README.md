@@ -4,8 +4,9 @@ Camada big-endian para rodar no Xenon o código do
 [P3FES-Decompilation](https://github.com/C-GBL/P3FES-Decompilation) (testado no commit `78bb577`).
 
 **Ainda não é jogável.** O `p3fes.xex` compila (29 MB: jogo, kernel, IOP, GS, VU1, IPU, vídeo, som e controle), e o jogo
-inicia com a cópia do usuário no PC e no Xenia, devagar com o desenho por software. O desenho pela GPU é novo e ainda não
-rodou em nenhuma GPU, nem no Xenia. Num console ainda não foi testado.
+inicia com a cópia do usuário no PC e no Xenia. Com o desenho pela GPU, a abertura e os menus rodaram a 100% da velocidade
+no Xenia; filmes ficaram entre 13% e 39%, e o 3D em 7%. O decodificador de filmes e o VU1 compilado descritos abaixo são a
+resposta a isso, e a velocidade com eles ainda não foi medida. Num console ainda não foi testado.
 
 Aqui só há código nosso. O decomp não declara licença para o próprio código, então nada dele é copiado: o
 `prepare.py` adapta os arquivos necessários a partir do **seu** checkout, na pasta de build. O jogo também vem da sua
@@ -24,8 +25,8 @@ parar, rode de novo: ele continua de onde estava. Reserve uns 20 GB livres. No L
 O teste no PC roda o jogo sozinho por 1.800 quadros e deixa na mesma pasta o `diagnostico.txt`, a `tela_pc.png` e a
 `tela_gpu.png` (a mesma imagem desenhada pelo caminho da GPU, num modelo dela). Se algo falhar, são eles que dizem onde.
 
-O código do jogo não sai da ISO: o decomp já o traz convertido para C++. Da ISO vêm os dados e o programa original, que
-o port carrega na memória.
+O código principal do jogo não sai da ISO: o decomp já o traz convertido para C++. Da ISO vêm os dados, o programa
+original, que o port carrega na memória, e os 114 programas do VU1 (a geometria em 3D), que o build converte e compila.
 
 ## Compilar e testar à mão (Linux ou WSL)
 
@@ -57,11 +58,19 @@ ninja -C build/xex p3fes
 python3 tools/split_iso.py jogo.iso pasta
 ```
 
+Assim o VU1 é interpretado, o que é muito lento em 3D. Para compilar os programas dele, acrescente ao `cmake` a opção
+`-DP3FES_VU1_DUMPS=$HOME/vu1`, depois de criar essa pasta:
+
+```
+python3 tools/split_iso.py --elf jogo.iso ~/SLUS_216.21
+python3 ~/p3fes/tools/ours/vu1/vu1_dump.py --elf ~/SLUS_216.21 --repo ~/p3fes --out ~/vu1
+```
+
 Num console RGH/JTAG, ponha `p3fes.xex` e os pedaços `p3fes.iso.000`, `.001`... na mesma pasta (o disco do console não
 aceita arquivos acima de 4 GB). O `.xex` contém o código do jogo: não o publique.
 
 O cartão de memória é `p3fes.ps2`, criado sozinho. O log é `p3fes.log`; a cada 5 segundos ele diz a velocidade e
-o que ocupou cada thread (`[time]`: `ee` é o código do jogo, `ipu` o vídeo, `gs_raster` o desenho, `gs_wait` espera).
+o que ocupou cada thread (`[time]`: `ee` é o código do jogo, `ipu` o vídeo, `gs_raster` o desenho, `gs_wait` espera; `vu1 runs`: quantos programas do VU1 rodaram compilados e quantos interpretados).
 Back+Start+LB+RB por 2 segundos sai do jogo. Um `p3fes.txt` opcional, com uma opção por linha, muda o resto:
 
 | Opção | Efeito |
@@ -77,8 +86,8 @@ Back+Start+LB+RB por 2 segundos sai do jogo. Um `p3fes.txt` opcional, com uma op
 | `smoke` | roda sem disco até o programa sentir falta dos dados; confere só a base |
 | `fibers=0` ou `1` | como trocar entre as threads do jogo (escolhido sozinho) |
 
-No Xenia o resultado do jogo não vale como teste: ele pula, sem avisar, duas instruções (`rldic` e `mcrf`) que o
-compilador usa em 186 lugares deste programa. O build lista quais.
+O Xenia pula, sem avisar, algumas instruções (`rldic`, `mcrf`, multiplicações de 16 bits do VMX). O `compat/crt.h` e o
+código daqui as evitam; sobram 38 lugares nas bibliotecas C e C++ e um ajuste de modo por programa do VU1. O build lista quais.
 
 `ctest --test-dir build/xex` roda os testes compilados para o console no qemu (`sudo apt install qemu-system-ppc`), sobre
 um kernel substituto (`tests/xenon`): arquivos em memória, threads que se revezam, sem vídeo nem som.
@@ -121,13 +130,19 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
   para os testes, `host/xenon/xenos.cpp` a de verdade, e `host/xenon/shaders` os shaders. Aproximações: alfa acima de 1 não
   se guarda, máscaras de escrita só por canal, sem teste do alfa de destino, e o que o jogo lê da memória de vídeo pela CPU
   não inclui o que a GPU desenhou. O log conta cada caso na linha `[gpu]`.
+- `compat/movies.cpp`: os filmes são decodificados sem emular o IPU, pelo decodificador do próprio decomp, com as contas
+  pesadas refeitas em vetores do Xenon. Compensação de movimento, soma e cor dão os mesmos bytes; a IDCT difere em 1 em
+  uma amostra a cada 5.500, no teste.
+- `compat/vu1/vu1_aot_rt.h`: o que os programas do VU1 convertidos pelo gerador do decomp chamam, em vetores do Xenon. Ele
+  arredonda ao mais próximo, e o PS2 trunca: o último bit pode diferir. Com essa parte trocada pela aritmética exata, o
+  `vu1_aot_test` compara programas inventados com o interpretador, bit a bit; os do jogo não podem estar aqui.
 - No console: jogo na thread de hardware 0, VU1 na 2, imagem na 3, GS na 4 e som na 5.
 
 ## Resultados
 
 | Medida | Resultado |
 |---|---|
-| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 16 de 16 executáveis, no x86, no PowerPC Linux (qemu) e com o compilador do console (qemu, kernel substituto) |
+| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 19 de 19 executáveis no x86 e no PowerPC Linux (qemu), 20 de 20 com o compilador do console (qemu, kernel substituto) |
 | Cada função do jogo com estado aleatório, x86 contra PowerPC | 929.472 execuções idênticas (64 sementes) |
 | O mesmo, x86 contra o código do console | 14.523 execuções idênticas (1 semente) |
 | Alcance da comparação com 64 sementes | 12.272 de 14.523 entradas foram até o fim ao menos uma vez; as outras param antes nos dois |

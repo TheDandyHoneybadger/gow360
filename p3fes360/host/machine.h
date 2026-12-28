@@ -8,6 +8,7 @@
 #include "p3fes/gs/gs_system.h"
 #include "p3fes/hle/disc_source.h"
 #include "p3fes/hle/kernel.h"
+#include "native_movies.h"
 #include "p3fes/hle/sif/sif.h"
 #include "p3fes/ipu/ipu_system.h"
 #include "p3fes/prof.h"
@@ -59,11 +60,13 @@ private:
     u32 entry_ = 0x00100008u;
     u64 vblanks_ = 0;
     u64 ticks_[3][prof::kZones] = {};
+    std::uint64_t vu1_runs_[3] = {};  // aot_stats() as last reported
     std::unique_ptr<EEMemory> mem_;
     std::unique_ptr<EEContext> ctx_;
     std::unique_ptr<hle::Kernel> kernel_;
     std::unique_ptr<gs::GsSystem> gs_;
     std::unique_ptr<ipu::IpuSystem> ipu_;
+    native::movies::NativeMovies movies_;
     std::unique_ptr<hle::DiscSource> disc_;
     std::unique_ptr<hle::sif::SifHle> sif_;
 };

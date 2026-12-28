@@ -1,5 +1,7 @@
 #include "machine.h"
 
+#include "p3fes/vu1/vu1_aot.h"
+
 #include "elf_image.h"
 #include "iso9660.h"
 #include "p3fes/hle/memcard/iop_slot.h"
@@ -114,6 +116,7 @@ std::string Machine::init(MachineOptions o) {
 
     gs_ = std::make_unique<gs::GsSystem>();
     gs_->attach(kernel_->bus());
+    if (vu1::aot_program_count()) gs_->vu1().set_mode(vu1::VU1Mode::Aot);
     // A texture upload the VIF1 stream has just unmasked runs at once, before the draw that follows it.
     gs_->set_path3_ready_callback([this] { kernel_->retry_dma_now(2); });
     gs_->set_trap_handler([trap](const gs::VifTrap& t) { trap(std::string("VIF1/GS: ") + gs::to_string(t.kind)); });
@@ -125,6 +128,8 @@ std::string Machine::init(MachineOptions o) {
     ipu_->attach(kernel_->bus());
     ipu_->set_trap_handler([trap](const ipu::IpuTrap& t) { trap("IPU: " + t.message); });
     kernel_->add_device_service([this] { return ipu_->service(); });
+
+    native::movies::g_service = &movies_;  // the game's player then never starts the IPU
 
     hle::sif::IopConfig ic;
     ic.log = log("iop");
@@ -186,6 +191,12 @@ std::string Machine::where_time_went() {
             out += " " + std::string(prof::zone_name(z)) + " " + std::to_string(percent) + "%";
             spent[z] = 0;
         }
+    }
+    const vu1::VU1AotStats& s = gs_->vu1().aot_stats();  // written by another thread: a number may be a moment old
+    if (const u64 now[3] = {s.compiled_runs, s.interp_runs, s.bails}; now[0] + now[1] != vu1_runs_[0] + vu1_runs_[1]) {
+        out += "; vu1 runs: " + std::to_string(now[0] - vu1_runs_[0]) + " compiled, " + std::to_string(now[1] - vu1_runs_[1]) +
+               " interpreted, " + std::to_string(now[2] - vu1_runs_[2]) + " handed over";
+        std::copy(now, now + 3, vu1_runs_);
     }
     return out;
 }

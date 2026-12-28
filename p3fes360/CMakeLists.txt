@@ -87,9 +87,43 @@ add_library(p3_gs STATIC
   ${BE}/gs/gs_mem.cpp ${BE}/gs/gs_core.cpp ${BE}/gs/gs_raster.cpp ${BE}/gs/gs_stream.cpp ${BE}/gs/vif1.cpp
   ${BE}/gs/gs_pipeline.cpp ${G}/gs_raster_ref.cpp ${G}/gs_priv.cpp ${G}/gs_output.cpp ${G}/gif.cpp ${G}/gs_system.cpp
   ${G}/gs_state.cpp ${G}/gs_selftest.cpp ${G}/gs_ops.cpp
-  ${V}/vu1_decode.cpp ${V}/vu1_qtiming.cpp ${V}/vu1_aot_none.cpp compat/draws.cpp compat/compose.cpp ${BE}/vu1/vu1_interp.cpp ${BE}/vu1/vu1_aot.cpp
+  ${V}/vu1_decode.cpp ${V}/vu1_qtiming.cpp compat/draws.cpp compat/compose.cpp ${BE}/vu1/vu1_interp.cpp ${BE}/vu1/vu1_aot.cpp
   ${BE}/vu1/vu1_profile.cpp)
 target_include_directories(p3_gs PUBLIC ${G} ${V})
+
+# VU1's programs, translated to C++ ahead of time by the decomp's generator. They are the game's, so they come from your
+# disc: the decomp's tools/ours/vu1/vu1_dump.py writes them. Without them the interpreter runs everything.
+set(P3FES_VU1_DUMPS "" CACHE PATH "the dumps of the VU1 programs")
+include_directories(BEFORE compat/vu1)
+find_program(P3_HOST_CXX NAMES g++ c++ clang++ NO_CMAKE_FIND_ROOT_PATH)
+set(AOTGEN ${CMAKE_BINARY_DIR}/vu1_aotgen)
+set(DECODE ${V}/vu1_decode.cpp ${V}/vu1_qtiming.cpp)
+macro(p3_host_tool out)  # runs on this machine, whatever it builds for
+  add_custom_command(OUTPUT ${out} DEPENDS ${ARGN} VERBATIM
+    COMMAND ${P3_HOST_CXX} -std=c++20 -O1 -w -I ${D}/runtime/include -I ${V} -o ${out} ${ARGN})
+endmacro()
+p3_host_tool(${AOTGEN} ${BE}/vu1/vu1_aotgen.cpp ${DECODE})
+set(VU1_COMPILED ${V}/vu1_aot_none.cpp)
+if(P3FES_VU1_DUMPS)
+  file(GLOB DUMPS CONFIGURE_DEPENDS ${P3FES_VU1_DUMPS}/*.bin)
+  if(NOT DUMPS)
+    message(FATAL_ERROR "no VU1 programs in ${P3FES_VU1_DUMPS}")
+  endif()
+  set(CENSUS ${D}/symbols/vu1_micro_census.json)
+  if(EXISTS ${P3FES_VU1_DUMPS}/census.json)
+    set(CENSUS ${P3FES_VU1_DUMPS}/census.json)
+  endif()
+  set(OUT ${CMAKE_BINARY_DIR}/vu1_programs)
+  set(VU1_COMPILED ${OUT}/vu1_aot_programs.cpp)
+  foreach(DUMP ${DUMPS})
+    get_filename_component(VA ${DUMP} NAME_WE)
+    list(APPEND VU1_COMPILED ${OUT}/vu1_aot_${VA}.cpp)
+  endforeach()
+  add_custom_command(OUTPUT ${VU1_COMPILED} DEPENDS ${AOTGEN} ${DUMPS} ${CENSUS} VERBATIM
+    COMMAND ${AOTGEN} --dumps ${P3FES_VU1_DUMPS} --census ${CENSUS} --out ${OUT} > ${CMAKE_BINARY_DIR}/vu1_aotgen.log)
+  set_source_files_properties(${VU1_COMPILED} PROPERTIES COMPILE_OPTIONS "-O2;-w")
+endif()
+target_sources(p3_gs PRIVATE ${VU1_COMPILED})
 find_package(Threads REQUIRED)
 target_link_libraries(p3_gs PUBLIC p3_core Threads::Threads)
 if(CMAKE_SYSTEM_PROCESSOR STREQUAL "ppc")  # 64-bit atomics; the console build is -mpowerpc64 and has them
@@ -97,8 +131,10 @@ if(CMAKE_SYSTEM_PROCESSOR STREQUAL "ppc")  # 64-bit atomics; the console build i
 endif()
 target_link_libraries(p3_kernel PUBLIC Threads::Threads)
 
-add_library(p3_ipu STATIC ${D}/runtime/ipu/vlc_tables.cpp ${D}/runtime/ipu/mpeg2.cpp ${D}/runtime/ipu/ipu_system.cpp
-  ${BE}/ipu/ipu_core.cpp)
+# The movies are decoded without the IPU: the decomp's own decoder (its "native movies"), called by the game's player.
+add_library(p3_ipu STATIC ${D}/runtime/ipu/vlc_tables.cpp ${BE}/ipu/mpeg2.cpp ${D}/runtime/ipu/ipu_system.cpp
+  ${BE}/ipu/ipu_core.cpp ${BE}/movies/native_movies.cpp ${BE}/movies/mpeg_video.cpp compat/movies.cpp)
+target_include_directories(p3_ipu PUBLIC ${BE}/movies)
 target_link_libraries(p3_ipu PUBLIC p3_core)
 
 # The game's functions. Unused ones are not dropped here: this target is also the measure of the code's size.
@@ -190,6 +226,22 @@ if(XSDK)  # the shaders, on xsdk's simulator
 endif()
 p3_lib_test(vu1_tests p3_gs ${BE}/tests/vu1/vu1_test_main.cpp ${BE}/tests/vu1/test_vu1_decode.cpp ${BE}/tests/vu1/test_vu1_census.cpp
   ${BE}/tests/vu1/test_vu1_semantics.cpp ${BE}/tests/vu1/test_vu1_batch.cpp)
+p3_lib_test(vu1_kernels_test p3_gs tests/vu1_kernels.cpp)
+# Invented programs through the generator, against the interpreter bit for bit. (The game's cannot be here.)
+set(T1 ${CMAKE_BINARY_DIR}/vu1_test_programs)
+set(T1_SOURCES ${T1}/vu1_aot_programs.cpp)
+foreach(I RANGE 10 33)
+  list(APPEND T1_SOURCES ${T1}/vu1_aot_000000${I}.cpp)
+endforeach()
+p3_host_tool(${CMAKE_BINARY_DIR}/vu1_programs_tool ${CMAKE_SOURCE_DIR}/tests/vu1_programs.cpp ${V}/vu1_decode.cpp)
+add_custom_command(OUTPUT ${T1_SOURCES} DEPENDS ${CMAKE_BINARY_DIR}/vu1_programs_tool ${AOTGEN} VERBATIM
+  COMMAND ${CMAKE_BINARY_DIR}/vu1_programs_tool ${T1}/dumps
+  COMMAND ${AOTGEN} --dumps ${T1}/dumps --census ${T1}/dumps/census.json --out ${T1} > ${T1}.log)
+set_source_files_properties(${T1_SOURCES} PROPERTIES COMPILE_OPTIONS "-O1;-w")
+p3_lib_test(vu1_aot_test p3_gs ${BE}/tests/vu1/vu1_test_main.cpp ${BE}/tests/vu1/test_vu1_aot.cpp ${T1_SOURCES})
+target_compile_definitions(vu1_aot_test PRIVATE P3FES_VU1_AOT=1 P3FES360_VU1_EXACT=1)
 p3_lib_test(ipu_tests p3_ipu ${BE}/tests/ipu/main.cpp ${BE}/tests/ipu/test_vlc.cpp ${BE}/tests/ipu/test_idct_iq.cpp ${BE}/tests/ipu/test_csc_pack.cpp
   ${BE}/tests/ipu/test_core.cpp ${BE}/tests/ipu/test_system.cpp)
 target_link_libraries(ipu_tests PRIVATE p3_kernel)
+p3_lib_test(movies_test p3_ipu ${BE}/tests/ipu/main.cpp ${BE}/tests/test_native_movies.cpp tests/movies.cpp)
+target_link_libraries(movies_test PRIVATE p3_kernel)
