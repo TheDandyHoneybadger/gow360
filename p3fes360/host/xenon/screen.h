@@ -20,6 +20,10 @@ public:
     void close();
     // Any thread. The newest picture replaces one not shown yet.
     void show(const p3fes::gs::Frame& frame);
+    // Hands the GPU to the caller, with its display and nothing of it in use, until take_back: the screen draws nothing
+    // meanwhile. False when the display is not `w` by `h`.
+    bool lend(std::uint32_t w, std::uint32_t h);
+    void take_back();
     // Any thread; an empty text takes it off.
     void say(const std::string& text);
     unsigned pictures_shown() const { return shown_.load(std::memory_order_relaxed); }
@@ -33,7 +37,9 @@ private:
 
     std::thread thread_;
     std::atomic<int> state_{0};  // 0 starting, 1 open, -1 failed
+    std::atomic<int> lent_{0};  // 0 no, 1 asked for, 2 yes
     std::atomic<bool> stop_{false}, wide_{false};
+    std::uint32_t display_w_ = 0, display_h_ = 0;
     std::atomic<unsigned> shown_{0}, dropped_{0};
     std::mutex m_;
     std::vector<std::uint32_t> waiting_;  // 0xFFRRGGBB

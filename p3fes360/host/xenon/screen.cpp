@@ -71,6 +71,15 @@ void Screen::say(const std::string& text) {
     text_ = text;
 }
 
+bool Screen::lend(std::uint32_t w, std::uint32_t h) {
+    if (state_.load() <= 0 || display_w_ != w || display_h_ != h) return false;
+    lent_ = 1;
+    while (lent_.load() == 1 && state_.load() > 0) xsdk_thread_sleep(1);
+    return lent_.load() == 2;
+}
+
+void Screen::take_back() { lent_ = 0; }
+
 bool Screen::start(Gpu& g) {
     if (!good("xsdk_gpu_open", xsdk_gpu_open())) return false;
     static const XsdkVertexElement layout[] = {
@@ -95,6 +104,8 @@ bool Screen::start(Gpu& g) {
     }
     if (!good("xsdk_text_open", xsdk_text_open())) return false;
     if (!good("xsdk_present_open", xsdk_present_open(XSDK_DISPLAY_720P, 3, 1, &g.w, &g.h))) return false;
+    display_w_ = g.w;
+    display_h_ = g.h;
     std::printf("[screen] %ux%u\n", static_cast<unsigned>(g.w), static_cast<unsigned>(g.h));
     return true;
 }
@@ -163,8 +174,19 @@ void Screen::run(unsigned hardware_thread) {
         return;
     }
     state_ = 1;
-    while (!stop_)
+    while (!stop_) {
+        if (lent_.load() == 1) {
+            xsdk_gpu_wait(xsdk_gpu_fence(), kTimeoutMs);
+            g.any = false;  // the last picture is old by the time the GPU is back
+            lent_ = 2;
+        }
+        if (lent_.load()) {
+            xsdk_thread_sleep(5);
+            continue;
+        }
         if (!present(g)) break;
+    }
+    state_ = -1;
     // The exit closes the display and the GPU and frees what they hold.
 }
 

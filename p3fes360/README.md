@@ -3,8 +3,9 @@
 Camada big-endian para rodar no Xenon o código do
 [P3FES-Decompilation](https://github.com/C-GBL/P3FES-Decompilation) (testado no commit `78bb577`).
 
-**Ainda não é jogável.** O `p3fes.xex` compila (29 MB: jogo, kernel, IOP, GS por software, VU1, IPU, vídeo, som e
-controle), e o jogo inicia com a cópia do usuário no PC e no Xenia, devagar. Num console ainda não foi testado.
+**Ainda não é jogável.** O `p3fes.xex` compila (29 MB: jogo, kernel, IOP, GS, VU1, IPU, vídeo, som e controle), e o jogo
+inicia com a cópia do usuário no PC e no Xenia, devagar com o desenho por software. O desenho pela GPU é novo e ainda não
+rodou em nenhuma GPU, nem no Xenia. Num console ainda não foi testado.
 
 Aqui só há código nosso. O decomp não declara licença para o próprio código, então nada dele é copiado: o
 `prepare.py` adapta os arquivos necessários a partir do **seu** checkout, na pasta de build. O jogo também vem da sua
@@ -20,8 +21,8 @@ O `.bat` instala o WSL com Debian se faltar, confere e corta o disco, baixa o de
 SDK e o `.xex`. Na primeira vez o SDK leva de 30 a 90 minutos, a menos que o `mhtri360.bat` já o tenha compilado. Se
 parar, rode de novo: ele continua de onde estava. Reserve uns 20 GB livres. No Linux, é `tools/build_all.sh <iso> <pasta>`.
 
-O teste no PC roda o jogo sozinho por 1.800 quadros e deixa na mesma pasta o `diagnostico.txt` e a `tela_pc.png`. Se
-algo falhar, são eles que dizem onde.
+O teste no PC roda o jogo sozinho por 1.800 quadros e deixa na mesma pasta o `diagnostico.txt`, a `tela_pc.png` e a
+`tela_gpu.png` (a mesma imagem desenhada pelo caminho da GPU, num modelo dela). Se algo falhar, são eles que dizem onde.
 
 O código do jogo não sai da ISO: o decomp já o traz convertido para C++. Da ISO vêm os dados e o programa original, que
 o port carrega na memória.
@@ -66,8 +67,9 @@ Back+Start+LB+RB por 2 segundos sai do jogo. Um `p3fes.txt` opcional, com uma op
 | Opção | Efeito |
 |---|---|
 | `disc=ARQ`, `card=ARQ` | outros nomes para o disco e o cartão |
-| `threads=0`, `1` ou `2` | threads do vídeo por software (padrão 2) |
-| `raster=0` a `3` | threads que ajudam a desenhar (padrão 3) |
+| `gpu=0` ou `1` | desenha por software (exato e lento) ou pela GPU (padrão 1) |
+| `threads=0`, `1` ou `2` | threads que executam o VU1 e o GS (padrão 2) |
+| `raster=0` a `3` | com `gpu=0`, threads que ajudam a desenhar (padrão 3) |
 | `wide` | estica a imagem 4:3 na tela toda |
 | `mute` | sem som |
 | `unpaced` | sem limite de velocidade, para medir |
@@ -114,16 +116,23 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
   de vídeo, por várias threads, uma faixa de linhas cada. O `draws_test` compara com o desenho original, pixel a pixel.
 - `overlay/p3fes360/spans.inc`: os estados que o jogo mais usa são desenhados por trechos de linha, não pixel a pixel;
   `compat/compose.cpp`: a imagem da tela, linha a linha. Resultado igual ao original, conferido pelo mesmo teste.
+- `host/gpu/renderer.cpp`: o GS pela GPU. Texturas e telas são achadas pela página de memória de vídeo que ocupam; o que o
+  jogo desenha fica na eDRAM do Xenos, e o que ele lê de volta como textura é copiado de lá. `model.cpp` é uma GPU em C++
+  para os testes, `host/xenon/xenos.cpp` a de verdade, e `host/xenon/shaders` os shaders. Aproximações: alfa acima de 1 não
+  se guarda, máscaras de escrita só por canal, sem teste do alfa de destino, e o que o jogo lê da memória de vídeo pela CPU
+  não inclui o que a GPU desenhou. O log conta cada caso na linha `[gpu]`.
 - No console: jogo na thread de hardware 0, VU1 na 2, imagem na 3, GS na 4 e som na 5.
 
 ## Resultados
 
 | Medida | Resultado |
 |---|---|
-| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 15 de 15 executáveis, no x86, no PowerPC Linux (qemu) e com o compilador do console (qemu, kernel substituto) |
+| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 16 de 16 executáveis, no x86, no PowerPC Linux (qemu) e com o compilador do console (qemu, kernel substituto) |
 | Cada função do jogo com estado aleatório, x86 contra PowerPC | 929.472 execuções idênticas (64 sementes) |
 | O mesmo, x86 contra o código do console | 14.523 execuções idênticas (1 semente) |
 | Alcance da comparação com 64 sementes | 12.272 de 14.523 entradas foram até o fim ao menos uma vez; as outras param antes nos dois |
+| GS pela GPU, no modelo em C++, contra o software | cenas de teste: diferença média de até 1,4 em 255 com mistura comum; `gpu_test` lista cada uma |
+| Shaders do GS compilados para o Xenos, no simulador do xsdk | 6.000 pixels iguais ao modelo, a menos de 0,002 |
 | `p3boot --smoke` | os três param no mesmo ciclo, com a mesma RAM e memória de vídeo; no x86 e no console, com 0 e com 2 threads |
 
 Os testes que montam dados com `memcpy` rodam em cópias adaptadas, porque supõem um PC little-endian. Casos que precisam
@@ -133,8 +142,6 @@ Não testado: vídeo, som, controle, disco e threads num console de verdade; o j
 
 ## O que falta, em ordem
 
-1. **Velocidade:** no Xenia, 10% (título) a 49% da original nas telas iniciais, com o desenho em 3 threads e antes do
-   `spans.inc`. O jogo já é de 30 quadros por segundo; o que falta é o desenho caber em 33 ms por imagem. O passo que
-   resolve de vez é um GS que desenhe com a GPU (Xenos).
-2. **Vídeo no Xenos:** hoje o GS é todo por software. O renderer do decomp usa D3D11 com rasterizer-ordered views, que o
-   Xenos não tem. É preciso um renderer novo; o do gow360 serve de base, mas o GS do PS2 não é a GE do PSP.
+1. **Conferir a GPU:** rodar no Xenia e num console, e acertar o que a imagem e a linha `[gpu]` do log mostrarem.
+2. **Velocidade:** com o desenho por software, no Xenia, 10% (título) a 49% da original nas telas iniciais. O jogo já é de
+   30 quadros por segundo. A GPU tira o desenho do caminho; sobram o código do jogo na abertura e os vídeos (`ipu`).

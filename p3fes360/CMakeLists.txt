@@ -108,23 +108,29 @@ target_include_directories(p3_game PRIVATE ${D}/game/include)
 target_compile_options(p3_game PRIVATE -Os -w -ffunction-sections)
 target_sources(p3_game PRIVATE ${BE}/game/dispatch.cpp)
 
+# The GS on a GPU: what it would draw as batches for a device, and a device in plain C++.
+add_library(p3_gpu STATIC host/gpu/renderer.cpp host/gpu/model.cpp)
+target_include_directories(p3_gpu PUBLIC host ${BE}/gs)
+target_link_libraries(p3_gpu PUBLIC p3_gs)
+
 # The game itself. `p3boot` runs the user's copy without video; `game_diff` prints what every function of the game does
 # to a pseudo-random machine, to compare one host's output with another's.
 add_library(p3_machine STATIC EXCLUDE_FROM_ALL host/machine.cpp ${D}/recomp/src/elf_image.cpp)
 target_include_directories(p3_machine PUBLIC host ${D}/recomp/src)
 target_link_libraries(p3_machine PUBLIC p3_game p3_kernel p3_iop p3_gs p3_ipu p3_game p3_core)
 add_executable(p3boot EXCLUDE_FROM_ALL host/boot.cpp)
-target_link_libraries(p3boot PRIVATE p3_machine)
+target_link_libraries(p3boot PRIVATE p3_machine p3_gpu)
 add_executable(game_diff EXCLUDE_FROM_ALL host/game_diff.cpp)
 target_link_libraries(game_diff PRIVATE p3_game p3_core Threads::Threads)
 set(PROGRAMS p3boot game_diff)
 
 # The console's title, p3fes.xex, with xsdk: -DCMAKE_TOOLCHAIN_FILE=<xsdk>/cmake/xsdk.cmake.
 if(XSDK)
-  add_executable(p3fes EXCLUDE_FROM_ALL host/xenon/xenon_main.cpp host/xenon/screen.cpp host/xenon/sound.cpp)
+  add_executable(p3fes EXCLUDE_FROM_ALL host/xenon/xenon_main.cpp host/xenon/screen.cpp host/xenon/sound.cpp host/xenon/xenos.cpp)
   target_include_directories(p3fes PRIVATE host/xenon ../runtime)
-  target_link_libraries(p3fes PRIVATE p3_machine)
-  xsdk_add_shaders(p3fes ${CMAKE_SOURCE_DIR}/../runtime/x360/xenon/blit.vert ${CMAKE_SOURCE_DIR}/../runtime/x360/xenon/blit.frag)
+  target_link_libraries(p3fes PRIVATE p3_machine p3_gpu)
+  xsdk_add_shaders(p3fes ${CMAKE_SOURCE_DIR}/../runtime/x360/xenon/blit.vert ${CMAKE_SOURCE_DIR}/../runtime/x360/xenon/blit.frag
+    host/xenon/shaders/gs.vert host/xenon/shaders/gs.frag host/xenon/shaders/gs_plain.frag)
   xsdk_add_xex(p3fes TITLE_ID 0x50334645 NAME "Persona 3 FES")
   list(APPEND PROGRAMS p3fes)
 endif()
@@ -178,6 +184,10 @@ p3_lib_test(gs_tests p3_gs ${BE}/tests/gs/gs_test_main.cpp ${BE}/tests/gs/test_g
   ${BE}/tests/gs/test_gs_tex.cpp ${BE}/tests/gs/test_gs_fast.cpp ${BE}/tests/gs/test_vif1.cpp ${BE}/tests/gs/test_gs_priv.cpp
   ${BE}/tests/gs/test_gs_output.cpp ${BE}/tests/gs/test_gs_stream.cpp ${BE}/tests/gs/test_gs_pipeline.cpp)
 p3_lib_test(draws_test p3_gs tests/draws.cpp)
+p3_lib_test(gpu_test p3_gpu tests/gpu.cpp)
+if(XSDK)  # the shaders, on xsdk's simulator
+  add_test(NAME shaders_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/shaders.py ${XSDK_ROOT} ${XSDK_GLSLANG})
+endif()
 p3_lib_test(vu1_tests p3_gs ${BE}/tests/vu1/vu1_test_main.cpp ${BE}/tests/vu1/test_vu1_decode.cpp ${BE}/tests/vu1/test_vu1_census.cpp
   ${BE}/tests/vu1/test_vu1_semantics.cpp ${BE}/tests/vu1/test_vu1_batch.cpp)
 p3_lib_test(ipu_tests p3_ipu ${BE}/tests/ipu/main.cpp ${BE}/tests/ipu/test_vlc.cpp ${BE}/tests/ipu/test_idct_iq.cpp ${BE}/tests/ipu/test_csc_pack.cpp

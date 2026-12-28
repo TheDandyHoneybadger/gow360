@@ -82,9 +82,11 @@ GATHER_API = """
         gathering_ = on;
     }
     void flush_draws();
+    // While software drawing is off, leaves CLUT loads to the observer, which hears of each.
+    void leave_cluts(bool on) { leave_cluts_ = on; }
 
 private:
-    bool gathering_ = false;
+    bool gathering_ = false, leave_cluts_ = false;
     struct Gathered;
     std::shared_ptr<Gathered> gathered_;
     void gather(u32 count);
@@ -239,6 +241,7 @@ def gather_draws(t, name):
     t = sub(t, r"(#include <algorithm>\n)", r"#include <memory>\n#include <vector>\n\1", 1, name)
     t = sub(t, r"\nvoid GsCore::draw_queue\(\) \{", lambda m: GATHER_CORE_CPP + m[0], 1, name)
     t = sub(t, r"(\n    if \(!software_raster_\) return;)", r"\1\n    if (gathering_) return gather(count);", 1, name)
+    t = sub(t, r"(\n    if \(draw_observer_\) draw_observer_->on_clut_load\(tex0, r_\.texclut\);)", r"\1\n    if (leave_cluts_ && !software_raster_) return;", 1, name)
     # A new state of the GS, a transfer and a CLUT load come after what was drawn before them.
     for f in (r"void GsCore::reset\(\)", r"void GsCore::load_state\([^)]*\)", r"void GsCore::start_transfer\([^)]*\)",
               r"void GsCore::write_image\([^)]*\)", r"void GsCore::write_hwreg_impl\([^)]*\)", r"void GsCore::read_image\([^)]*\)"):

@@ -81,14 +81,15 @@ if [ -n "${SKIP_PC:-}" ]; then
 	echo "SKIP_PC: pulado"
 else
 	# Uma falha aqui nao impede o .xex: o que aparecer fica no diagnostico
-	rm -rf "$WORK/pc-saida" "$OUT/tela_pc.png"
+	rm -rf "$WORK/pc-saida" "$OUT/tela_pc.png" "$OUT/tela_gpu.png"
 	same_source "$WORK/pc"
 	if cmake -S "$SRC" -B "$WORK/pc" -G Ninja -DP3FES_DECOMP="$WORK/decomp" >/dev/null && build "$WORK/pc" p3boot; then
 		CODE=0
-		timeout -k 5 300 "$WORK/pc/p3boot" --disc "$ISO" --vblanks 1800 --out "$WORK/pc-saida" >"$WORK/diagnostico" 2>&1 || CODE=$?
+		timeout -k 5 300 "$WORK/pc/p3boot" --disc "$ISO" --vblanks 1800 --gpu --out "$WORK/pc-saida" >"$WORK/diagnostico" 2>&1 || CODE=$?
 		{ head -c 1000000 "$WORK/diagnostico"; echo; echo "== fim do registro:"; tail -n 15 "$WORK/diagnostico"
 		  echo "== codigo de saida $CODE (0: rodou os 1800 quadros; 124: passou de 5 minutos)"; } >"$OUT/diagnostico.txt"
 		if [ -f "$WORK/pc-saida/frame.png" ]; then cp "$WORK/pc-saida/frame.png" "$OUT/tela_pc.png"; fi
+		if [ -f "$WORK/pc-saida/frame_gpu.png" ]; then cp "$WORK/pc-saida/frame_gpu.png" "$OUT/tela_gpu.png"; fi
 		tail -n 6 "$OUT/diagnostico.txt" | cut -c1-300
 	else
 		echo "O teste do PC nao compilou; sigo para o Xbox 360." | tee "$OUT/diagnostico.txt"

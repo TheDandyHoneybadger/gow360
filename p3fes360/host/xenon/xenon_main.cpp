@@ -6,12 +6,15 @@
 // Hold Back + Start + LB + RB for two seconds to leave.
 //
 // The console's six hardware threads: the game on 0, VU1 on 2, the GS rasteriser on 4, the screen on 3, sound on 5.
+#include "gpu/renderer.h"
 #include "machine.h"
 #include "p3fes/gs/gs_output.h"
 #include "p3fes/gs/gs_pipeline.h"
 #include "p3fes360/compose.h"
+#include "p3fes360/draws.h"
 #include "screen.h"
 #include "sound.h"
+#include "xenos.h"
 
 #include "xsdk/kernel.h"
 #include "xsdk/thread.h"
@@ -22,12 +25,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 
 extern "C" {
@@ -52,6 +57,7 @@ struct Settings {
     std::string disc = "p3fes.iso", card = "p3fes.ps2";
     unsigned threads = 2;    // threads=0..2: GsPipelineOptions::threads
     unsigned raster = 3;     // raster=0..3: threads that help the GS draw
+    bool gpu = true;         // gpu=0|1: draw by software, exactly and slowly, or on the GPU
     bool smoke = false;      // smoke: run without a disc, till the program misses its data
     bool wide = false;       // wide: stretch the 4:3 picture over the whole screen
     bool mute = false;       // mute
@@ -75,6 +81,7 @@ Settings read_settings() {
         else if (key == "card") s.card = v;
         else if (key == "threads") s.threads = std::min(2u, static_cast<unsigned>(std::atoi(v.c_str())));
         else if (key == "raster") s.raster = std::min(3u, static_cast<unsigned>(std::atoi(v.c_str())));
+        else if (key == "gpu") s.gpu = on;
         else if (key == "smoke") s.smoke = on;
         else if (key == "wide") s.wide = on;
         else if (key == "mute") s.mute = on;
@@ -171,6 +178,12 @@ class Pacer {
 public:
     Pacer(p3fes360::Machine& m, p3fes360::Screen& screen, const Settings& s) : m_(m), screen_(screen), s_(s) {}
 
+    // The GPU draws what the GS does from here on, both on the GS's thread. Before the game runs.
+    void draw_on(p3fes360::gpu::Renderer* renderer, p3fes360::Xenos* gpu) {
+        renderer_ = renderer;
+        gpu_ = gpu;
+    }
+
     void tick() {
         const prof::Scope zone(prof::Zone::Present);  // of the breakdown: at the game's own speed, waiting for the next blank
         const u64 t0 = now_us();
@@ -198,8 +211,13 @@ private:
         auto compose = [this, &gs, regs] {
             {
                 const prof::Scope zone(prof::Zone::GsCrtc);
+                if (renderer_) {
+                    renderer_->present(regs, s_.wide);
+                    presented_.fetch_add(1, std::memory_order_relaxed);
+                } else {
                 if (!p3fes360::compose_quick(gs.core().mem(), regs, picture_)) picture_ = gs::compose(gs.core().mem(), regs);
                 screen_.show(picture_);
+                }
             }
             {
                 const std::lock_guard lock(m_done_);
@@ -246,8 +264,13 @@ private:
         const double secs = static_cast<double>(t - said_) / 1e6, game = static_cast<double>(cycles - said_cycles_) / kEeHz;
         std::printf("[main] blank %llu: %.1f%% of full speed, %.1f%% of the time at work, %.1f%% waiting for the drawing, %u pictures shown, %u dropped\n",
                     static_cast<unsigned long long>(vblanks), 100.0 * game / secs, 100.0 - static_cast<double>(waited_) / 1e4 / secs, static_cast<double>(drawing_) / 1e4 / secs,
-                    screen_.pictures_shown(), screen_.pictures_dropped());
+                    screen_.pictures_shown() + presented_.load(std::memory_order_relaxed), screen_.pictures_dropped());
         std::printf("[time] %s\n", m_.where_time_went().c_str());
+        if (renderer_) {
+            auto tell = [this] { std::printf("[gpu] %s; %s\n", renderer_->report().c_str(), gpu_->report().c_str()); };
+            if (gs::GsPipeline* pipe = m_.gs().pipeline()) pipe->call_on_gs(tell);
+            else tell();
+        }
         std::fflush(stdout);
         said_ = t;
         said_cycles_ = cycles;
@@ -264,6 +287,9 @@ private:
     std::mutex m_done_;
     std::condition_variable composed_;
     gs::Frame picture_;  // the GS's thread's
+    p3fes360::gpu::Renderer* renderer_ = nullptr;
+    p3fes360::Xenos* gpu_ = nullptr;
+    std::atomic<unsigned> presented_{0};
     unsigned asked_ = 0, done_ = 0;  // pictures
     bool anchored_ = false;
 };
@@ -289,7 +315,8 @@ int main() {
     const bool console = can_write_here();
     rt_fiber_threads = s.fibers >= 0 ? s.fibers : !console;
     if (!console && s.card.find(':') == std::string::npos) s.card = "cache:\\" + s.card;
-    std::printf("[main] %s; card %s, %u graphics threads, %u to help draw\n", console ? "console" : "game: is read-only (Xenia?)", s.card.c_str(), s.threads, s.raster);
+    std::printf("[main] %s; card %s, %u graphics threads, drawing by %s\n", console ? "console" : "game: is read-only (Xenia?)", s.card.c_str(), s.threads,
+                s.gpu ? "the GPU" : ("software and " + std::to_string(s.raster) + " more threads").c_str());
 
     static p3fes360::Screen screen;
     static p3fes360::Sound sound;
@@ -306,7 +333,7 @@ int main() {
     o.gs_threads = s.threads;
     // Beside the GS's own thread (4): the sound's and the screen's, which mostly wait, then the one next to the game's.
     static constexpr unsigned kHelpers[] = {5, 3, 1};
-    o.raster_on.assign(kHelpers, kHelpers + s.raster);
+    if (!s.gpu) o.raster_on.assign(kHelpers, kHelpers + s.raster);
     o.log = [](const std::string& line) { std::printf("%s\n", line.c_str()); };
     o.on_vblank = [&] { pacer.tick(); };
     if (!s.mute && sound.open(5)) o.audio = &sound;
@@ -315,7 +342,25 @@ int main() {
         std::exit(1);
     }
     screen.say("");
+    p3fes360::Xenos gpu;
+    std::unique_ptr<p3fes360::gpu::Renderer> renderer;
+    if (s.gpu) {
+        if (screen.lend(p3fes360::gpu::kDisplayW, p3fes360::gpu::kDisplayH) && gpu.open()) {
+            renderer = std::make_unique<p3fes360::gpu::Renderer>(m.gs().core(), gpu, [](const std::string& line) { std::printf("[gpu] %s\n", line.c_str()); });
+            pacer.draw_on(renderer.get(), &gpu);
+        } else {
+            std::printf("[main] drawing by software: the GPU cannot be used\n");
+            screen.take_back();
+            p3fes360::raster_helpers(s.raster, kHelpers);
+        }
+    }
     const hle::RunResult r = m.run();
+    if (renderer) {  // the GS's thread is gone
+        pacer.draw_on(nullptr, nullptr);
+        renderer.reset();
+        gpu.close();
+        screen.take_back();
+    }
     if (r.status != hle::RunStatus::Stopped) explain(screen, r.status == hle::RunStatus::Fatal ? "The game stopped: " + m.fatal() : "The game ended.");
     sound.report();
     sound.close();
