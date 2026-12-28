@@ -73,6 +73,173 @@ p3fes::rt::Fn p3fes::rt::lookup_func(std::uint32_t va) {{
 }}
 """
 
+# Drawing by draw state instead of by primitive (overlay/p3fes360/draws.h).
+GATHER_API = """
+    // Between gather_draws(true) and (false) primitives wait for others of their state. Whatever reads or writes local
+    // memory or the CLUT from outside this class calls flush_draws() first.
+    void gather_draws(bool on) {
+        if (!on) flush_draws();
+        gathering_ = on;
+    }
+    void flush_draws();
+
+private:
+    bool gathering_ = false;
+    struct Gathered;
+    std::shared_ptr<Gathered> gathered_;
+    void gather(u32 count);
+"""
+GATHER_RASTER_H = """
+// `n` primitives of three vertices' room each, in order, as `rasterize` one by one; their pixels lie within
+// [x0, x1] x [y0, y1], about `area` of them. Rows go to several threads where that cannot change the result.
+struct DrawBox {
+    s32 x0 = 0, y0 = 0, x1 = -1, y1 = -1;
+    u64 area = 0;
+};
+void rasterize_all(GsMemory& mem, const std::array<u16, 512>& clut, const DrawState& ds, const GsVertex* v, u32 n, u32 count,
+                   const DrawBox& box, GsCoreStats& stats);
+bool rows_independent(const DrawState& ds, const DrawBox& box);
+"""
+GATHER_RASTER_CPP = """
+namespace {
+
+struct Bytes {
+    u32 from = 0, to = 0;
+    bool meets(const Bytes& o) const noexcept { return from < o.to && o.from < to; }
+};
+
+// The local memory a w x h piece of a buffer from (0, 0) can touch; false when it goes past the end and round.
+bool bytes_of_buffer(u32 psm, u32 bp, u32 bw, u32 w, u32 h, Bytes& out) noexcept {
+    const bool t4 = psm == 0x14, t8 = psm == 0x13;
+    const u32 pw = t4 || t8 ? 128 : 64, ph = t4 ? 128 : t8 || is16(psm) ? 64 : 32;
+    if (t4 || t8) bw >>= 1;
+    out.from = bp * kBlockBytes;
+    out.to = out.from + (((h - 1) / ph) * bw + (w - 1) / pw + 1) * kPageBytes;
+    return out.to <= kVramBytes;
+}
+
+template <class F>
+void each(const GsVertex* v, u32 n, F f) {
+    for (u32 i = 0; i < n; ++i) f(v + i * 3);
+}
+
+void rasterize_rows(GsMemory& mem, const std::array<u16, 512>& clut, const DrawState& ds, const GsVertex* v, u32 n, u32 count,
+                    GsCoreStats& stats, u32 row, u32 rows) {
+    Raster r(mem, clut, ds, stats);
+    r.only_rows(row, rows);
+    if (r.generic_planes()) {
+        if (ds.tme) each(v, n, [&](const GsVertex* p) { draw<DynSampler, true>(r, DynSampler{}, ds, p, count); });
+        else each(v, n, [&](const GsVertex* p) { draw<NoSampler, true>(r, NoSampler{}, ds, p, count); });
+        return;
+    }
+    if (!ds.tme) return each(v, n, [&](const GsVertex* p) { draw<NoSampler, false>(r, NoSampler{}, ds, p, count); });
+    each(v, n, [&](const GsVertex* p) {
+        if (draw_static<0x13>(r, ds, p, count) || draw_static<0x14>(r, ds, p, count) || draw_static<0x00>(r, ds, p, count)) return;
+        draw<DynSampler, false>(r, DynSampler{}, ds, p, count);
+    });
+}
+
+} // namespace
+
+// Rows can be drawn in any order when no two of them, nor the depth buffer nor the texture, share memory.
+bool rows_independent(const DrawState& ds, const DrawBox& box) {
+    Bytes fb, zb;
+    const u32 w = static_cast<u32>(box.x1) + 1, h = static_cast<u32>(box.y1) + 1;
+    if (box.x1 < 0 || box.y1 < 0 || w > ds.fbw * 64) return false;
+    if (!psm_valid(ds.fpsm) || ds.fpsm == 0x13 || ds.fpsm == 0x14) return false;
+    if (!bytes_of_buffer(ds.fpsm, ds.fbp, ds.fbw, w, h, fb)) return false;
+    const bool depth = !ds.zmsk || ds.ztst != 1;
+    if (depth && (!psm_valid(ds.zpsm) || !bytes_of_buffer(ds.zpsm, ds.zbp, ds.fbw, w, h, zb) || fb.meets(zb))) return false;
+    if (!ds.tme) return true;
+    const TexState& t = ds.tex;
+    if (!psm_valid(t.psm) || t.mxl > 6) return false;
+    for (u32 i = 0; i <= t.mxl; ++i) {
+        const TexLevel& L = t.level[i];
+        Bytes tex;
+        // Region modes address up to 1023 whatever the texture's size; beyond 2047 an address goes round.
+        const u32 tw = t.wms < 2 ? 1u << L.tw : t.wms == 2 ? std::max(t.minu, t.maxu) + 1 : 1024;
+        const u32 th = t.wmt < 2 ? 1u << L.th : t.wmt == 2 ? std::max(t.minv, t.maxv) + 1 : 1024;
+        if (!bytes_of_buffer(t.psm, L.tbp, L.tbw, tw, th, tex) || tex.meets(fb) || (depth && tex.meets(zb))) return false;
+    }
+    return true;
+}
+
+void rasterize_all(GsMemory& mem, const std::array<u16, 512>& clut, const DrawState& ds, const GsVertex* v, u32 n, u32 count,
+                   const DrawBox& box, GsCoreStats& stats) {
+    if (!psm_valid(ds.fpsm) || (ds.tme && !psm_valid(ds.tex.psm))) stats.invalid_psm += n;
+    const u32 threads = p3fes360::raster_helpers() + 1;
+    if (threads == 1 || box.area < 6000 || box.area < u64{n} * 24 || !rows_independent(ds, box))
+        return rasterize_rows(mem, clut, ds, v, n, count, stats, 0, 1);
+    swizzle_tables();
+    std::array<GsCoreStats, 6> each_stats{};
+    p3fes360::raster_share([&](unsigned k) { rasterize_rows(mem, clut, ds, v, n, count, each_stats[k], k, threads); });
+    for (const GsCoreStats& s : each_stats) stats.pixels_written += s.pixels_written;
+}
+"""
+GATHER_CORE_CPP = """
+struct GsCore::Gathered {
+    detail::DrawState ds;
+    detail::DrawBox box;
+    std::vector<GsVertex> v;
+    u64 generation = 0;
+    u32 n = 0, count = 0;
+};
+
+void GsCore::flush_draws() {
+    if (!gathered_ || !gathered_->n) return;
+    Gathered& g = *gathered_;
+    const prof::Scope prof_zone(prof::Zone::GsRaster);
+    detail::rasterize_all(mem_, clut_, g.ds, g.v.data(), g.n, g.count, g.box, stats_);
+    g.n = 0;
+    g.v.clear();
+    g.box = {};
+}
+
+void GsCore::gather(u32 count) {
+    if (!gathered_) gathered_ = std::make_shared<Gathered>();
+    Gathered& g = *gathered_;
+    if (g.generation != state_gen_) {
+        const detail::DrawState ds = detail::decode_draw_state(r_);
+        if (!g.generation || !(ds == g.ds)) {
+            flush_draws();
+            g.ds = ds;
+            g.count = count;
+        }
+        g.generation = state_gen_;
+    }
+    const detail::DrawState& ds = g.ds;
+    s32 x0 = 1 << 20, y0 = 1 << 20, x1 = -(1 << 20), y1 = -(1 << 20);
+    for (u32 i = 0; i < count; ++i) {
+        const s32 x = (static_cast<s32>(queue_[i].x) - ds.ofx) >> 4, y = (static_cast<s32>(queue_[i].y) - ds.ofy) >> 4;
+        x0 = std::min(x0, x);
+        y0 = std::min(y0, y);
+        x1 = std::max(x1, x + 1);
+        y1 = std::max(y1, y + 1);
+    }
+    x0 = std::max(x0, ds.scax0), y0 = std::max(y0, ds.scay0);
+    x1 = std::min(x1, std::min(ds.scax1, 2047)), y1 = std::min(y1, std::min(ds.scay1, 2047));
+    if (x0 > x1 || y0 > y1) return;  // nothing of it can be seen
+    g.box.x0 = std::min(g.box.x0, x0), g.box.y0 = std::min(g.box.y0, y0);
+    g.box.x1 = std::max(g.box.x1, x1), g.box.y1 = std::max(g.box.y1, y1);
+    const u64 area = static_cast<u64>(x1 - x0 + 1) * static_cast<u64>(y1 - y0 + 1);
+    g.box.area += ds.prim == 6 ? area : ds.prim < 3 ? static_cast<u64>(std::max(x1 - x0, y1 - y0) + 1) : area / 2;
+    g.v.insert(g.v.end(), queue_.begin(), queue_.end());
+    if (++g.n == 1024) flush_draws();
+}
+"""
+
+
+def gather_draws(t, name):
+    t = sub(t, r"(#include <algorithm>\n)", r"#include <memory>\n#include <vector>\n\1", 1, name)
+    t = sub(t, r"\nvoid GsCore::draw_queue\(\) \{", lambda m: GATHER_CORE_CPP + m[0], 1, name)
+    t = sub(t, r"(\n    if \(!software_raster_\) return;)", r"\1\n    if (gathering_) return gather(count);", 1, name)
+    # A new state of the GS, a transfer and a CLUT load come after what was drawn before them.
+    for f in (r"void GsCore::reset\(\)", r"void GsCore::load_state\([^)]*\)", r"void GsCore::start_transfer\([^)]*\)",
+              r"void GsCore::write_image\([^)]*\)", r"void GsCore::write_hwreg_impl\([^)]*\)", r"void GsCore::read_image\([^)]*\)"):
+        t = sub(t, r"(\n" + f + r" \{)", r"\1\n    flush_draws();", 1, name)
+    # ... but a CLUT load that TEX0 says is not needed is none.
+    return sub(t, r"(\n    \+\+stats_\.clut_loads;)", r"\n    flush_draws();\1", 1, name)
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
@@ -92,7 +259,7 @@ def main():
             dst.write_text(text, encoding="utf-8")
 
     guest = "::p3fes::guest_copy("
-    for f in ("p3fes/ee_types.h", "p3fes360/words.h", "p3fes360/place.h"):
+    for f in ("p3fes/ee_types.h", "p3fes360/words.h", "p3fes360/place.h", "p3fes360/draws.h"):
         save(f, (HERE / "overlay" / f).read_text(encoding="utf-8"))
 
     # EEMemory::read / write: values in guest order.
@@ -155,10 +322,24 @@ def main():
     # GS: image data as native quadwords, local memory as bytes.
     name = "runtime/gs/gs_core.cpp"
     t = sub(load(name), r"std::memcpy\(m \+ a,", guest + "m + a,", 2, name)
-    save("gs/gs_core.cpp", sub(t, r"\.u8\[hi \* 2u\]", ".u16[hi]", 1, name))
+    t = sub(t, r"\.u8\[hi \* 2u\]", ".u16[hi]", 1, name)
+    save("gs/gs_core.cpp", gather_draws(t, name))
+    name = "runtime/include/p3fes/gs/gs_core.h"
+    t = sub(load(name), r"\nprivate:\n    void write_reg_impl", GATHER_API + "\nprivate:\n    void write_reg_impl", 1, name)
+    save("p3fes/gs/gs_core.h", sub(t, r"(#include <functional>\n)", r"\1#include <memory>\n", 1, name))
+    name = "runtime/gs/gs_raster.h"
+    t = sub(load(name), r"\n(struct (TexLevel|TexState|DrawState) \{)", r"\n\1\n    bool operator==(const \2&) const = default;", 3, name)
+    save("gs/gs_raster.h", sub(t, r"\nDrawState decode_draw_state", GATHER_RASTER_H + r"\nDrawState decode_draw_state", 1, name))
     name = "runtime/gs/gs_raster.cpp"
     t = sub(load(name), r"std::memcpy\(&h,", guest + "&h,", 2, name)
-    save("gs/gs_raster.cpp", sub(t, r"std::memcpy\(m\.data", guest + "m.data", 1, name))
+    t = sub(t, r"std::memcpy\(m\.data", guest + "m.data", 1, name)
+    t = sub(t, r"(    bool row_visible\(s32 y\) const noexcept \{\n)",
+            r"\1        if (rows_ > 1 && static_cast<u32>(y >> 3) % rows_ != row_) return false;  // another thread's\n", 1, name)
+    t = sub(t, r"(    bool generic_planes\(\) const noexcept)",
+            r"    void only_rows(u32 k, u32 n) noexcept { row_ = k, rows_ = n; }\n\1", 1, name)
+    t = sub(t, r"\n    u64 pixels_ = 0;", r"\n    u32 row_ = 0, rows_ = 1;\n    u64 pixels_ = 0;", 1, name)
+    t = sub(t, r"\nu32 sample_texture\(", lambda m: GATHER_RASTER_CPP + m[0], 1, name)
+    save("gs/gs_raster.cpp", sub(t, r"(#include <algorithm>\n)", r'#include "p3fes360/draws.h"\n\n\1', 1, name))
     name = "runtime/gs/gs_stream.cpp"  # recordings stay in host order: they are read back by the same build
     save("gs/gs_stream.cpp", sub(load(name), r"put\(q\.u8, 16\)", "put(&q, 16)", 2, name))
 
@@ -178,7 +359,12 @@ def main():
     # The console keeps a new thread on its creator's hardware thread until it moves.
     t = sub(t, r"\[this\] \{ (vu|gs)_thread\(\); \}",
             lambda m: f"[this] {{ {port}place_worker({'2' if m[1] == 'vu' else '4'}); {m[1]}_thread(); }}", 2, name)
-    save("gs/gs_pipeline.cpp", words + "#include \"p3fes360/place.h\"\n" + t)
+    # What a batch of commands draws is gathered; nobody else looks at the GS's memory before the batch is published.
+    t = sub(t, r"(\n    const prof::Scope zone\(prof::Zone::Vif1\);)",
+            r"\1\n    const ::p3fes360::GatherDraws gather(opt_.threads != 2 ? &core_ : nullptr);", 1, name)
+    t = sub(t, r"(\n            const prof::Scope zone\(prof::Zone::Gif\);)", r"\1\n            const ::p3fes360::GatherDraws gather(&core_);", 1, name)
+    t = sub(t, r"(\n        )(\(\*f\)\(\);)", r"\1core_.flush_draws();\1\2", 1, name)
+    save("gs/gs_pipeline.cpp", words + "#include \"p3fes360/place.h\"\n#include \"p3fes360/draws.h\"\n" + t)
 
     # VU1 data and micro memory are bytes; the VI register snapshots are not.
     name = "runtime/vu1/vu1_interp.cpp"

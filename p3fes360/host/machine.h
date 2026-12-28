@@ -10,10 +10,12 @@
 #include "p3fes/hle/kernel.h"
 #include "p3fes/hle/sif/sif.h"
 #include "p3fes/ipu/ipu_system.h"
+#include "p3fes/prof.h"
 
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace p3fes360 {
 
@@ -25,6 +27,7 @@ struct MachineOptions {
     std::string memcard;  // 8 MB image of the card in slot 1, made when missing; empty: no card
     bool smoke = false;   // neither: the program starts on empty RAM
     unsigned gs_threads = 0;  // GsPipelineOptions::threads
+    std::vector<unsigned> raster_on;  // a thread that helps the GS draw for each: the console's hardware thread it runs on
     audio::AudioSink* audio = nullptr;
     std::function<void(const std::string&)> log;  // may be empty
     // Every vertical blank, on the machine's thread and between two of its instructions.
@@ -38,6 +41,8 @@ public:
     // Until request_stop from on_vblank, the end of the program or an error, told by fatal().
     hle::RunResult run();
     const std::string& fatal() const { return fatal_; }
+    // What each thread did since the last call, from the most to the least, in percent of its time.
+    std::string where_time_went();
 
     EEMemory& mem() { return *mem_; }
     EEContext& ctx() { return *ctx_; }
@@ -53,6 +58,7 @@ private:
     std::string fatal_;
     u32 entry_ = 0x00100008u;
     u64 vblanks_ = 0;
+    u64 ticks_[3][prof::kZones] = {};
     std::unique_ptr<EEMemory> mem_;
     std::unique_ptr<EEContext> ctx_;
     std::unique_ptr<hle::Kernel> kernel_;

@@ -7,7 +7,9 @@
 #include "p3fes/rt/rt_adapter.h"
 #include "p3fes/rt_hooks.h"
 #include "p3fes_recomp_rt.h"
+#include "p3fes360/draws.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -152,6 +154,7 @@ std::string Machine::init(MachineOptions o) {
         }
         return ~0ull;
     });
+    raster_helpers(static_cast<unsigned>(opt_.raster_on.size()), opt_.raster_on.data());
     if (opt_.gs_threads) {
         gs::GsPipelineOptions po;
         po.threads = opt_.gs_threads;
@@ -161,12 +164,44 @@ std::string Machine::init(MachineOptions o) {
     return {};
 }
 
+std::string Machine::where_time_went() {
+    static constexpr const char* kThreads[] = {"game", "vu1", "gs"};
+    const prof::State* states[] = {&prof::g_prof, &prof::g_prof_threads[0], &prof::g_prof_threads[1]};
+    std::string out;
+    for (unsigned t = 0; t < 3; ++t) {
+        u64 spent[prof::kZones], all = 0;
+        for (unsigned z = 0; z < prof::kZones; ++z) {
+            const u64 now = states[t]->ticks[z];
+            spent[z] = now - ticks_[t][z];
+            ticks_[t][z] = now;
+            all += spent[z];
+        }
+        if (!all) continue;
+        out += (out.empty() ? "" : "; ") + std::string(kThreads[t]) + ":";
+        for (unsigned n = 0; n < 7; ++n) {  // the largest first
+            const unsigned z = static_cast<unsigned>(std::max_element(spent, spent + prof::kZones) - spent);
+            const unsigned percent = static_cast<unsigned>((spent[z] * 100 + all / 2) / all);
+            if (!percent) break;
+            // A worker's host zone is what it does between batches: waiting too.
+            out += " " + std::string(prof::zone_name(z)) + " " + std::to_string(percent) + "%";
+            spent[z] = 0;
+        }
+    }
+    return out;
+}
+
 hle::RunResult Machine::run() {
+    // Where the time goes: the decomp's zones, on the processor's own counter, which costs far less than the clock.
+    for (prof::State* s : {&prof::g_prof, &prof::g_prof_threads[0], &prof::g_prof_threads[1]}) {
+        s->tsc = s->on = true;
+        s->last = prof::now();
+    }
     set_hooks(&kernel_->hooks());
     rt::bind_context(ctx_.get());
     kernel_->start(rt::lookup_func(entry_));
     const hle::RunResult r = kernel_->run_until(nullptr);
     gs_->stop_pipeline();
+    raster_helpers(0);
     if (opt_.audio) opt_.audio->flush();
     set_hooks(nullptr);
     return r;

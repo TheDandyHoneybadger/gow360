@@ -4,7 +4,7 @@ Camada big-endian para rodar no Xenon o código do
 [P3FES-Decompilation](https://github.com/C-GBL/P3FES-Decompilation) (testado no commit `78bb577`).
 
 **Ainda não é jogável.** O `p3fes.xex` compila (29 MB: jogo, kernel, IOP, GS por software, VU1, IPU, vídeo, som e
-controle), mas nunca rodou num console nem no Xenia, e o boot com uma cópia do jogo ainda não foi testado.
+controle), e o jogo inicia com a cópia do usuário no PC e no Xenia, devagar. Num console ainda não foi testado.
 
 Aqui só há código nosso. O decomp não declara licença para o próprio código, então nada dele é copiado: o
 `prepare.py` adapta os arquivos necessários a partir do **seu** checkout, na pasta de build. O jogo também vem da sua
@@ -59,13 +59,15 @@ python3 tools/split_iso.py jogo.iso pasta
 Num console RGH/JTAG, ponha `p3fes.xex` e os pedaços `p3fes.iso.000`, `.001`... na mesma pasta (o disco do console não
 aceita arquivos acima de 4 GB). O `.xex` contém o código do jogo: não o publique.
 
-O cartão de memória é `p3fes.ps2`, criado sozinho. O log é `p3fes.log`; a cada 5 segundos ele diz a velocidade.
+O cartão de memória é `p3fes.ps2`, criado sozinho. O log é `p3fes.log`; a cada 5 segundos ele diz a velocidade e
+o que ocupou cada thread (`[time]`: `ee` é o código do jogo, `ipu` o vídeo, `gs_raster` o desenho, `gs_wait` espera).
 Back+Start+LB+RB por 2 segundos sai do jogo. Um `p3fes.txt` opcional, com uma opção por linha, muda o resto:
 
 | Opção | Efeito |
 |---|---|
 | `disc=ARQ`, `card=ARQ` | outros nomes para o disco e o cartão |
 | `threads=0`, `1` ou `2` | threads do vídeo por software (padrão 2) |
+| `raster=0` a `3` | threads que ajudam a desenhar (padrão 2) |
 | `wide` | estica a imagem 4:3 na tela toda |
 | `mute` | sem som |
 | `unpaced` | sem limite de velocidade, para medir |
@@ -108,13 +110,15 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
 - `host/`: a máquina montada (`machine.cpp`), o `p3boot` e o `game_diff`; em `host/xenon`, o programa do console.
 - `compat/xenon_tls.cpp`: na toolchain do console, a memória `thread_local` era liberada antes de seus destrutores
   rodarem, o que quebrava o fim das threads do vídeo. O arquivo acerta a ordem.
+- `compat/draws.cpp`: as primitivas do GS com o mesmo estado são desenhadas juntas e, quando nada se sobrepõe na memória
+  de vídeo, por várias threads, uma faixa de linhas cada. O `draws_test` compara com o desenho original, pixel a pixel.
 - No console: jogo na thread de hardware 0, VU1 na 2, imagem na 3, GS na 4 e som na 5.
 
 ## Resultados
 
 | Medida | Resultado |
 |---|---|
-| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 14 de 14 executáveis, no x86, no PowerPC Linux (qemu) e com o compilador do console (qemu, kernel substituto) |
+| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 15 de 15 executáveis, no x86, no PowerPC Linux (qemu) e com o compilador do console (qemu, kernel substituto) |
 | Cada função do jogo com estado aleatório, x86 contra PowerPC | 929.472 execuções idênticas (64 sementes) |
 | O mesmo, x86 contra o código do console | 14.523 execuções idênticas (1 semente) |
 | Alcance da comparação com 64 sementes | 12.272 de 14.523 entradas foram até o fim ao menos uma vez; as outras param antes nos dois |
@@ -127,8 +131,7 @@ Não testado: vídeo, som, controle, disco e threads num console de verdade; o j
 
 ## O que falta, em ordem
 
-1. **Boot com o jogo:** rodar o `p3boot` ou o `.xex` com a sua cópia e corrigir o que aparecer.
-2. **Velocidade:** o maior risco. O próprio decomp diz que o código do jogo na thread do EE é o gargalo no PC, e um
-   núcleo do Xenon é bem mais lento. O `p3fes.log` dá a primeira medida.
-3. **Vídeo no Xenos:** hoje o GS é todo por software. O renderer do decomp usa D3D11 com rasterizer-ordered views, que o
+1. **Velocidade:** no Xenia, 18% a 45% da original nas telas iniciais, antes do desenho em várias threads. O `[time]`
+   do `p3fes.log` diz o que atacar.
+2. **Vídeo no Xenos:** hoje o GS é todo por software. O renderer do decomp usa D3D11 com rasterizer-ordered views, que o
    Xenos não tem. É preciso um renderer novo; o do gow360 serve de base, mas o GS do PS2 não é a GE do PSP.

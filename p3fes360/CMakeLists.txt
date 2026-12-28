@@ -18,8 +18,16 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 set(BE ${CMAKE_BINARY_DIR}/be)
 execute_process(COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/prepare.py --decomp ${D} --out ${BE}
                 COMMAND_ERROR_IS_FATAL ANY)
+# An adapted header that is new takes the place of the decomp's, which ninja cannot know: what is built is out of date.
+file(GLOB_RECURSE ADAPTED RELATIVE ${BE} ${BE}/*.h)
+if((DEFINED ADAPTED_HEADERS OR EXISTS ${CMAKE_BINARY_DIR}/.ninja_log) AND NOT ADAPTED_HEADERS STREQUAL ADAPTED)
+  message(STATUS "the set of adapted headers changed: everything is built again")
+  file(GLOB BUILT ${CMAKE_BINARY_DIR}/CMakeFiles/*.dir)
+  file(REMOVE_RECURSE ${BUILT})
+endif()
+set(ADAPTED_HEADERS "${ADAPTED}" CACHE INTERNAL "the headers prepare.py adapted last time")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  prepare.py overlay/p3fes/ee_types.h overlay/p3fes360/words.h overlay/p3fes360/place.h)
+  prepare.py overlay/p3fes/ee_types.h overlay/p3fes360/words.h overlay/p3fes360/place.h overlay/p3fes360/draws.h)
 
 # The adapted headers first, then the decomp's own. The FPU model works on exact bits, so no contraction to fmadd.
 include_directories(BEFORE ${BE})  # before any directory a target adds itself
@@ -79,7 +87,7 @@ add_library(p3_gs STATIC
   ${BE}/gs/gs_mem.cpp ${BE}/gs/gs_core.cpp ${BE}/gs/gs_raster.cpp ${BE}/gs/gs_stream.cpp ${BE}/gs/vif1.cpp
   ${BE}/gs/gs_pipeline.cpp ${G}/gs_raster_ref.cpp ${G}/gs_priv.cpp ${G}/gs_output.cpp ${G}/gif.cpp ${G}/gs_system.cpp
   ${G}/gs_state.cpp ${G}/gs_selftest.cpp ${G}/gs_ops.cpp
-  ${V}/vu1_decode.cpp ${V}/vu1_qtiming.cpp ${V}/vu1_aot_none.cpp ${BE}/vu1/vu1_interp.cpp ${BE}/vu1/vu1_aot.cpp
+  ${V}/vu1_decode.cpp ${V}/vu1_qtiming.cpp ${V}/vu1_aot_none.cpp compat/draws.cpp ${BE}/vu1/vu1_interp.cpp ${BE}/vu1/vu1_aot.cpp
   ${BE}/vu1/vu1_profile.cpp)
 target_include_directories(p3_gs PUBLIC ${G} ${V})
 find_package(Threads REQUIRED)
@@ -169,6 +177,7 @@ target_compile_definitions(audio_tests PRIVATE P3FES_TEST_TMP_DIR="${CMAKE_BINAR
 p3_lib_test(gs_tests p3_gs ${BE}/tests/gs/gs_test_main.cpp ${BE}/tests/gs/test_gs_mem.cpp ${BE}/tests/gs/test_gif.cpp ${BE}/tests/gs/test_gs_draw.cpp
   ${BE}/tests/gs/test_gs_tex.cpp ${BE}/tests/gs/test_gs_fast.cpp ${BE}/tests/gs/test_vif1.cpp ${BE}/tests/gs/test_gs_priv.cpp
   ${BE}/tests/gs/test_gs_output.cpp ${BE}/tests/gs/test_gs_stream.cpp ${BE}/tests/gs/test_gs_pipeline.cpp)
+p3_lib_test(draws_test p3_gs tests/draws.cpp)
 p3_lib_test(vu1_tests p3_gs ${BE}/tests/vu1/vu1_test_main.cpp ${BE}/tests/vu1/test_vu1_decode.cpp ${BE}/tests/vu1/test_vu1_census.cpp
   ${BE}/tests/vu1/test_vu1_semantics.cpp ${BE}/tests/vu1/test_vu1_batch.cpp)
 p3_lib_test(ipu_tests p3_ipu ${BE}/tests/ipu/main.cpp ${BE}/tests/ipu/test_vlc.cpp ${BE}/tests/ipu/test_idct_iq.cpp ${BE}/tests/ipu/test_csc_pack.cpp

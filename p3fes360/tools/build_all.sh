@@ -37,6 +37,11 @@ build() { # <pasta> <alvo>: se parar (falta de memoria), tenta o que faltou, um 
 		cmake --build "$1" --target "$2" -j 1
 	}
 }
+same_source() { # <pasta de build>: feita de outra copia deste repositorio, o CMake a recusa; recomeca
+	local from
+	from=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$1/CMakeCache.txt" 2>/dev/null || true)
+	if [ -n "$from" ] && [ "$from" != "$SRC" ]; then rm -rf "$1"; fi
+}
 [ -f "$DISC" ] || die "disco nao encontrado: $DISC"
 [ -f "$SRC/../runtime/rt_fiber.c" ] || die "falta o resto do repositorio: baixe o gow360 inteiro, nao so a pasta p3fes360"
 mkdir -p "$WORK" "$OUT"
@@ -77,6 +82,7 @@ if [ -n "${SKIP_PC:-}" ]; then
 else
 	# Uma falha aqui nao impede o .xex: o que aparecer fica no diagnostico
 	rm -rf "$WORK/pc-saida" "$OUT/tela_pc.png"
+	same_source "$WORK/pc"
 	if cmake -S "$SRC" -B "$WORK/pc" -G Ninja -DP3FES_DECOMP="$WORK/decomp" >/dev/null && build "$WORK/pc" p3boot; then
 		CODE=0
 		timeout -k 5 300 "$WORK/pc/p3boot" --disc "$ISO" --vblanks 1800 --out "$WORK/pc-saida" >"$WORK/diagnostico" 2>&1 || CODE=$?
@@ -135,6 +141,7 @@ PYEOF
 make -C "$XSDK" -j "$JOBS" TOOLCHAIN="$XGCC/bin/powerpc-xsdk-elf-" build/libxsdk.a build/host/libxsc.so
 
 step "7/7 Compilando o jogo e o .xex"
+same_source "$WORK/x360"
 cmake -S "$SRC" -B "$WORK/x360" -G Ninja -DP3FES_DECOMP="$WORK/decomp" -DCMAKE_TOOLCHAIN_FILE="$XSDK/cmake/xsdk.cmake" \
 	-DXSDK_TOOLCHAIN="$XGCC" -DXSDK_GLSLANG="$GLSLANG" >/dev/null
 build "$WORK/x360" p3fes

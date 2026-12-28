@@ -1,7 +1,8 @@
 // Runs the game without video, sound or input, from the user's own copy, and leaves what it computed on disk:
-//   p3boot --disc game.iso [--elf SLUS_216.21] [--card FILE] [--threads 0-2] [--vblanks N] [--out DIR] [--trace FILE] [--quiet]
+//   p3boot --disc game.iso [--elf SLUS_216.21] [--card FILE] [--threads 0-2] [--raster 0-5] [--vblanks N] [--out DIR] [--trace FILE] [--quiet]
 // Without --elf the program is the disc's own.
 // DIR ("" for none) receives eeMemory.bin (32 MiB of RAM), gsMemory.bin (4 MiB of GS memory) and frame.png (the picture shown).
+// Every 300 blanks it says where the time went. --raster: threads that help the GS draw.
 // FILE receives a line per vertical blank with hashes of both: the first line that differs between two hosts is where
 // they part. With --smoke instead of --disc the program starts on empty RAM and without a disc: it gets no
 // further than its missing data lets it, but both hosts must get equally far. Everything the game sees is a function of its own cycle count, so runs repeat exactly.
@@ -21,7 +22,7 @@ namespace {
 struct Options {
     std::string elf, disc, card, out = "p3boot-out", trace;
     u64 vblanks = 600;
-    unsigned threads = 0;
+    unsigned threads = 0, raster = 0;
     bool quiet = false, smoke = false;
 };
 
@@ -42,12 +43,13 @@ Options parse(int argc, char** argv) {
             o.smoke = true;
             continue;
         }
-        if (i + 1 >= argc) die("usage: p3boot --disc FILE [--elf FILE] [--card FILE] [--threads 0-2] [--vblanks N] [--out DIR] [--trace FILE] [--quiet]");
+        if (i + 1 >= argc) die("usage: p3boot --disc FILE [--elf FILE] [--card FILE] [--threads 0-2] [--raster 0-5] [--vblanks N] [--out DIR] [--trace FILE] [--quiet]");
         const char* v = argv[++i];
         if (a == "--elf") o.elf = v;
         else if (a == "--disc") o.disc = v;
         else if (a == "--card") o.card = v;
         else if (a == "--threads") o.threads = static_cast<unsigned>(std::atoi(v));
+        else if (a == "--raster") o.raster = static_cast<unsigned>(std::atoi(v));
         else if (a == "--out") o.out = v;
         else if (a == "--trace") o.trace = v;
         else if (a == "--vblanks") o.vblanks = std::strtoull(v, nullptr, 0);
@@ -86,6 +88,7 @@ int main(int argc, char** argv) {
     mo.memcard = opt.card;
     mo.smoke = opt.smoke;
     mo.gs_threads = opt.threads;
+    mo.raster_on.resize(opt.raster);
     if (!opt.quiet) mo.log = [](const std::string& s) { std::fprintf(stderr, "%s\n", s.c_str()); };
     mo.on_vblank = [&] {
         const auto& t = m.kernel().bus().time();
@@ -97,6 +100,7 @@ int main(int argc, char** argv) {
                          static_cast<unsigned long long>(fnv(m.gs().core().mem().data(), gs::kVramBytes)));
             std::fflush(trace);
         }
+        if (!opt.quiet && t.vblanks % 300 == 0) std::fprintf(stderr, "blank %llu: %s\n", static_cast<unsigned long long>(t.vblanks), m.where_time_went().c_str());
         if (t.vblanks >= opt.vblanks) m.kernel().request_stop();
     };
     if (const std::string why = m.init(std::move(mo)); !why.empty()) die(why);

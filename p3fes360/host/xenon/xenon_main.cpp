@@ -21,6 +21,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -48,6 +50,7 @@ namespace {
 struct Settings {
     std::string disc = "p3fes.iso", card = "p3fes.ps2";
     unsigned threads = 2;    // threads=0..2: GsPipelineOptions::threads
+    unsigned raster = 2;     // raster=0..3: threads that help the GS draw
     bool smoke = false;      // smoke: run without a disc, till the program misses its data
     bool wide = false;       // wide: stretch the 4:3 picture over the whole screen
     bool mute = false;       // mute
@@ -70,6 +73,7 @@ Settings read_settings() {
         if (key == "disc") s.disc = v;
         else if (key == "card") s.card = v;
         else if (key == "threads") s.threads = std::min(2u, static_cast<unsigned>(std::atoi(v.c_str())));
+        else if (key == "raster") s.raster = std::min(3u, static_cast<unsigned>(std::atoi(v.c_str())));
         else if (key == "smoke") s.smoke = on;
         else if (key == "wide") s.wide = on;
         else if (key == "mute") s.mute = on;
@@ -167,6 +171,7 @@ public:
     Pacer(p3fes360::Machine& m, p3fes360::Screen& screen, const Settings& s) : m_(m), screen_(screen), s_(s) {}
 
     void tick() {
+        const prof::Scope zone(prof::Zone::Present);  // of the breakdown: at the game's own speed, waiting for the next blank
         const u64 t0 = now_us();
         const auto& time = m_.kernel().bus().time();
         hle::sif::PadInput pad;
@@ -189,9 +194,30 @@ private:
         flips_ = gs.flip_count();
         since_ = 0;
         const gs::DisplayRegs regs = gs.priv().display();
-        auto compose = [this, &gs, regs] { screen_.show(gs::compose(gs.core().mem(), regs)); };
-        if (gs::GsPipeline* pipe = gs.pipeline()) pipe->call_on_gs(compose);
-        else compose();
+        auto compose = [this, &gs, regs] {
+            {
+                const prof::Scope zone(prof::Zone::GsCrtc);
+                screen_.show(gs::compose(gs.core().mem(), regs));
+            }
+            {
+                const std::lock_guard lock(m_done_);
+                ++done_;
+            }
+            composed_.notify_one();
+        };
+        ++asked_;
+        gs::GsPipeline* pipe = gs.pipeline();
+        if (!pipe) return compose();
+        pipe->call_on_gs(compose);
+        // No more than two pictures ahead of the drawing. The pipeline's own limit is a second of them, and once there it
+        // holds the game still until half are drawn: the game ran and stood still by turns.
+        const u64 t0 = now_us();
+        {
+            const prof::Scope zone(prof::Zone::GsWait);
+            std::unique_lock lock(m_done_);
+            composed_.wait(lock, [this] { return asked_ - done_ <= 2; });
+        }
+        drawing_ += now_us() - t0;
     }
 
     // Holds the game's clock to the wall's; one that has fallen behind by a tenth of a second runs on from there.
@@ -213,16 +239,17 @@ private:
 
     void report(u64 cycles, u64 vblanks) {
         const u64 t = now_us();
-        if (!said_) said_ = t, said_cycles_ = cycles, waited_ = 0;
+        if (!said_) said_ = t, said_cycles_ = cycles, waited_ = drawing_ = 0;
         if (t - said_ < 5'000'000) return;
         const double secs = static_cast<double>(t - said_) / 1e6, game = static_cast<double>(cycles - said_cycles_) / kEeHz;
-        std::printf("[main] blank %llu: %.1f%% of full speed, %.1f%% of the time at work, %u pictures shown, %u dropped\n",
-                    static_cast<unsigned long long>(vblanks), 100.0 * game / secs, 100.0 - static_cast<double>(waited_) / 1e4 / secs,
+        std::printf("[main] blank %llu: %.1f%% of full speed, %.1f%% of the time at work, %.1f%% waiting for the drawing, %u pictures shown, %u dropped\n",
+                    static_cast<unsigned long long>(vblanks), 100.0 * game / secs, 100.0 - static_cast<double>(waited_) / 1e4 / secs, static_cast<double>(drawing_) / 1e4 / secs,
                     screen_.pictures_shown(), screen_.pictures_dropped());
+        std::printf("[time] %s\n", m_.where_time_went().c_str());
         std::fflush(stdout);
         said_ = t;
         said_cycles_ = cycles;
-        waited_ = 0;
+        waited_ = drawing_ = 0;
     }
 
     static constexpr u64 kEeHz = 294'912'000;
@@ -231,6 +258,10 @@ private:
     const Settings& s_;
     u64 flips_ = ~0ull, leave_since_ = 0, wall0_ = 0, cycles0_ = 0, waited_ = 0, said_ = 0, said_cycles_ = 0;
     unsigned since_ = 0;
+    u64 drawing_ = 0;
+    std::mutex m_done_;
+    std::condition_variable composed_;
+    unsigned asked_ = 0, done_ = 0;  // pictures
     bool anchored_ = false;
 };
 
@@ -255,7 +286,7 @@ int main() {
     const bool console = can_write_here();
     rt_fiber_threads = s.fibers >= 0 ? s.fibers : !console;
     if (!console && s.card.find(':') == std::string::npos) s.card = "cache:\\" + s.card;
-    std::printf("[main] %s; card %s, %u graphics threads\n", console ? "console" : "game: is read-only (Xenia?)", s.card.c_str(), s.threads);
+    std::printf("[main] %s; card %s, %u graphics threads, %u to help draw\n", console ? "console" : "game: is read-only (Xenia?)", s.card.c_str(), s.threads, s.raster);
 
     static p3fes360::Screen screen;
     static p3fes360::Sound sound;
@@ -270,6 +301,9 @@ int main() {
     o.memcard = s.card;
     o.smoke = s.smoke;
     o.gs_threads = s.threads;
+    // Beside the GS's own thread (4): the sound's and the screen's, which mostly wait, then the one next to the game's.
+    static constexpr unsigned kHelpers[] = {5, 3, 1};
+    o.raster_on.assign(kHelpers, kHelpers + s.raster);
     o.log = [](const std::string& line) { std::printf("%s\n", line.c_str()); };
     o.on_vblank = [&] { pacer.tick(); };
     if (!s.mute && sound.open(5)) o.audio = &sound;
