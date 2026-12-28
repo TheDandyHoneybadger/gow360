@@ -9,6 +9,7 @@
 #include "machine.h"
 #include "p3fes/gs/gs_output.h"
 #include "p3fes/gs/gs_pipeline.h"
+#include "p3fes360/compose.h"
 #include "screen.h"
 #include "sound.h"
 
@@ -50,7 +51,7 @@ namespace {
 struct Settings {
     std::string disc = "p3fes.iso", card = "p3fes.ps2";
     unsigned threads = 2;    // threads=0..2: GsPipelineOptions::threads
-    unsigned raster = 2;     // raster=0..3: threads that help the GS draw
+    unsigned raster = 3;     // raster=0..3: threads that help the GS draw
     bool smoke = false;      // smoke: run without a disc, till the program misses its data
     bool wide = false;       // wide: stretch the 4:3 picture over the whole screen
     bool mute = false;       // mute
@@ -197,7 +198,8 @@ private:
         auto compose = [this, &gs, regs] {
             {
                 const prof::Scope zone(prof::Zone::GsCrtc);
-                screen_.show(gs::compose(gs.core().mem(), regs));
+                if (!p3fes360::compose_quick(gs.core().mem(), regs, picture_)) picture_ = gs::compose(gs.core().mem(), regs);
+                screen_.show(picture_);
             }
             {
                 const std::lock_guard lock(m_done_);
@@ -261,6 +263,7 @@ private:
     u64 drawing_ = 0;
     std::mutex m_done_;
     std::condition_variable composed_;
+    gs::Frame picture_;  // the GS's thread's
     unsigned asked_ = 0, done_ = 0;  // pictures
     bool anchored_ = false;
 };

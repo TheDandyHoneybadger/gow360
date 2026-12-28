@@ -118,15 +118,20 @@ bool bytes_of_buffer(u32 psm, u32 bp, u32 bw, u32 w, u32 h, Bytes& out) noexcept
     return out.to <= kVramBytes;
 }
 
+#include "p3fes360/spans.inc"
+
 template <class F>
 void each(const GsVertex* v, u32 n, F f) {
     for (u32 i = 0; i < n; ++i) f(v + i * 3);
 }
 
 void rasterize_rows(GsMemory& mem, const std::array<u16, 512>& clut, const DrawState& ds, const GsVertex* v, u32 n, u32 count,
-                    GsCoreStats& stats, u32 row, u32 rows) {
+                    GsCoreStats& stats, u32 row, u32 rows, bool apart) {
     Raster r(mem, clut, ds, stats);
     r.only_rows(row, rows);
+    if (apart) {
+        if (Spans quick(r); quick.on()) return quick.all(v, n);
+    }
     if (r.generic_planes()) {
         if (ds.tme) each(v, n, [&](const GsVertex* p) { draw<DynSampler, true>(r, DynSampler{}, ds, p, count); });
         else each(v, n, [&](const GsVertex* p) { draw<NoSampler, true>(r, NoSampler{}, ds, p, count); });
@@ -168,11 +173,12 @@ void rasterize_all(GsMemory& mem, const std::array<u16, 512>& clut, const DrawSt
                    const DrawBox& box, GsCoreStats& stats) {
     if (!psm_valid(ds.fpsm) || (ds.tme && !psm_valid(ds.tex.psm))) stats.invalid_psm += n;
     const u32 threads = p3fes360::raster_helpers() + 1;
-    if (threads == 1 || box.area < 6000 || box.area < u64{n} * 24 || !rows_independent(ds, box))
-        return rasterize_rows(mem, clut, ds, v, n, count, stats, 0, 1);
+    const bool apart = rows_independent(ds, box);
+    if (threads == 1 || box.area < 6000 || box.area < u64{n} * 24 || !apart)
+        return rasterize_rows(mem, clut, ds, v, n, count, stats, 0, 1, apart);
     swizzle_tables();
     std::array<GsCoreStats, 6> each_stats{};
-    p3fes360::raster_share([&](unsigned k) { rasterize_rows(mem, clut, ds, v, n, count, each_stats[k], k, threads); });
+    p3fes360::raster_share([&](unsigned k) { rasterize_rows(mem, clut, ds, v, n, count, each_stats[k], k, threads, true); });
     for (const GsCoreStats& s : each_stats) stats.pixels_written += s.pixels_written;
 }
 """
@@ -259,7 +265,7 @@ def main():
             dst.write_text(text, encoding="utf-8")
 
     guest = "::p3fes::guest_copy("
-    for f in ("p3fes/ee_types.h", "p3fes360/words.h", "p3fes360/place.h", "p3fes360/draws.h"):
+    for f in ("p3fes/ee_types.h", "p3fes360/words.h", "p3fes360/place.h", "p3fes360/draws.h", "p3fes360/compose.h", "p3fes360/spans.inc"):
         save(f, (HERE / "overlay" / f).read_text(encoding="utf-8"))
 
     # EEMemory::read / write: values in guest order.
@@ -337,6 +343,7 @@ def main():
             r"\1        if (rows_ > 1 && static_cast<u32>(y >> 3) % rows_ != row_) return false;  // another thread's\n", 1, name)
     t = sub(t, r"(    bool generic_planes\(\) const noexcept)",
             r"    void only_rows(u32 k, u32 n) noexcept { row_ = k, rows_ = n; }\n\1", 1, name)
+    t = sub(t, r"\nprivate:\n(    s32 wx\()", r"\nprivate:\n    friend class Spans;\n\1", 1, name)
     t = sub(t, r"\n    u64 pixels_ = 0;", r"\n    u32 row_ = 0, rows_ = 1;\n    u64 pixels_ = 0;", 1, name)
     t = sub(t, r"\nu32 sample_texture\(", lambda m: GATHER_RASTER_CPP + m[0], 1, name)
     save("gs/gs_raster.cpp", sub(t, r"(#include <algorithm>\n)", r'#include "p3fes360/draws.h"\n\n\1', 1, name))

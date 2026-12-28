@@ -67,7 +67,7 @@ Back+Start+LB+RB por 2 segundos sai do jogo. Um `p3fes.txt` opcional, com uma op
 |---|---|
 | `disc=ARQ`, `card=ARQ` | outros nomes para o disco e o cartão |
 | `threads=0`, `1` ou `2` | threads do vídeo por software (padrão 2) |
-| `raster=0` a `3` | threads que ajudam a desenhar (padrão 2) |
+| `raster=0` a `3` | threads que ajudam a desenhar (padrão 3) |
 | `wide` | estica a imagem 4:3 na tela toda |
 | `mute` | sem som |
 | `unpaced` | sem limite de velocidade, para medir |
@@ -112,6 +112,8 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
   rodarem, o que quebrava o fim das threads do vídeo. O arquivo acerta a ordem.
 - `compat/draws.cpp`: as primitivas do GS com o mesmo estado são desenhadas juntas e, quando nada se sobrepõe na memória
   de vídeo, por várias threads, uma faixa de linhas cada. O `draws_test` compara com o desenho original, pixel a pixel.
+- `overlay/p3fes360/spans.inc`: os estados que o jogo mais usa são desenhados por trechos de linha, não pixel a pixel;
+  `compat/compose.cpp`: a imagem da tela, linha a linha. Resultado igual ao original, conferido pelo mesmo teste.
 - No console: jogo na thread de hardware 0, VU1 na 2, imagem na 3, GS na 4 e som na 5.
 
 ## Resultados
@@ -131,7 +133,8 @@ Não testado: vídeo, som, controle, disco e threads num console de verdade; o j
 
 ## O que falta, em ordem
 
-1. **Velocidade:** no Xenia, 18% a 45% da original nas telas iniciais, antes do desenho em várias threads. O `[time]`
-   do `p3fes.log` diz o que atacar.
+1. **Velocidade:** no Xenia, 10% (título) a 49% da original nas telas iniciais, com o desenho em 3 threads e antes do
+   `spans.inc`. O jogo já é de 30 quadros por segundo; o que falta é o desenho caber em 33 ms por imagem. O passo que
+   resolve de vez é um GS que desenhe com a GPU (Xenos).
 2. **Vídeo no Xenos:** hoje o GS é todo por software. O renderer do decomp usa D3D11 com rasterizer-ordered views, que o
    Xenos não tem. É preciso um renderer novo; o do gow360 serve de base, mas o GS do PS2 não é a GE do PSP.

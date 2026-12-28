@@ -27,7 +27,7 @@ if((DEFINED ADAPTED_HEADERS OR EXISTS ${CMAKE_BINARY_DIR}/.ninja_log) AND NOT AD
 endif()
 set(ADAPTED_HEADERS "${ADAPTED}" CACHE INTERNAL "the headers prepare.py adapted last time")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-  prepare.py overlay/p3fes/ee_types.h overlay/p3fes360/words.h overlay/p3fes360/place.h overlay/p3fes360/draws.h)
+  prepare.py overlay/p3fes/ee_types.h overlay/p3fes360/words.h overlay/p3fes360/place.h overlay/p3fes360/draws.h overlay/p3fes360/compose.h overlay/p3fes360/spans.inc)
 
 # The adapted headers first, then the decomp's own. The FPU model works on exact bits, so no contraction to fmadd.
 include_directories(BEFORE ${BE})  # before any directory a target adds itself
@@ -87,7 +87,7 @@ add_library(p3_gs STATIC
   ${BE}/gs/gs_mem.cpp ${BE}/gs/gs_core.cpp ${BE}/gs/gs_raster.cpp ${BE}/gs/gs_stream.cpp ${BE}/gs/vif1.cpp
   ${BE}/gs/gs_pipeline.cpp ${G}/gs_raster_ref.cpp ${G}/gs_priv.cpp ${G}/gs_output.cpp ${G}/gif.cpp ${G}/gs_system.cpp
   ${G}/gs_state.cpp ${G}/gs_selftest.cpp ${G}/gs_ops.cpp
-  ${V}/vu1_decode.cpp ${V}/vu1_qtiming.cpp ${V}/vu1_aot_none.cpp compat/draws.cpp ${BE}/vu1/vu1_interp.cpp ${BE}/vu1/vu1_aot.cpp
+  ${V}/vu1_decode.cpp ${V}/vu1_qtiming.cpp ${V}/vu1_aot_none.cpp compat/draws.cpp compat/compose.cpp ${BE}/vu1/vu1_interp.cpp ${BE}/vu1/vu1_aot.cpp
   ${BE}/vu1/vu1_profile.cpp)
 target_include_directories(p3_gs PUBLIC ${G} ${V})
 find_package(Threads REQUIRED)
