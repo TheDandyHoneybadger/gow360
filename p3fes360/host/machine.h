@@ -34,6 +34,7 @@ struct MachineOptions {
     std::vector<unsigned> raster_on;  // a thread that helps the GS draw for each: the console's hardware thread it runs on
     std::vector<unsigned> movies_on;  // the same for those that help to decode a movie
     int watch_on = -1;                // where a thread runs that looks at what the game does, for the log; -1: none
+    std::function<void()> look;       // called at each of those looks; may be empty
     float aspect = 0;                 // of the picture the game's cameras are to fill; 0: its own 4:3
     audio::AudioSink* audio = nullptr;
     std::function<void(const std::string&)> log;  // may be empty
@@ -48,8 +49,11 @@ public:
     // Until request_stop from on_vblank, the end of the program or an error, told by fatal().
     hle::RunResult run();
     const std::string& fatal() const { return fatal_; }
-    // What each thread did since the last call, from the most to the least, in percent of its time.
+    // What each thread did since the last call, from the most to the least, in percent of its time. Needs watch_on.
     std::string where_time_went();
+    static constexpr unsigned kThreads = 3;
+    static constexpr const char* kThreadNames[kThreads] = {"game", "vu1", "gs"};
+    unsigned busy(unsigned thread) const { return busy_[thread]; }  // percent of that time each worked, not waited
     // The functions of the game running most since then, by the address each was called from. Needs watch_on.
     std::string busiest();
     std::string busiest_vu1();
@@ -70,7 +74,8 @@ private:
     std::string fatal_;
     u32 entry_ = 0x00100008u;
     u64 vblanks_ = 0;
-    u64 ticks_[3][prof::kZones] = {};
+    u64 ticks_[kThreads][prof::kZones] = {};
+    unsigned busy_[kThreads] = {};
     std::uint64_t vu1_runs_[3] = {}, vu1_slow_ = 0;  // aot_stats() and aot_slow_ops() as last reported
     u64 waited_[1 + static_cast<unsigned>(gs::SyncWhy::Count)] = {};  // the pipeline's waits, as last reported
     std::mutex watch_m_;

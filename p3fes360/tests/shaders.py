@@ -50,9 +50,10 @@ def pixel(textured, k, color, stq, fog, texel, under=1.0, sign=1.0):
 
 def main():
     r = random.Random(1)
+    drawing = ("gs.frag", "gs_plain.frag", "gs_over.frag", "gs_open.frag", "gs_plain_open.frag", "gs_usual.frag")
     with tempfile.TemporaryDirectory() as work:
-        programs = {name: build(name, work) for name in ("gs.vert", "gs.frag", "gs_plain.frag", "gs_over.vert", "gs_over.frag")}
-    for name in ("gs.frag", "gs_plain.frag", "gs_over.frag"):
+        programs = {name: build(name, work) for name in ("gs.vert", "gs_over.vert", "gs_mean.frag") + drawing}
+    for name in drawing:
         blob, literals = programs[name]
         killed = 0
         for case in range(3000):
@@ -66,7 +67,11 @@ def main():
             color, texel = [r.random() for _ in range(4)], [r.random() for _ in range(4)]
             q = r.uniform(0.1, 5)
             stq, fog, read = [r.uniform(-1, 2) * q, r.uniform(-1, 2) * q, q], r.random(), []
-            textured, under, sign = name == "gs.frag", 1.0, 1.0
+            textured, under, sign = "plain" not in name, 1.0, 1.0
+            if name in ("gs_open.frag", "gs_plain_open.frag", "gs_usual.frag"):  # for draws that ask nothing of a pixel
+                k[5] = [-1.0, 1000.0, 1.0, 0.0]
+            if name == "gs_usual.frag":
+                k[1], k[2][:2], k[3][1] = [-1e6, -1e6, 1e6, 1e6], [1.0, 0.0], 0.0
             if name == "gs_over.frag":
                 textured, under, sign = r.random() < 0.7, r.choice((0.0, 0.5, 254 / 255, 1.0)), r.choice((-1.0, 1.0))
                 k[3][3], k[4][3] = sign, float(textured)
@@ -93,6 +98,20 @@ def main():
             if at and any(abs(a - b) > 1e-4 for a, b in zip(read[0], at)):
                 sys.exit(f"FAIL: {name} case {case}: read at {read}, not {at}")
         print(f"{name}: 3000 pixels as the model has them, {killed} of them dropped by the test")
+    blob, literals = programs["gs_mean.frag"]
+    for case in range(1000):
+        uv, edge = [r.uniform(0.2, 1) for _ in range(2)] + [r.uniform(0, 0.2) for _ in range(2)], [0.1, 0.15, 0.8, 0.9]
+        apart, fogc, fog, place = [r.random() * 0.1 for _ in range(2)], [r.random() for _ in range(3)], r.random(), [r.random(), r.random()]
+        constants = {0: uv, 1: edge, 4: fogc + [0.0], 5: apart + [0.0, 0.0]}
+        constants.update({reg: list(v) for reg, v in literals})
+        picture = lambda at: [at[0], at[1], at[0] * at[1], 0.3]
+        got = simulate.run(blob, {0: [1.0] * 4, 1: place + [1.0, fog]}, constants, texture_fetch=lambda slot, at: picture(at)).exports[0]
+        around = [picture([cut(place[i] * uv[i] + uv[i + 2] + way[i] * apart[i], edge[i], edge[i + 2]) for i in range(2)])
+                  for way in itertools.product((-1, 1), repeat=2)]
+        want = [cut((sum(p[i] for p in around) / 4 - fogc[i]) * fog + fogc[i]) for i in range(3)] + [1.0]
+        if any(abs(a - b) > 1e-4 for a, b in zip(got, want)):
+            sys.exit(f"FAIL: gs_mean.frag case {case}: {got}, not {want}")
+    print("gs_mean.frag: the mean of four readings")
     for name in ("gs.vert", "gs_over.vert"):
         blob, literals = programs[name]
         place, color, stq = [100.5, 200.25, 0.75, 0.5], [0.1, 0.2, 0.3, 0.4], [1.5, 2.5, 3.5, 0.0]

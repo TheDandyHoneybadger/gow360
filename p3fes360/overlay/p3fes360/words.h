@@ -35,9 +35,6 @@ inline void turned_copy(void* to, const void* from, std::size_t n) {
     for (std::size_t i = 0; i < n; ++i) d[i] = s[i ^ (Unit - 1u)];
 }
 
-// The quadwords VIF1 is being given, when they are still bytes in the game's memory.
-inline Own<const void*> g_raw_quads;
-
 // VIF1's stream stays the bytes it is in the game's memory all the way to VU1's: most of it is vertices, which go through
 // here only to be copied. What VIF1 itself reads of it, a word at a time, it reads by this.
 inline std::uint32_t stream_word(std::uint32_t w) {
@@ -47,7 +44,7 @@ inline std::uint32_t stream_word(std::uint32_t w) {
 
 // Quadwords as that stream.
 inline const std::uint32_t* words_of(std::span<const u128> q) {
-    if (!kBigEndianHost || q.data() == g_raw_quads.get()) return reinterpret_cast<const std::uint32_t*>(q.data());
+    if (!kBigEndianHost) return reinterpret_cast<const std::uint32_t*>(q.data());
     static Own<std::vector<u128>> bufs;  // u128 for its alignment
     auto& buf = bufs.get();
     if (buf.size() < q.size()) buf.resize(q.size());

@@ -49,6 +49,11 @@ struct Constants {
     float test_low = -1, test_high = 1000, test_sign = 1, pad2 = 0;  // drawn where (a - low) * (high - a) * sign >= 0
     float premultiply[2] = {0, 1};  // the colour times a * [0] + [1]
     float out_alpha[2] = {1, 0};    // the alpha written: a * [0] + [1]
+    bool tests() const { return test_low != -1 || test_high != 1000 || test_sign != 1; }
+    // The texel times the vertex's colour, wherever the texture is read and whatever comes of it.
+    bool usual() const {
+        return !tests() && modulate == 1 && highlight == 0 && alpha_texel == 0 && uv_low[0] == -1e6f && uv_low[1] == -1e6f && uv_high[0] == 1e6f && uv_high[1] == 1e6f;
+    }
     bool operator==(const Constants&) const = default;
 };
 static_assert(sizeof(Constants) % 16 == 0);
@@ -57,6 +62,7 @@ struct State {
     Surface to;
     u32 image = 0;
     u32 under = 0;  // a copy of what is drawn on, whose alpha says where to draw; 0: everywhere
+    bool mean = false;  // the image alone, the mean of four readings test_low across and test_high down around each place
     bool wrap_u = false, wrap_v = false, linear = false;
     bool depth_test = false, depth_write = false;
     Compare compare = Compare::Always;
@@ -85,10 +91,19 @@ public:
     virtual void drop(const Image& i) = 0;
     // Waits for what was dropped to come back.
     virtual void settle() = 0;
-    // A fresh stretch of vertex memory; `room` in vertices, at least 1024.
-    virtual volatile u32* vertices(u32& room) = 0;
-    // A list of triangles from vertex `first` of that stretch.
+    // Fresh memory for vertices and for the indices of triangles' corners among them; starts on 16 bytes.
+    struct Room {
+        volatile u32* vertices = nullptr;
+        volatile u16* indices = nullptr;
+        u32 vertex_room = 0, index_room = 0;  // at least 2048 and 6144
+    };
+    virtual Room room() = 0;
+    // What the draws to come read is there: so many vertices and indices from the room's start on.
+    virtual void written(u32 vertices, u32 indices) = 0;
+    // A list of triangles, by `count` indices from the room's `first` on, a multiple of 8.
     virtual void draw(const State& s, u32 first, u32 count) = 0;
+    // That is all for now: for who measures when the GPU is out of work.
+    virtual void rest() {}
     // The surface's colour into an image of its size from new_copy.
     virtual void copy_out(const Surface& from, const Image& to) = 0;
     // The surface, kDisplayW wide, is rows `y` on of the next picture on the screen; `last`: which is whole now. The

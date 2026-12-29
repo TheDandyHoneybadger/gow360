@@ -1,6 +1,6 @@
 #include "xenos.h"
 
-#include "p3fes_shaders.h"  // xsdk_add_shaders: gs_vert, gs_frag, gs_plain_frag, gs_over_vert, gs_over_frag
+#include "p3fes_shaders.h"  // xsdk_add_shaders: gs_vert, gs_frag and so on
 #include "xsdk/kernel.h"
 #include "xsdk/present.h"
 
@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <utility>
 
 namespace p3fes360 {
 
@@ -35,10 +36,22 @@ u32 factor(Factor f) {
     return kFactors[static_cast<unsigned>(f)];
 }
 
-// Which shaders: without a texture, with one, by what is there.
-u32 kind(const State& s) { return s.under ? 2 : s.image ? 1 : 0; }
 u32 depth_index(const State& s) { return s.depth_test ? 1 + static_cast<u32>(s.compare) * 2 + s.depth_write : 0; }
 
+} // namespace
+
+Xenos::Kind Xenos::kind(const State& s) {
+    if (s.mean) return kMean;
+    if (s.under) return kOver;
+    if (!s.image) return s.k.tests() ? kPlain : kPlainOpen;
+    return s.k.usual() ? kUsual : s.k.tests() ? kTextured : kOpen;
+}
+
+namespace {
+const auto& program(u32 kind) {
+    static const decltype(&gs_frag) kPrograms[] = {&gs_plain_frag, &gs_frag, &gs_over_frag, &gs_plain_open_frag, &gs_open_frag, &gs_usual_frag, &gs_mean_frag};
+    return *kPrograms[kind];
+}
 } // namespace
 
 bool Xenos::open() {
@@ -49,18 +62,21 @@ bool Xenos::open() {
     };
     static const std::uint32_t stride[1] = {kVertexBytes};
     if (!good("vertex shader", xsdk_shader_load(&vertex_, gs_vert.container, gs_vert.container_bytes)) ||
-        !good("textured shader", xsdk_shader_load(&textured_, gs_frag.container, gs_frag.container_bytes)) ||
-        !good("plain shader", xsdk_shader_load(&plain_, gs_plain_frag.container, gs_plain_frag.container_bytes)) ||
         !good("vertex shader over", xsdk_shader_load(&vertex_over_, gs_over_vert.container, gs_over_vert.container_bytes)) ||
-        !good("shader over", xsdk_shader_load(&over_, gs_over_frag.container, gs_over_frag.container_bytes)) ||
         !good("vertex layout over", xsdk_shader_set_vertex_layout(&vertex_over_, layout, 3, stride)) ||
         !good("vertex layout", xsdk_shader_set_vertex_layout(&vertex_, layout, 3, stride)))
         return false;
+    for (u32 i = 0; i < kKinds; ++i)
+        if (!good("pixel shader", xsdk_shader_load(&pixel_[i], program(i).container, program(i).container_bytes))) return false;
     ring_ = xsdk_gpu_alloc(kBlocks * kBlockVertices * kVertexBytes);
-    if (!ring_) {
+    index_ring_ = reinterpret_cast<volatile u16*>(xsdk_gpu_alloc(kBlocks * kBlockIndices * 2));
+    volatile u32* const stage = xsdk_gpu_alloc(4096);  // a page to itself: the GPU writes there and reads the others
+    if (!ring_ || !index_ring_ || !stage) {
         std::printf("[gpu] no memory for vertices\n");
         return false;
     }
+    *stage = kIdle;
+    stage_ = stage;
     for (unsigned i = 0; i < 8; ++i) {
         XsdkSampler s;
         std::memset(&s, 0, sizeof s);
@@ -94,10 +110,11 @@ void Xenos::close() {
     images_.clear();
     if (ring_) xsdk_gpu_free(ring_);
     ring_ = nullptr;
-    xsdk_shader_free(&over_);
+    if (stage_) xsdk_gpu_free(std::exchange(stage_, nullptr));
+    if (index_ring_) xsdk_gpu_free(reinterpret_cast<volatile u32*>(index_ring_));
+    index_ring_ = nullptr;
+    for (XsdkShader& s : pixel_) xsdk_shader_free(&s);
     xsdk_shader_free(&vertex_over_);
-    xsdk_shader_free(&plain_);
-    xsdk_shader_free(&textured_);
     xsdk_shader_free(&vertex_);
 }
 
@@ -199,12 +216,48 @@ void Xenos::settle() {
     reclaim(true);
 }
 
-volatile u32* Xenos::vertices(u32& room) {
+gpu::Device::Room Xenos::room() {
     fences_[block_] = fence();
     block_ = (block_ + 1) % kBlocks;
     wait(fences_[block_]);
-    room = kBlockVertices;
-    return ring_ + std::size_t{block_} * kBlockVertices * kVertexWords;
+    vertices_ = indices_ = new_vertices_ = new_indices_ = 0;
+    return {ring_ + std::size_t{block_} * kBlockVertices * kVertexWords, index_ring_ + std::size_t{block_} * kBlockIndices, kBlockVertices, kBlockIndices};
+}
+
+void Xenos::written(u32 vertices, u32 indices) {
+    new_vertices_ = vertices;
+    new_indices_ = indices;
+}
+
+// ---- where the GPU's time goes -------------------------------------------------------------------------------------
+
+// The GPU says what it comes to by a word in memory, once what was before is done, and the processor looks at the word
+// now and then. In Xenia that is the thread that turns the console's commands into the PC's, not the PC's GPU.
+void Xenos::mark(Stage s) {
+    if (marked_ == s) return;
+    marked_ = s;
+    xsdk_gpu_write_word(xsdk_gpu_address(const_cast<u32*>(stage_)), s);
+}
+
+void Xenos::look() {
+    volatile u32* const at = stage_;
+    if (!at) return;
+    const u32 s = *at;
+    looks_[s < kStages ? s : u32{kOther}].fetch_add(1, std::memory_order_relaxed);
+}
+
+std::string Xenos::time_told() {
+    static constexpr const char* kNames[] = {"nothing to do", "shadows and small pictures", "opaque", "blended", "copies", "to the screen"};
+    u32 n[kStages], all = 0;
+    for (u32 i = 0; i < kStages; ++i) all += n[i] = looks_[i].exchange(0, std::memory_order_relaxed);
+    busy_ = all ? 100 - (n[kIdle] * 100 + all / 2) / all : 0;
+    std::string out;
+    for (u32 i = 0; all && i < kStages; ++i)
+        out += (i ? ", " : "") + std::string(kNames[i]) + " " + std::to_string((n[i] * 100 + all / 2) / all) + "%";
+    char line[120];
+    std::snprintf(line, sizeof line, "%s%u draws, %u changes of shader, %u copies out of eDRAM", out.empty() ? "" : "; ", draws_, shaders_, copies_);
+    draws_ = shaders_ = copies_ = 0;
+    return out + line;
 }
 
 // ---- drawing -------------------------------------------------------------------------------------------------------
@@ -218,13 +271,15 @@ void Xenos::target(const Surface& s) {
 
 void Xenos::draw(const State& s, u32 first, u32 count) {
     target(s.to);
+    ++draws_;
+    mark(s.to.w == kDisplayW && s.to.scale == 1 ? kScreen : s.to.w < 640 ? kOther : s.dst == Factor::Zero && !s.under ? kSolid : kBlended);
     const bool all = !ready_;
     const bool other = all || kind(s) != kind(now_);
     if (other) {
-        const XsdkShader* const shaders[] = {&plain_, &textured_, &over_};
-        xsdk_gpu_set_shaders(s.under ? &vertex_over_ : &vertex_, shaders[kind(s)]);
+        ++shaders_;
+        xsdk_gpu_set_shaders(s.under ? &vertex_over_ : &vertex_, &pixel_[kind(s)]);
         xsdk_built_shader_set_literals(s.under ? &gs_over_vert : &gs_vert);
-        xsdk_built_shader_set_literals(s.under ? &gs_over_frag : s.image ? &gs_frag : &gs_plain_frag);
+        xsdk_built_shader_set_literals(&program(kind(s)));
         const float scale = s.to.scale, to_clip[4] = {2 * scale / s.to.w, -2 * scale / s.to.h, -1, 1};
         // Where a pixel is in a copy of the target: a sample sits on a whole coordinate, a texel's middle half on.
         const float to_copy[4] = {scale / s.to.w, scale / s.to.h, 0.5f / s.to.w, 0.5f / s.to.h};
@@ -232,11 +287,14 @@ void Xenos::draw(const State& s, u32 first, u32 count) {
         static_assert(int{GS_VERT_PUSH} == int{GS_OVER_VERT_PUSH});
         if (s.under) xsdk_gpu_set_vertex_constants(GS_OVER_VERT_PUSH + 1, to_copy, 1);
         static_assert(int{GS_FRAG_PUSH} == int{GS_PLAIN_FRAG_PUSH} && int{GS_FRAG_PUSH} == int{GS_OVER_FRAG_PUSH});
+        static_assert(int{GS_FRAG_PUSH} == int{GS_OPEN_FRAG_PUSH} && int{GS_FRAG_PUSH} == int{GS_PLAIN_OPEN_FRAG_PUSH});
+        static_assert(int{GS_FRAG_PUSH} == int{GS_USUAL_FRAG_PUSH} && int{GS_FRAG_PUSH} == int{GS_MEAN_FRAG_PUSH});
         xsdk_gpu_set_pixel_constants(GS_FRAG_PUSH, reinterpret_cast<const float*>(&s.k), kConstants);
     } else if (!(s.k == now_.k)) {
         xsdk_gpu_set_pixel_constants(GS_FRAG_PUSH, reinterpret_cast<const float*>(&s.k), kConstants);
     }
-    static_assert(int{GS_FRAG_SAMPLER_0_0} == int{GS_OVER_FRAG_SAMPLER_0_0});
+    static_assert(int{GS_FRAG_SAMPLER_0_0} == int{GS_OVER_FRAG_SAMPLER_0_0} && int{GS_FRAG_SAMPLER_0_0} == int{GS_OPEN_FRAG_SAMPLER_0_0});
+    static_assert(int{GS_FRAG_SAMPLER_0_0} == int{GS_USUAL_FRAG_SAMPLER_0_0} && int{GS_FRAG_SAMPLER_0_0} == int{GS_MEAN_FRAG_SAMPLER_0_0});
     if (s.under && (other || s.under != now_.under)) xsdk_gpu_set_texture(GS_OVER_FRAG_SAMPLER_0_1, &images_.at(s.under).texture, &samplers_[0]);
     if (s.under && !s.image && (other || now_.image || s.under != now_.under)) xsdk_gpu_set_texture(GS_OVER_FRAG_SAMPLER_0_0, &images_.at(s.under).texture, &samplers_[0]);
     if (s.image && (other || s.image != now_.image || s.wrap_u != now_.wrap_u || s.wrap_v != now_.wrap_v || s.linear != now_.linear))
@@ -263,15 +321,23 @@ void Xenos::draw(const State& s, u32 first, u32 count) {
     if (all || s.x != now_.x || s.y != now_.y || s.w != now_.w || s.h != now_.h) xsdk_gpu_set_scissor(s.x, s.y, s.w, s.h);
     now_ = s;
     ready_ = true;
-    const u32 at = xsdk_gpu_address(const_cast<u32*>(ring_)) + (block_ * kBlockVertices + first) * kVertexBytes;
-    xsdk_gpu_invalidate(at, count * kVertexBytes);
-    xsdk_gpu_set_vertices(0, at, count * kVertexBytes);
-    xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, count);
+    // The block's vertices so far; no more, as in Xenia a page once the GPU's costs a fault to write to again.
+    const u32 at = xsdk_gpu_address(const_cast<u32*>(ring_)) + block_ * kBlockVertices * kVertexBytes;
+    const u32 corners = xsdk_gpu_address(reinterpret_cast<volatile u32*>(index_ring_)) + block_ * kBlockIndices * 2;
+    if (new_vertices_ > vertices_) xsdk_gpu_invalidate(at + vertices_ * kVertexBytes, (new_vertices_ - vertices_) * kVertexBytes);
+    if (new_indices_ > indices_) xsdk_gpu_invalidate(corners + indices_ * 2, (new_indices_ - indices_) * 2);
+    if (all || new_vertices_ != vertices_) xsdk_gpu_set_vertices(0, at, new_vertices_ * kVertexBytes);
+    vertices_ = new_vertices_;
+    indices_ = new_indices_;
+    xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, corners + first * 2, count, false);
 }
 
 void Xenos::copy_out(const Surface& from, const Image& to) {
     target(from);
+    ++copies_;
+    mark(kCopies);
     xsdk_gpu_resolve_texture(&images_.at(to.id).texture, 0);
+    rest();
     ready_ = false;
 }
 
@@ -284,7 +350,9 @@ void Xenos::show(const Surface& from, u32 y, bool last) {
     }
     if (!front_) return;
     target(from);
+    mark(kScreen);
     xsdk_gpu_resolve(front_ + y * from.w * 4, from.w, from.h, 0xFF000000u);  // whole rows of its tiles before these
+    rest();
     ready_ = false;
     if (!last) return;
     fence();

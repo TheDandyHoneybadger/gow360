@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace p3fes360::gpu {
@@ -41,7 +42,7 @@ float factor(Factor f, float sa, float da, float k) {
 
 } // namespace
 
-Model::Model() : color_(kTiles * 1280, 0xCDCDCDCD), vertices_(4096 * kVertexWords), depth_(kTiles * 1280, 0.77f) {}
+Model::Model() : color_(kTiles * 1280, 0xCDCDCDCD), vertices_(4096 * kVertexWords + 4), depth_(kTiles * 1280, 0.77f) {}
 
 bool Model::new_image(Image& out, u32 w, u32 h) {
     Stored& s = images_[next_];
@@ -51,10 +52,17 @@ bool Model::new_image(Image& out, u32 w, u32 h) {
     return true;
 }
 
-volatile u32* Model::vertices(u32& room) {
+Device::Room Model::room() {
     std::fill(vertices_.begin(), vertices_.end(), 0x7FC00000);
-    room = static_cast<u32>(vertices_.size()) / kVertexWords;
-    return vertices_.data();
+    indices_.assign(12288 + 8, 0xFFFF);
+    written_ = 0;
+    const auto even = [](auto* p) { return reinterpret_cast<decltype(p)>((reinterpret_cast<std::uintptr_t>(p) + 15) & ~std::uintptr_t{15}); };
+    return {even(vertices_.data()), even(indices_.data()), 4096, 12288};
+}
+
+void Model::written(u32 v, u32) {
+    vertices += v - written_;
+    written_ = v;
 }
 
 void Model::draw(const State& s, u32 first, u32 count) {
@@ -62,12 +70,19 @@ void Model::draw(const State& s, u32 first, u32 count) {
     triangles += count / 3;
     const Stored* t = s.image ? &images_.at(s.image) : nullptr;
     const Stored* under = s.under ? &images_.at(s.under) : nullptr;
-    for (u32 i = 0; i + 2 < count; i += 3) triangle(s, t, under, vertices_.data() + (first + i) * kVertexWords);
+    const auto even = [](auto* p) { return reinterpret_cast<decltype(p)>((reinterpret_cast<std::uintptr_t>(p) + 15) & ~std::uintptr_t{15}); };
+    const u32* const v = even(vertices_.data());
+    const u16* const c = even(indices_.data()) + first;
+    for (u32 i = 0; i + 2 < count; i += 3) {
+        if (first % 8 || std::max({c[i], c[i + 1], c[i + 2]}) >= written_) std::abort();  // not there yet
+        const u32* const corners[3] = {v + c[i] * kVertexWords, v + c[i + 1] * kVertexWords, v + c[i + 2] * kVertexWords};
+        triangle(s, t, under, corners);
+    }
 }
 
-void Model::triangle(const State& s, const Stored* t, const Stored* under, const u32* words) {
+void Model::triangle(const State& s, const Stored* t, const Stored* under, const u32* const corners[3]) {
     // Coverage in sixteenths, a sample on a top or left edge inside, as the GPU and the GS both have it.
-    const u32* v[3] = {words, words + kVertexWords, words + 2 * kVertexWords};
+    const u32* v[3] = {corners[0], corners[1], corners[2]};
     double X[3], Y[3];
     for (int i = 0; i < 3; ++i) X[i] = double{as_float(v[i][0])} * s.to.scale, Y[i] = double{as_float(v[i][1])} * s.to.scale;
     double area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
@@ -83,6 +98,15 @@ void Model::triangle(const State& s, const Stored* t, const Stored* under, const
     const s32 x1 = std::min<s32>(std::min<s32>(s.x + s.w, s.to.w) - 1, static_cast<s32>(std::floor(std::max({X[0], X[1], X[2]}))));
     const s32 y1 = std::min<s32>(std::min<s32>(s.y + s.h, s.to.h) - 1, static_cast<s32>(std::floor(std::max({Y[0], Y[1], Y[2]}))));
     const Constants& k = s.k;
+    const auto linear = [&](float u, float vv) {
+        const float fu = std::floor(u - 0.5f), fv = std::floor(vv - 0.5f), du = u - 0.5f - fu, dv = vv - 0.5f - fv;
+        const s32 iu = static_cast<s32>(fu), iv = static_cast<s32>(fv);
+        const Rgba p = texel(t->image, t->texels, iu, iv, s.wrap_u, s.wrap_v), q = texel(t->image, t->texels, iu + 1, iv, s.wrap_u, s.wrap_v);
+        const Rgba r = texel(t->image, t->texels, iu, iv + 1, s.wrap_u, s.wrap_v), o = texel(t->image, t->texels, iu + 1, iv + 1, s.wrap_u, s.wrap_v);
+        Rgba e;
+        for (int i = 0; i < 4; ++i) e.c[i] = (p.c[i] * (1 - du) + q.c[i] * du) * (1 - dv) + (r.c[i] * (1 - du) + o.c[i] * du) * dv;
+        return e;
+    };
     for (s32 y = y0; y <= y1; ++y) {
         for (s32 x = x0; x <= x1; ++x) {
             double w[3];
@@ -98,12 +122,24 @@ void Model::triangle(const State& s, const Stored* t, const Stored* under, const
             };
             const auto word = [&](int n) { return at([n](const u32* p) { return static_cast<double>(as_float(p[n])); }); };
 
-            // shaders/gs.vert and gs.frag
+            ++pixels;
+            asked += s.under || (k.tests() && !s.mean);
+            // shaders/gs.vert and gs.frag; or gs_mean.frag
             Rgba c;
             for (int i = 0; i < 4; ++i) c.c[i] = at([i](const u32* p) { return (p[4] >> (8 * i) & 255) / 255.0; });
             const float va = c.c[3] * 1.9921875f;
             float a = k.alpha_vertex * va;
-            if (t) {
+            if (s.mean) {
+                a = 1;
+                for (float& x : c.c) x = 0;
+                for (int n = 0; n < 4; ++n) {
+                    const float add[2] = {n & 1 ? k.test_low : -k.test_low, n & 2 ? k.test_high : -k.test_high};
+                    float p[2];
+                    for (int i = 0; i < 2; ++i) p[i] = std::min(std::max(word(5 + i) * k.uv_scale[i] + k.uv_offset[i] + add[i], k.uv_low[i]), k.uv_high[i]);
+                    const Rgba e = linear(p[0] * static_cast<float>(t->image.w), p[1] * static_cast<float>(t->image.h));
+                    for (int i = 0; i < 3; ++i) c.c[i] += e.c[i] / 4;
+                }
+            } else if (t) {
                 const float q = word(7);
                 float uv[2] = {word(5) / q, word(6) / q};
                 for (int i = 0; i < 2; ++i) uv[i] = std::min(std::max(uv[i] * k.uv_scale[i] + k.uv_offset[i], k.uv_low[i]), k.uv_high[i]);
@@ -112,11 +148,7 @@ void Model::triangle(const State& s, const Stored* t, const Stored* under, const
                 if (!std::isfinite(u) || !std::isfinite(vv) || std::fabs(u) > 1e8f || std::fabs(vv) > 1e8f) {
                     e = {{0, 0, 0, 0}};
                 } else if (s.linear) {
-                    const float fu = std::floor(u - 0.5f), fv = std::floor(vv - 0.5f), du = u - 0.5f - fu, dv = vv - 0.5f - fv;
-                    const s32 iu = static_cast<s32>(fu), iv = static_cast<s32>(fv);
-                    const Rgba p = texel(t->image, t->texels, iu, iv, s.wrap_u, s.wrap_v), q1 = texel(t->image, t->texels, iu + 1, iv, s.wrap_u, s.wrap_v);
-                    const Rgba r = texel(t->image, t->texels, iu, iv + 1, s.wrap_u, s.wrap_v), q2 = texel(t->image, t->texels, iu + 1, iv + 1, s.wrap_u, s.wrap_v);
-                    for (int i = 0; i < 4; ++i) e.c[i] = (p.c[i] * (1 - du) + q1.c[i] * du) * (1 - dv) + (r.c[i] * (1 - du) + q2.c[i] * du) * dv;
+                    e = linear(u, vv);
                 } else {
                     e = texel(t->image, t->texels, static_cast<s32>(std::floor(u)), static_cast<s32>(std::floor(vv)), s.wrap_u, s.wrap_v);
                 }
@@ -124,7 +156,7 @@ void Model::triangle(const State& s, const Stored* t, const Stored* under, const
                 for (int i = 0; i < 3; ++i) c.c[i] = saturate(e.c[i] * (1 + (c.c[i] * 1.9921875f - 1) * k.modulate) + va * (128 / 255.0f) * k.highlight);
                 a = std::min(k.alpha_both * ta * va + k.alpha_texel * ta + k.alpha_vertex * va, 1.9921875f);
             }
-            if ((a - k.test_low) * (k.test_high - a) * k.test_sign < 0) continue;
+            if (!s.mean && (a - k.test_low) * (k.test_high - a) * k.test_sign < 0) continue;
             if (under && ((under->texels[static_cast<u32>(y) * under->image.pitch + static_cast<u32>(x)] & 255) / 255.0f - 254.5f / 255) * k.under_sign < 0) continue;
             const float f = word(3);
             for (int i = 0; i < 3; ++i) c.c[i] = saturate((k.fog[i] + (c.c[i] - k.fog[i]) * f) * (a * k.premultiply[0] + k.premultiply[1]));

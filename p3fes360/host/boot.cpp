@@ -130,6 +130,7 @@ int main(int argc, char** argv) {
     mo.gs_threads = opt.threads;
     mo.raster_on.resize(opt.raster);
     mo.movies_on.resize(2);
+    if (!opt.quiet) mo.watch_on = 0;
     if (!opt.quiet) mo.log = [](const std::string& s) { std::fprintf(stderr, "%s\n", s.c_str()); };
     mo.on_vblank = [&] {
         const auto& t = m.kernel().bus().time();

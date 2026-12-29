@@ -375,6 +375,57 @@ void scenes() {
             check(fogged ? "meshes in fog" : "meshes", compare(b, 0, 10, 0, 640, 448, false), 1.5, 0.5);
         }
     }
+    for (const u32 seed : {71u, 72u}) {
+        if (!mine()) continue;
+        // A crowded room as the game sends it: blending and the alpha test on for everything, the materials by turns, most
+        // of them opaque after all; then small pictures side by side. What waits together must come out as it does one
+        // object at a time, to the bit, in far fewer draws and with nearly no pixel asked for its alpha.
+        Both all, one;
+        u64 before[2] = {};
+        for (Both* b : {&all, &one}) {
+            Rng r{std::mt19937_64(seed)};
+            start(*b);
+            for (u32 n = 0; n < 6; ++n)
+                b->upload(13400 + n * 128, 1, 0, 0, 0, 64, 64, [n](u32 x, u32 y) {
+                    const u32 a = n < 4 ? 0x80 : n == 4 ? (x / 8 + y / 8) % 2 * 0x80 : 0x20 + x;
+                    return (smooth(x, y, n, 64, 64) & 0xFFFFFF) | a << 24;
+                });
+            b->reg(0x08, 0);
+            b->reg(0x42, 0x44);
+            b->r->flush();
+            before[b == &one] = b->gpu->draws;
+            b->reg(0x47, 1 | 5 << 1 | 0x40 << 4 | 1 << 12 | 1u << 16 | 2u << 17);
+            float x = 0, y = 0, step = 0;
+            u32 z = 0;
+            for (u32 o = 0; o < 140; ++o) {
+                const u32 n = r.chance(4) ? 4 + r.below(2) : r.below(4), a = r.chance(3) ? 0x50 : 0x80;
+                b->tex0(13400 + n * 128, 1, 0, 6, 6);
+                b->reg(0x00, 4 | 8 | 16 | 32 | 64);
+                if (o % 7 != 3) x = r.unit() * 600, y = r.unit() * 400, step = 8 + r.unit() * 40, z = 1000 + o * 7919 % 140 * 400;  // else another on the same place
+                for (u32 i = 0; i < 12; ++i)
+                    b->vertex(x + step * (i / 2), y + step * (i % 2) + i, z + i * 20, (90 + i * 6) | (150 - i * 5) << 8 | 120 << 16 | a << 24, 0.2f * i, 0.9f * (i % 2), 1 + 0.01f * i, 200 - i * 4);
+                if (b == &one) b->r->flush();
+            }
+            b->reg(0x4E, 280 | u64{0xA} << 24 | u64{1} << 32);
+            b->reg(0x47, 1u << 16 | 1u << 17);
+            for (u32 o = 0; o < 60; ++o) {
+                const u32 n = r.below(6);
+                b->tex0(13400 + n * 128, 1, 0, 6, 6);
+                const float x = o % 10 * 62.0f + r.below(12), y = 40.0f + o / 10 * 60.0f;
+                sprite(*b, 16 | 64, x, y, x + 56, y + 50, 0, 0x60808080);
+                if (b == &one) b->r->flush();
+            }
+        }
+        check("a crowded room", compare(all, 0, 10, 0, 640, 448, false), 1.5, 1.0);
+        const Surface s = all.r->surface(0), s1 = one.r->surface(0);
+        u32 apart = 0;
+        for (u32 y = 0; y < s.h; ++y)
+            for (u32 x = 0; x < s.w; ++x) apart += all.gpu->pixel(s, x, y) != one.gpu->pixel(s1, x, y);
+        const u64 draws = all.gpu->draws - before[0], single = one.gpu->draws - before[1], share = all.gpu->asked * 100 / all.gpu->pixels;
+        const bool ok = !apart && draws * 2 < single && share < 10;
+        std::printf("%s %u pixels apart from one by one; %u draws for %u, %u%% of the pixels asked for their alpha\n", ok ? "ok  " : "FAIL", unsigned(apart), unsigned(draws), unsigned(single), unsigned(share));
+        failures += !ok;
+    }
     if (mine()) {
         // The game's shadows: a figure black on a small target, whose lower part three gradients then soften, only
         // where the figure is.

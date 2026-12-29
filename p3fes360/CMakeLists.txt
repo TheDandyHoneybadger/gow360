@@ -188,7 +188,8 @@ if(XSDK)
   target_include_directories(p3fes PRIVATE host/xenon ../runtime)
   target_link_libraries(p3fes PRIVATE p3_machine p3_gpu)
   xsdk_add_shaders(p3fes ${CMAKE_SOURCE_DIR}/../runtime/x360/xenon/blit.vert ${CMAKE_SOURCE_DIR}/../runtime/x360/xenon/blit.frag
-    host/xenon/shaders/gs.vert host/xenon/shaders/gs.frag host/xenon/shaders/gs_plain.frag host/xenon/shaders/gs_over.vert host/xenon/shaders/gs_over.frag)
+    host/xenon/shaders/gs.vert host/xenon/shaders/gs.frag host/xenon/shaders/gs_plain.frag host/xenon/shaders/gs_over.vert host/xenon/shaders/gs_over.frag
+    host/xenon/shaders/gs_open.frag host/xenon/shaders/gs_usual.frag host/xenon/shaders/gs_plain_open.frag host/xenon/shaders/gs_mean.frag)
   xsdk_add_xex(p3fes TITLE_ID 0x50334645 NAME "Persona 3 FES")
   list(APPEND PROGRAMS p3fes)
 endif()
@@ -231,6 +232,8 @@ endmacro()
 set(TK ${BE}/tests/kernel)
 p3_lib_test(kernel_tests p3_kernel ${TK}/main.cpp ${TK}/test_bus_time.cpp ${TK}/test_interrupts.cpp ${TK}/test_dmac.cpp
   ${TK}/test_scheduler.cpp ${TK}/test_syscalls.cpp ${TK}/test_native_kernel.cpp)
+p3_lib_test(dma_vif1_test "p3_kernel;p3_gs" ${TK}/main.cpp tests/dma_vif1.cpp)
+target_include_directories(dma_vif1_test PRIVATE ${TK})
 p3_lib_test(disc_tests p3_disc ${T}/hle/main.cpp ${T}/hle/test_disc_sources.cpp ${T}/hle/test_cdvd_hle.cpp)
 p3_lib_test(host_file_test p3_disc tests/host_file.cpp)
 p3_lib_test(sound_test p3_iop tests/sound.cpp host/xenon/sound.cpp)

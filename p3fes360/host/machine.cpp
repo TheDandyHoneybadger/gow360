@@ -189,10 +189,10 @@ std::string Machine::init(MachineOptions o) {
 }
 
 std::string Machine::where_time_went() {
-    static constexpr const char* kThreads[] = {"game", "vu1", "gs"};
     const prof::State* states[] = {&prof::g_prof, &prof::g_prof_threads[0], &prof::g_prof_threads[1]};
     std::string out;
-    for (unsigned t = 0; t < 3; ++t) {
+    for (unsigned t = 0; t < kThreads; ++t) {
+        busy_[t] = 0;
         u64 spent[prof::kZones], all = 0;
         for (unsigned z = 0; z < prof::kZones; ++z) {
             const u64 now = states[t]->ticks[z];
@@ -201,12 +201,15 @@ std::string Machine::where_time_went() {
             all += spent[z];
         }
         if (!all) continue;
-        out += (out.empty() ? "" : "; ") + std::string(kThreads[t]) + ":";
+        // A worker is in the host's zone between batches: waiting too.
+        u64 idle = spent[static_cast<unsigned>(prof::Zone::GsWait)] + spent[static_cast<unsigned>(prof::Zone::Present)];
+        if (t) idle += spent[static_cast<unsigned>(prof::Zone::Host)];
+        busy_[t] = static_cast<unsigned>(((all - idle) * 100 + all / 2) / all);
+        out += (out.empty() ? "" : "; ") + std::string(kThreadNames[t]) + " " + std::to_string(busy_[t]) + "% busy:";
         for (unsigned n = 0; n < 7; ++n) {  // the largest first
             const unsigned z = static_cast<unsigned>(std::max_element(spent, spent + prof::kZones) - spent);
             const unsigned percent = static_cast<unsigned>((spent[z] * 100 + all / 2) / all);
             if (!percent) break;
-            // A worker's host zone is what it does between batches: waiting too.
             out += " " + std::string(prof::zone_name(z)) + " " + std::to_string(percent) + "%";
             spent[z] = 0;
         }
@@ -264,10 +267,9 @@ std::string Machine::most_seen(std::unordered_map<u32, u32>& seen, u32& count) {
 }
 
 hle::RunResult Machine::run() {
-    // Where the time goes: the decomp's zones, on the processor's own counter, which costs far less than the clock.
+    // Where the time goes: the decomp's zones, by what the watching thread finds each thread in.
     for (prof::State* s : {&prof::g_prof, &prof::g_prof_threads[0], &prof::g_prof_threads[1]}) {
-        s->tsc = s->on = true;
-        s->last = prof::now();
+        s->on = true;
     }
     set_hooks(&kernel_->hooks());
     rt::bind_context(ctx_.get());
@@ -280,6 +282,8 @@ hle::RunResult Machine::run() {
             std::unique_lock lock(watch_m_);
             while (watching_) {
                 watch_cv_.wait_for(lock, std::chrono::milliseconds(2));
+                if (opt_.look) opt_.look();
+                for (prof::State* s : {&prof::g_prof, &prof::g_prof_threads[0], &prof::g_prof_threads[1]}) prof::look(*s);
                 // Read while the game writes them: now and then a look is wrong.
                 const u8 zone = static_cast<const volatile u8&>(prof::g_prof.cur);
                 const u32 at = static_cast<u32>(static_cast<const volatile u64&>(ctx_->gpr[31].u64[0]));

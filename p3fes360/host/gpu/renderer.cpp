@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <tuple>
 
 namespace p3fes360::gpu {
 
@@ -173,8 +174,8 @@ u64 Renderer::clut_hash(const Texels& t) {
 
 // What a target holds is known once its draws have gone: if any wait that may be on these pages, now.
 void Renderer::settle_drawn(u32 first, u32 last) {
-    if (!count_) return;
-    const Target& t = *plan_.target;
+    if (!waiting_) return;
+    const Target& t = *open_[0].plan.target;
     if (last >= t.base && first < t.base + t.bw * ((t.h() + t.page_rows() - 1) / t.page_rows())) flush();
 }
 
@@ -249,7 +250,7 @@ u64 Renderer::hash_content(const Texels& t) const {
     return h.h;
 }
 
-void Renderer::decode(const Texels& t, const Image& out) {
+std::pair<u32, u32> Renderer::decode(const Texels& t, const Image& out) {
     const Layout l = layout(t.psm);
     const u8* m = core_.mem().data();
     const auto expand = [&t](u32 c) {
@@ -268,6 +269,7 @@ void Renderer::decode(const Texels& t, const Image& out) {
             }
         }
     }
+    u32 least = 255, most = 0;
     u16 column[1024];
     for (u32 i = 0; i < t.x.n; ++i) column[i] = static_cast<u16>(t.x.masked ? (i & t.x.mask) | t.x.lo : t.x.lo + i);
     for (u32 y = 0; y < t.y.n; ++y) {
@@ -278,7 +280,9 @@ void Renderer::decode(const Texels& t, const Image& out) {
         const auto each = [&](auto&& texel) {
             for (u32 i = 0; i < t.x.n; ++i) {
                 const u32 x = column[i];
-                to[i] = texel(base + x / l.pw * 8192, at[x % l.pw]);
+                const u32 c = texel(base + x / l.pw * 8192, at[x % l.pw]);
+                least = std::min(least, c & 255), most = std::max(most, c & 255);
+                to[i] = c;
             }
         };
         const auto word = [m](u32 a) {  // little-endian
@@ -304,6 +308,7 @@ void Renderer::decode(const Texels& t, const Image& out) {
     dev_.filled(out);
     ++n_.decoded;
     n_.texels += t.x.n * t.y.n;
+    return {least, most};
 }
 
 // Textures no picture since `older_than` used go.
@@ -353,7 +358,7 @@ const Renderer::Texture* Renderer::find(const Texels& t) {
     made.bytes = made.image.pitch * t.y.n * 4;
     made.used = picture_;
     texture_bytes_ += made.bytes;
-    decode(t, made.image);
+    std::tie(made.least, made.most) = decode(t, made.image);
     return &textures_.emplace(k, made).first->second;
 }
 
@@ -434,7 +439,7 @@ bool Renderer::resident(Target& t) {
 
 void Renderer::lose(Target& t) {
     if (t.owned) ++n_.lost;
-    if (&t == plan_.target) flush();
+    if (waiting_ && &t == open_[0].plan.target) flush();
     t.owned = false;
     t.saved = false;
     t.rows = 0;
@@ -511,18 +516,19 @@ u32 Renderer::depth(u32 base, const Target& t) {
 // Four corners now, out of any batch.
 void Renderer::quad(const State& s, const float at[4], const float uv[4], u32 colour, float z, float fog) {
     flush();
-    if (room_ < 6) {
-        memory_ = dev_.vertices(room_);
-        first_ = 0;
-    }
-    volatile u32* to = memory_ + first_ * kVertexWords;
-    for (const unsigned c : {0u, 1u, 2u, 2u, 1u, 3u}) {
+    make_room(4, 6);
+    volatile u32* to = room_.vertices + vertices_ * kVertexWords;
+    for (const unsigned c : {0u, 1u, 2u, 3u}) {
         const float v[] = {at[c & 1 ? 2 : 0], at[c & 2 ? 3 : 1], z, fog, 0, uv[c & 1 ? 2 : 0], uv[c & 2 ? 3 : 1], 1};
         for (unsigned i = 0; i < 8; ++i) *to++ = i == 4 ? colour : float_bits(v[i]);
     }
-    dev_.draw(s, first_, 6);
-    first_ += 6;
-    room_ -= 6;
+    const u16 n = static_cast<u16>(vertices_);
+    const vec::U8 corners = {n, u16(n + 1), u16(n + 2), u16(n + 2), u16(n + 1), u16(n + 3), 0, 0};
+    vec::store16(reinterpret_cast<std::uint8_t*>(const_cast<u16*>(room_.indices + indices_)), (vec::U16)corners);
+    dev_.written(vertices_ += 4, indices_ + 6);
+    dev_.draw(s, indices_, 6);
+    dev_.rest();
+    indices_ += 8;
 }
 
 // What was uploaded over a target is drawn onto it.
@@ -569,7 +575,7 @@ void Renderer::restore(Target& t) {
 const Image& Renderer::copy_of(Target& t) {
     restore(t);
     if (!t.copy.id && !dev_.new_copy(t.copy, t.at.w, t.at.h)) return t.copy;
-    if (t.stale || (&t == plan_.target && count_)) {
+    if (t.stale || (waiting_ && &t == open_[0].plan.target)) {
         flush();
         if (!t.in) return t.copy;  // never drawn on
         dev_.copy_out(t.at, t.copy);
@@ -582,7 +588,7 @@ const Image& Renderer::copy_of(Target& t) {
 // The copy a draw asks what alpha there is of. Should many follow one another over a whole picture, the later ones no
 // longer see what the ones before them wrote.
 const Image& Renderer::alpha_of(Target& t) {
-    if (&t == plan_.target) flush();
+    if (waiting_ && &t == open_[0].plan.target) flush();
     if (t.copy.id && t.w() >= 640 && t.looks >= (t.over ? 8u : 24u)) return t.copy;
     ++t.looks;
     return copy_of(t);
@@ -601,7 +607,7 @@ Surface Renderer::surface(u32 fbp) {
 
 // ---- the GS's state as the GPU's -----------------------------------------------------------------------------------
 
-bool Renderer::texture(const DrawState& ds, State& s, Constants& k) {
+bool Renderer::texture(const DrawState& ds, State& s, Constants& k, u32& least, u32& most) {
     const detail::TexState& t = ds.tex;
     const u32 tw = std::min(t.level[0].tw, 10u), th = std::min(t.level[0].th, 10u), bp = t.level[0].tbp, bw = t.level[0].tbw;
     const u32 modes[2] = {t.wms, t.wmt}, low[2] = {t.minu, t.minv}, high[2] = {t.maxu, t.maxv}, size[2] = {1u << tw, 1u << th};
@@ -649,6 +655,7 @@ bool Renderer::texture(const DrawState& ds, State& s, Constants& k) {
         s.wrap_v = wrap[1];
         // A target keeps alpha in 128ths.
         k.alpha_scale = 1;
+        least = 0, most = 255;
         if (t.psm == 1) k.alpha_scale = 0, k.alpha_offset = static_cast<float>(t.ta0) / 128;
         if (half(t.psm)) k.alpha_scale = (static_cast<float>(t.ta1) - static_cast<float>(t.ta0)) / 128, k.alpha_offset = static_cast<float>(t.ta0) / 128;
         return true;
@@ -686,15 +693,16 @@ bool Renderer::texture(const DrawState& ds, State& s, Constants& k) {
         return false;
     }
     s.image = found->image.id;
+    least = found->least, most = found->most;
     return true;
 }
 
 // Cv = (A - B) * C + D, as source and destination factors. The source's share is multiplied in the shader, where it may
 // go past 1; a destination's factor is 1 at the most.
-void Renderer::blend(const DrawState& ds, State& s) {
+void Renderer::blend(const DrawState& ds, State& s, bool opaque) {
     const int ks = (ds.a == 0) - (ds.b == 0), kd = (ds.a == 1) - (ds.b == 1), ls = ds.d == 0, ld = ds.d == 1;
-    const bool as = ds.c == 0, ad = ds.c == 1 && (ds.fpsm & 0xF) != 1;
-    const float f = as || ad ? 0 : ds.c == 1 ? 1 : static_cast<float>(ds.fix) / 128;  // 24-bit frames read alpha as 0x80
+    const bool as = ds.c == 0 && !opaque, ad = ds.c == 1 && (ds.fpsm & 0xF) != 1;
+    const float f = as || ad ? 0 : ds.c <= 1 ? 1 : static_cast<float>(ds.fix) / 128;  // 24-bit frames read alpha as 0x80
     bool minus_src = false, minus_dst = false, rough = false;
     s.src = Factor::One;
     if (ks == 0) {
@@ -725,10 +733,40 @@ void Renderer::blend(const DrawState& ds, State& s) {
     if (minus_src && minus_dst) s.src = s.dst = Factor::Zero;
     else if (minus_src) s.op = Op::DstMinusSrc;
     else if (minus_dst) s.op = Op::SrcMinusDst;
+    // By one or by nothing: with which it may be no blending at all.
+    if (s.constant == 0 || s.constant == 1) {
+        const bool one = s.constant == 1;
+        if (s.dst == Factor::Const) s.dst = one ? Factor::One : Factor::Zero;
+        if (s.dst == Factor::InvConst) s.dst = one ? Factor::Zero : Factor::One;
+        s.constant = 0;
+    }
     if (rough) odd(kBlend, ds);
 }
 
-Renderer::Plan Renderer::plan(const DrawState& ds) {
+namespace {
+enum class Outcome : u8 { Passes, Fails, Either };
+// The alpha test over alphas from `least` to `most`.
+Outcome outcome(u32 atst, u32 ref, u32 least, u32 most) {
+    const auto of = [](bool all, bool none) { return all ? Outcome::Passes : none ? Outcome::Fails : Outcome::Either; };
+    switch (atst) {
+    case 0: return Outcome::Fails;
+    case 1: return Outcome::Passes;
+    case 2: return of(most < ref, least >= ref);
+    case 3: return of(most <= ref, least > ref);
+    case 4: return of(least == ref && most == ref, ref < least || ref > most);
+    case 5: return of(least >= ref, most < ref);
+    case 6: return of(least > ref, most <= ref);
+    default: return of(ref < least || ref > most, least == ref && most == ref);
+    }
+}
+} // namespace
+
+bool Renderer::Plan::solid() const {
+    const State& s = pass[0];
+    return passes == 1 && s.depth_test && s.depth_write && s.compare != Compare::Always && !s.under && s.src == Factor::One && s.dst == Factor::Zero && s.op == Op::Add;
+}
+
+Renderer::Plan Renderer::plan(const DrawState& ds, bool opaque) {
     Plan p;
     if (ds.prim < 3) {
         odd(kPoints, ds);
@@ -765,7 +803,23 @@ Renderer::Plan Renderer::plan(const DrawState& ds) {
     }
     State s;
     // The texture first: what it is read from may need the room, and give it back.
-    if (ds.tme && !texture(ds, s, s.k)) return p;
+    u32 least = opaque ? 128 : 0, most = opaque ? 128 : 255;  // the pixels' alpha
+    if (ds.tme) {
+        u32 low = 0, high = 255;
+        if (!texture(ds, s, s.k, low, high)) return p;
+        if (ds.tex.tcc) {
+            if (ds.tex.tfx == 0) least = low * least >> 7, most = std::min(255u, high * most >> 7);
+            else if (ds.tex.tfx == 2) least = std::min(255u, low + least), most = std::min(255u, high + most);
+            else least = low, most = high;
+        }
+    }
+    // The test asks something only where some pixels pass and some do not.
+    if (test != kNone) {
+        const Outcome o = outcome(atst, ds.aref, least, most);
+        if (o == Outcome::Fails) zwrite = fails_z, mask = fails_mask;
+        if (o != Outcome::Either) test = kNone;
+        if (!mask && !zwrite && test != kBoth) return p;
+    }
     struct Hold {
         const Target*& held;
         ~Hold() { held = nullptr; }
@@ -808,7 +862,7 @@ Renderer::Plan Renderer::plan(const DrawState& ds) {
     s.y = static_cast<u16>(y0 * scale);
     s.w = static_cast<u16>((std::min<s32>(ds.scax1 + 1, w) - x0) * scale);
     s.h = static_cast<u16>((std::min<s32>(ds.scay1 + 1, h) - y0) * scale);
-    if (ds.abe) blend(ds, s);
+    if (ds.abe) blend(ds, s, least == 128 && most == 128);
     if (ds.abe && ds.pabe) odd(kPabe, ds);
     if (ds.fge)
         for (int c = 0; c < 3; ++c) s.k.fog[c] = static_cast<float>(ds.fogcol >> (8 * c) & 255) / 255;
@@ -845,44 +899,119 @@ Renderer::Plan Renderer::plan(const DrawState& ds) {
 // ---- drawing -------------------------------------------------------------------------------------------------------
 
 void Renderer::flush() {
-    if (!count_) return;
-    Target& t = *plan_.target;
-    for (u32 i = 0; i < plan_.passes; ++i) dev_.draw(plan_.pass[i], first_, count_);
-    n_.batches += plan_.passes;
-    n_.triangles += count_ / 3 * plan_.passes;
-    first_ += count_;
-    room_ -= count_;
-    count_ = 0;
-    t.over = plan_.pass[0].under && (t.over || !t.stale);
-    t.stale = true;
+    if (!waiting_) return;
+    // The indices of all, then the draws.
+    u32 at[kOpen], next = indices_;
+    for (u32 i = 0; i < waiting_; ++i) {
+        const std::vector<u16>& from = open_[i].corners;
+        std::uint8_t* const to = reinterpret_cast<std::uint8_t*>(const_cast<u16*>(room_.indices + next));
+        const std::uint8_t* const c = reinterpret_cast<const std::uint8_t*>(from.data());
+        for (std::size_t k = 0; k < from.size() * 2; k += 16) vec::store16(to + k, vec::load16(c + k));  // there is room past both ends
+        at[i] = next;
+        next += (static_cast<u32>(from.size()) + 7) & ~7u;
+    }
+    indices_ = next;
+    dev_.written(vertices_, indices_);
+    Target& t = *open_[0].plan.target;
+    for (u32 i = 0; i < waiting_; ++i) {
+        Batch& b = open_[i];
+        const u32 n = static_cast<u32>(b.corners.size());
+        for (u32 k = 0; k < b.plan.passes; ++k) dev_.draw(b.plan.pass[k], at[i], n);
+        n_.batches += b.plan.passes;
+        n_.solid += b.solid;
+        n_.triangles += n / 3 * b.plan.passes;
+        const State& s = b.plan.pass[0];
+        t.over = s.under && (t.over || !t.stale);
+        t.stale = true;
+        const s32 bottom = static_cast<s32>(std::ceil(std::min(b.high[1], 4096.0f))), end = (s.y + s.h) / s.to.scale;
+        t.rows = std::max(t.rows, static_cast<u32>(std::clamp<s32>(bottom, 1, end)));
+        if (const s32 h = static_cast<s32>(t.h()); bottom > h && ds_.scay1 >= h) odd(kClip, ds_);
+        b.corners.clear();
+    }
     t.drawn = ++serial_;
-    t.rows = std::max(t.rows, static_cast<u32>(std::clamp<s32>((bottom_ + 15) >> 4, 1, clip_[3] >> 4)));
-    if (const s32 h = static_cast<s32>(t.h()); (bottom_ + 15) >> 4 > h && ds_.scay1 >= h) odd(kClip, ds_);
-    bottom_ = 0;
+    dev_.rest();
+    waiting_ = corners_ = 0;
+    mine_ = -1;
 }
 
-// The plan for what is drawn with the registers as they are.
-void Renderer::settle(const GsRegs& regs) {
-    if (generation_ != core_.state_generation() || recheck_) {
-        generation_ = core_.state_generation();
-        const DrawState ds = detail::decode_draw_state(regs);
-        if (recheck_ || !(ds == ds_)) {
-            recheck_ = false;
-            const Plan p = plan(ds);
-            if (!(p == plan_)) {
-                flush();
-                plan_ = p;
-                if (p.passes) {
-                    const State& s = p.pass[0];
-                    const s32 per = 16 / s.to.scale;
-                    clip_[0] = s.x * per, clip_[1] = s.y * per, clip_[2] = (s.x + s.w) * per, clip_[3] = (s.y + s.h) * per;
-                }
-            }
-            ds_ = ds;
-            const u32 z = ds.zpsm & 0xF;
-            z_scale_ = z == 0 ? 1 / 4294967295.0f : z == 1 ? 1 / 16777215.0f : 1 / 65535.0f;
+// So that this many more go to the same stretch of memory as what waits.
+void Renderer::make_room(u32 vertices, u32 corners) {
+    const u32 loss = 8 * (kOpen + 1);  // batches start on multiples of 8
+    if (room_.vertex_room < vertices_ + vertices || room_.index_room < indices_ + corners_ + corners + loss) {
+        flush();
+        if (room_.vertex_room < vertices_ + vertices || room_.index_room < indices_ + corners + loss) {
+            n_.vertices += vertices_;
+            room_ = dev_.room();
+            vertices_ = indices_ = 0;
         }
     }
+}
+
+// Triangles for plan_ whose vertices are in memory. They join the last batch like them, though others came since, if
+// none of those can tell: it touches none of the same pixels, or of both the nearer stays and it is known which.
+void Renderer::add(vec::F4 low, vec::F4 high, const u16* corners, u32 n) {
+    using namespace vec;
+    const bool solid = plan_.solid();
+    if (waiting_ && (open_[0].plan.target != plan_.target || !(open_[0].plan.pass[0].to == plan_.pass[0].to))) flush();
+    if (mine_ < 0)
+        for (u32 i = waiting_; i-- > 0 && mine_ < 0;)
+            if (open_[i].plan == plan_) mine_ = static_cast<s32>(i);
+    bool joins = mine_ >= 0;
+    for (u32 i = static_cast<u32>(mine_ + 1); joins && i < waiting_; ++i) {
+        const Batch& b = open_[i];
+        const F4 gap = most_of(low - b.high, b.low - high);
+        const bool nearer = solid && b.solid && b.plan.pass[0].mask == plan_.pass[0].mask && gap[2] > 1e-6f;
+        joins = gap[0] >= 0 || gap[1] >= 0 || nearer;
+    }
+    if (!joins) {
+        if (waiting_ == kOpen) flush();
+        Batch& b = open_[waiting_];
+        b.plan = plan_;
+        b.solid = solid;
+        b.low = low, b.high = high;
+        mine_ = static_cast<s32>(waiting_++);
+    }
+    Batch& b = open_[static_cast<u32>(mine_)];
+    n_.joined += joins && static_cast<u32>(mine_) + 1 < waiting_;
+    b.low = least_of(b.low, low), b.high = most_of(b.high, high);
+    if (b.corners.capacity() < b.corners.size() + n + 8) b.corners.reserve(b.corners.capacity() * 2 + n + 512);
+    b.corners.insert(b.corners.end(), corners, corners + n);
+    corners_ += n;
+}
+
+// ds_ for what is drawn with the registers as they are.
+void Renderer::settle(const GsRegs& regs) {
+    if (generation_ == core_.state_generation() && !recheck_) return;
+    generation_ = core_.state_generation();
+    const DrawState ds = detail::decode_draw_state(regs);
+    const bool same = ds == ds_;
+    if (same && !recheck_) return;
+    recheck_ = false;
+    planned_ = For::Nothing;
+    if (same) return;
+    ds_ = ds;
+    mixed_ = false;
+    const u32 z = ds.zpsm & 0xF;
+    z_scale_ = z == 0 ? 1 / 4294967295.0f : z == 1 ? 1 / 16777215.0f : 1 / 65535.0f;
+}
+
+// The plan for ds_ and the vertices to come; false when there is nothing to draw.
+bool Renderer::take(bool opaque) {
+    // Where alpha asks nothing one plan does. Nor do two take turns: what is opaque can be drawn as if it were not.
+    if (!opaque) mixed_ = true;
+    const bool matters = (ds_.abe && ds_.c == 0) || (ds_.ate && ds_.atst > 1);
+    const For now = matters && opaque && !mixed_ ? For::Opaque : For::Any;
+    if (planned_ == now) return plan_.passes != 0;
+    const Plan p = plan(ds_, now == For::Opaque);
+    planned_ = now;
+    if (!(p == plan_)) {
+        plan_ = p;
+        mine_ = -1;
+        const State& s = p.pass[0];
+        const s32 per = 16 / s.to.scale;
+        clip_[0] = s.x * per, clip_[1] = s.y * per, clip_[2] = (s.x + s.w) * per, clip_[3] = (s.y + s.h) * per;
+    }
+    return plan_.passes != 0;
 }
 
 void Renderer::draw(const Mesh& m) {
@@ -890,7 +1019,6 @@ void Renderer::draw(const Mesh& m) {
     core_.flush_draws();
     core_.write_reg(reg::PRIM, m.prim);
     settle(core_.regs());
-    if (!plan_.passes) return;
     // Each vertex as the GPU takes it, once.
     if (look_.size() < m.vertices * 2) look_.resize(m.vertices * 2);
     vec::F4* const look = look_.data();
@@ -898,66 +1026,74 @@ void Renderer::draw(const Mesh& m) {
     const U4 most = {~0u, ~0u, z == 0 ? ~0u : z == 1 ? 0xFFFFFF : 0xFFFF, ~0u};
     const F4 scale = {0.0625f, 0.0625f, z_scale_, ds_.fge ? 1 / 255.0f : 0};
     const F4 move = {static_cast<float>(-ds_.ofx) / 16, static_cast<float>(-ds_.ofy) / 16, 0, ds_.fge ? 0.0f : 1.0f};
+    U4 other = {};
     for (u32 i = 0; i < m.vertices; ++i) {
         const F4* v = reinterpret_cast<const F4*>(&m.v[i]);
         const U4 at = (U4)v[0], past = (U4)(at > most);
         look[i * 2] = __builtin_convertvector((at & ~past) | (most & past), F4) * scale + move;
         look[i * 2 + 1] = v[1];
+        other |= (U4)v[1] ^ U4{0x80000000u, 0, 0, 0};
     }
+    if (!take(!any(other & U4{0xFF000000u, 0, 0, 0}))) return;
     const F4 low = {static_cast<float>(clip_[0]) / 16, static_cast<float>(clip_[1]) / 16, -1, -1};
     const F4 high = {static_cast<float>(clip_[2]) / 16, static_cast<float>(clip_[3]) / 16, 1e9f, 1e9f};
     const std::size_t corners = m.corners.size();
+    constexpr u32 kAtOnce = 1536, kNowhere = 0xFFFF;
+    if (place_.size() < m.vertices) place_.resize(m.vertices);
+    if (list_.size() < kAtOnce) list_.resize(kAtOnce);
     for (std::size_t done = 0; done < corners;) {
-        const u32 n = static_cast<u32>(std::min<std::size_t>(corners - done, 768));
-        if (room_ < count_ + n) {
-            flush();
-            memory_ = dev_.vertices(room_);
-            first_ = 0;
-        }
-        std::uint8_t* const start = reinterpret_cast<std::uint8_t*>(const_cast<u32*>(memory_ + (first_ + count_) * kVertexWords));
-        std::uint8_t* to = start;
-        F4 reach = {};
+        const u32 n = static_cast<u32>(std::min<std::size_t>(corners - done, kAtOnce));
+        make_room(n, n);
+        std::fill_n(place_.begin(), m.vertices, static_cast<u16>(kNowhere));
+        std::uint8_t* to = reinterpret_cast<std::uint8_t*>(const_cast<u32*>(room_.vertices + vertices_ * kVertexWords));
+        u32 next = vertices_;
+        u16* list = list_.data();
+        F4 up = splat(-1e9f), down = splat(1e9f);
         for (const u16 *c = &m.corners[done], *end = c + n; c != end; c += 3) {
-            const F4 *p0 = &look[c[0] * 2], *p1 = &look[c[1] * 2], *p2 = &look[c[2] * 2];
-            const F4 hi = most_of(most_of(p0[0], p1[0]), p2[0]), lo = least_of(least_of(p0[0], p1[0]), p2[0]);
+            const F4 &p0 = look[c[0] * 2], &p1 = look[c[1] * 2], &p2 = look[c[2] * 2];
+            const F4 hi = most_of(most_of(p0, p1), p2), lo = least_of(least_of(p0, p1), p2);
             if (any((U4)(hi < low) | (U4)(lo >= high))) continue;
-            reach = most_of(reach, hi);
-            store16(to, (U16)p0[0]);
-            store16(to + 32, (U16)p1[0]);
-            store16(to + 64, (U16)p2[0]);
+            up = most_of(up, hi), down = least_of(down, lo);
             if (ds_.iip) {
-                store16(to + 16, (U16)p0[1]);
-                store16(to + 48, (U16)p1[1]);
-            } else {  // the last one's colour
-                store16(to + 16, (U16)__builtin_shufflevector(p2[1], p0[1], 0, 5, 6, 7));
-                store16(to + 48, (U16)__builtin_shufflevector(p2[1], p1[1], 0, 5, 6, 7));
+                for (int i = 0; i < 3; ++i) {
+                    u16& at = place_[c[i]];
+                    if (at == kNowhere) {
+                        store16(to, (U16)look[c[i] * 2]);
+                        store16(to + 16, (U16)look[c[i] * 2 + 1]);
+                        to += 32;
+                        at = static_cast<u16>(next++);
+                    }
+                    *list++ = at;
+                }
+            } else {  // the last one's colour: no vertex is another triangle's too
+                for (int i = 0; i < 3; ++i) {
+                    store16(to, (U16)look[c[i] * 2]);
+                    store16(to + 16, (U16)__builtin_shufflevector(look[c[2] * 2 + 1], look[c[i] * 2 + 1], 0, 5, 6, 7));
+                    to += 32;
+                    *list++ = static_cast<u16>(next++);
+                }
             }
-            store16(to + 80, (U16)p2[1]);
-            to += 96;
         }
-        bottom_ = std::max(bottom_, static_cast<s32>(reach[1] * 16));
-        count_ += static_cast<u32>(to - start) / (kVertexWords * 4);
+        vertices_ = next;
+        if (list != list_.data()) add(down, up, list_.data(), static_cast<u32>(list - list_.data()));
         done += n;
     }
 }
 
 void Renderer::on_draw(const GsRegs& regs, const GsVertex* v, u32 count, u64, u64) {
     settle(regs);
-    if (!plan_.passes || count < (ds_.prim == 6 ? 2u : 3u)) return;
+    if (count < (ds_.prim == 6 ? 2u : 3u)) return;
+    if (!take(v[count - 1].a == 128 && (ds_.prim == 6 || !ds_.iip || (v[0].a == 128 && v[1].a == 128)))) return;
     s32 x[3], y[3];
     for (u32 i = 0; i < count; ++i) x[i] = static_cast<s32>(v[i].x) - ds_.ofx, y[i] = static_cast<s32>(v[i].y) - ds_.ofy;
     const s32 x0 = std::min({x[0], x[1], x[count - 1]}), x1 = std::max({x[0], x[1], x[count - 1]});
     const s32 y0 = std::min({y[0], y[1], y[count - 1]}), y1 = std::max({y[0], y[1], y[count - 1]});
     if (x1 < clip_[0] || y1 < clip_[1] || x0 >= clip_[2] || y0 >= clip_[3]) return;
-    if (room_ < count_ + 6) {
-        flush();
-        memory_ = dev_.vertices(room_);
-        first_ = 0;
-    }
-    bottom_ = std::max(bottom_, y1);
+    make_room(4, 6);
     const u32 mask = (ds_.zpsm & 0xF) == 0 ? ~0u : (ds_.zpsm & 0xF) == 1 ? 0xFFFFFF : 0xFFFF;
     const float u_scale = 1 / (16.0f * static_cast<float>(1u << ds_.tex.level[0].tw)), v_scale = 1 / (16.0f * static_cast<float>(1u << ds_.tex.level[0].th));
-    volatile u32* to = memory_ + (first_ + count_) * kVertexWords;
+    volatile u32* to = room_.vertices + vertices_ * kVertexWords;
+    vec::F4 low = {static_cast<float>(x0) / 16, static_cast<float>(y0) / 16, 0, 0}, high = {static_cast<float>(x1) / 16, static_cast<float>(y1) / 16, 0, 0};
     const auto put = [&](s32 px, s32 py, const GsVertex& look, u32 s, u32 t, u32 q) {
         to[0] = float_bits(static_cast<float>(px) / 16);
         to[1] = float_bits(static_cast<float>(py) / 16);
@@ -974,8 +1110,11 @@ void Renderer::on_draw(const GsRegs& regs, const GsVertex* v, u32 count, u64, u6
         const u32 s[2] = {ds_.fst ? float_bits(static_cast<float>(v[0].u) * u_scale) : v[0].s, ds_.fst ? float_bits(static_cast<float>(v[1].u) * u_scale) : v[1].s};
         const u32 t[2] = {ds_.fst ? float_bits(static_cast<float>(v[0].v) * v_scale) : v[0].t, ds_.fst ? float_bits(static_cast<float>(v[1].v) * v_scale) : v[1].t};
         const u32 q[2] = {ds_.fst ? one : v[0].q, ds_.fst ? one : v[1].q};
-        for (const unsigned c : {0u, 1u, 2u, 2u, 1u, 3u}) put(x[c & 1], y[c >> 1], v[1], s[c & 1], t[c >> 1], q[c & 1]);
-        count_ += 6;
+        low[2] = high[2] = static_cast<float>(std::min(v[1].z, mask)) * z_scale_;
+        for (const unsigned c : {0u, 1u, 2u, 3u}) put(x[c & 1], y[c >> 1], v[1], s[c & 1], t[c >> 1], q[c & 1]);
+        const u16 n = static_cast<u16>(vertices_), corners[] = {n, u16(n + 1), u16(n + 2), u16(n + 2), u16(n + 1), u16(n + 3)};
+        vertices_ += 4;
+        add(low, high, corners, 6);
         return;
     }
     for (u32 i = 0; i < 3; ++i) {
@@ -983,7 +1122,11 @@ void Renderer::on_draw(const GsRegs& regs, const GsVertex* v, u32 count, u64, u6
         put(x[i], y[i], a, ds_.fst ? float_bits(static_cast<float>(a.u) * u_scale) : a.s, ds_.fst ? float_bits(static_cast<float>(a.v) * v_scale) : a.t, ds_.fst ? float_bits(1) : a.q);
         if (!ds_.iip) to[4 - static_cast<int>(kVertexWords)] = v[2].r | u32{v[2].g} << 8 | u32{v[2].b} << 16 | u32{v[2].a} << 24;
     }
-    count_ += 3;
+    low[2] = static_cast<float>(std::min({v[0].z, v[1].z, v[2].z, mask})) * z_scale_;
+    high[2] = static_cast<float>(std::min(std::max({v[0].z, v[1].z, v[2].z}), mask)) * z_scale_;
+    const u16 n = static_cast<u16>(vertices_), corners[] = {n, u16(n + 1), u16(n + 2)};
+    vertices_ += 3;
+    add(low, high, corners, 3);
 }
 
 // ---- the screen ----------------------------------------------------------------------------------------------------
@@ -1061,16 +1204,12 @@ void Renderer::present(const DisplayRegs& r, bool wide) {
             s.to = back.to, s.w = back.w, s.h = back.h;
             // A finer picture is the mean of four readings around each place: edges come out smooth, and what the GS
             // had in single pixels as it would without the finer ones.
-            const u32 takes = fine > 1 ? 4 : 1;
-            for (u32 i = 0; i < takes; ++i) {
-                const float dx = takes > 1 ? (i & 1 ? 0.5f : -0.5f) / static_cast<float>(fine) / from_w : 0;
-                const float dy = takes > 1 ? (i & 2 ? 0.5f : -0.5f) / static_cast<float>(fine) / from_h : 0;
-                const float take[] = {tex[0] + dx, tex[1] + dy, tex[2] + dx, tex[3] + dy};
-                s.dst = i ? Factor::InvConst : Factor::Zero;
-                s.k.premultiply[0] = 0;
-                s.k.premultiply[1] = s.constant = 1 / static_cast<float>(i + 1);
-                quad(s, at, take, 0xFFFFFFFF, 0, share);
+            if (fine > 1) {
+                s.mean = true;
+                s.k.test_low = 0.5f / static_cast<float>(fine) / from_w;
+                s.k.test_high = 0.5f / static_cast<float>(fine) / from_h;
             }
+            quad(s, at, tex, 0xFFFFFFFF, 0, share);
         }
         dev_.show(back.to, y, y + band_ >= kDisplayH);
     }
@@ -1087,9 +1226,10 @@ void Renderer::present(const DisplayRegs& r, bool wide) {
 
 std::string Renderer::report() {
     const u32 p = std::max(n_.pictures, 1u);
-    char line[320];
-    std::snprintf(line, sizeof line, "%u pictures (%u from local memory); in each %u batches, %u triangles, %u textures made (%u texels), %u copies, %u uploads drawn; %u drawn back; %u textures in %u KB, %u targets, %u lost",
-                  unsigned(n_.pictures), unsigned(n_.local), unsigned(n_.batches / p), unsigned(n_.triangles / p), unsigned(n_.decoded / p), unsigned(n_.texels / p), unsigned(n_.copies / p),
+    n_.vertices += vertices_;  // roughly: some are of the picture to come
+    char line[400];
+    std::snprintf(line, sizeof line, "%u pictures (%u from local memory); in each %u batches (%u opaque, %u meshes joined one before the last), %u triangles by %u vertices, %u textures made (%u texels), %u copies, %u uploads drawn; %u drawn back; %u textures in %u KB, %u targets, %u lost",
+                  unsigned(n_.pictures), unsigned(n_.local), unsigned(n_.batches / p), unsigned(n_.solid / p), unsigned(n_.joined / p), unsigned(n_.triangles / p), unsigned(n_.vertices / p), unsigned(n_.decoded / p), unsigned(n_.texels / p), unsigned(n_.copies / p),
                   unsigned(n_.restored / p), unsigned(n_.back / p), unsigned(textures_.size()), unsigned(texture_bytes_ / 1024), unsigned(targets_.size()), unsigned(n_.lost));
     std::string out = line;
     for (unsigned i = 0; i < kOdds; ++i)

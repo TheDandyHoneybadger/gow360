@@ -278,7 +278,14 @@ private:
         if (const std::string top = m_.busiest_vu1(); !top.empty()) std::printf("[vu1] programs: %s\n", top.c_str());
         if (meshes_) std::printf("[mesh] %s\n", meshes_->report().c_str());
         if (renderer_) {
-            auto tell = [this] { std::printf("[gpu] %s; %s\n", renderer_->report().c_str(), gpu_->report().c_str()); };
+            // The CPU's threads and the GPU each by itself: the one nearest 100% is what holds the pictures back.
+            std::string cpu;
+            for (unsigned i = 0; i < m_.kThreads; ++i) cpu += (i ? ", " : "") + std::string(m_.kThreadNames[i]) + " " + std::to_string(m_.busy(i)) + "%";
+            auto tell = [this, cpu] {
+                std::printf("[gpu] %s; %s\n", renderer_->report().c_str(), gpu_->report().c_str());
+                std::printf("[gpu time] %s\n", gpu_->time_told().c_str());
+                std::printf("[profile] at work: CPU %s; GPU %u%%\n", cpu.c_str(), gpu_->busy());
+            };
             if (gs::GsPipeline* pipe = m_.gs().pipeline()) pipe->call_on_gs(tell);
             else tell();
         }
@@ -349,7 +356,9 @@ int main() {
     static constexpr unsigned kHelpers[] = {5, 3, 1};
     if (!s.gpu) o.raster_on.assign(kHelpers, kHelpers + s.raster);
     o.movies_on = {2, 4, 3, 5};  // during a movie VU1 and the GS have next to nothing to do
+    static p3fes360::Xenos gpu;
     o.watch_on = 5;
+    o.look = [] { gpu.look(); };
     o.log = [](const std::string& line) { std::printf("%s\n", line.c_str()); };
     o.on_vblank = [&] { pacer.tick(); };
     if (!s.mute && sound.open(5)) o.audio = &sound;
@@ -358,7 +367,6 @@ int main() {
         std::exit(1);
     }
     screen.say("");
-    p3fes360::Xenos gpu;
     std::unique_ptr<p3fes360::gpu::Renderer> renderer;
     std::unique_ptr<p3fes360::Meshes> meshes;
     if (s.gpu) {

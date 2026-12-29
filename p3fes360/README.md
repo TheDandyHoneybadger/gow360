@@ -121,6 +121,13 @@ aceita arquivos acima de 4 GB). O `.xex` contém o código do jogo: não o publi
 O cartão de memória é `p3fes.ps2`, criado sozinho. O log é `p3fes.log`; a cada 5 segundos ele diz a velocidade e
 o que ocupou cada thread (`[time]`: `ee` é o código do jogo, `ipu` o vídeo, `gs_raster` o desenho, `gs_wait` espera; `vu1 runs`: quantos programas do VU1 rodaram compilados e quantos interpretados). A linha `[ee] called from:` diz em que parte do código do jogo
 o tempo foi gasto, por endereço.
+
+CPU e GPU são medidas em separado. `[profile] at work:` dá a porcentagem do tempo em que cada thread e a GPU tiveram trabalho:
+quem está mais perto de 100% é quem segura os quadros. `[gpu time]` divide a GPU em sombras e telas pequenas, opacos, misturados,
+cópias e montagem da tela final, e conta os desenhos, as trocas de shader e as cópias. A GPU avisa o que começou por uma
+palavra na memória, olhada a cada 2 ms. No Xenia, isso mede a thread que traduz os comandos do console, que é
+onde os desenhos custam CPU, e não a placa de vídeo do PC. `[gpu]` diz quantos lotes, triângulos e vértices cada imagem levou.
+
 Back+Start+LB+RB por 2 segundos sai do jogo. Um `p3fes.txt` opcional, com uma opção por linha, muda o resto:
 
 | Opção | Efeito |
@@ -184,6 +191,13 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
   destino (DATE) lê uma cópia da tela: é ele que limita as sombras ao contorno do personagem. Aproximações: alfa acima de 1 não
   se guarda, máscaras de escrita só por canal, primitivas de um mesmo lote não veem o alfa umas das outras, e o que o jogo lê da
   memória de vídeo pela CPU não inclui o que a GPU desenhou. O log conta cada caso na linha `[gpu]`.
+  - Menos desenhos: até 16 lotes ficam abertos ao mesmo tempo, e uma malha entra no lote do seu material mesmo que outras
+    tenham vindo depois, se a ordem não faz diferença: não tocam os mesmos pixels, ou são todas opacas e a profundidade decide.
+    O jogo deixa mistura e teste de alfa ligados para tudo; quando a textura e a cor não têm transparência, a malha é desenhada
+    como opaca, numa passada em vez de duas. Na sala cheia do `gpu_test`, 287 desenhos viraram 88, sem um pixel de diferença.
+  - Geometria com índices: um vértice que vários triângulos usam vai uma vez só para a memória da GPU.
+  - Shaders: um só com o que o caso pede. O geral tem 30 instruções por pixel; o de quase todo o 3D, 14, e sem descartar pixels.
+    A redução da imagem com antisserrilhado lê os quatro pontos numa passada, em vez de quatro passadas misturadas.
 - `compat/movies.cpp`: os filmes são decodificados sem emular o IPU, pelo decodificador do próprio decomp, com as contas
   pesadas refeitas em vetores do Xenon. Compensação de movimento, soma e cor dão os mesmos bytes; a IDCT difere em 1 em
   uma amostra a cada 5.500, no teste. As fatias de cada imagem e a conversão de cor são divididas entre as threads que
@@ -223,18 +237,22 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
   numa chamada, menos o último, que deixa os registradores como o jogo os deixaria. Arredonda ao mais próximo, então os últimos bits diferem do PS2 (até 2 em 10 milhões, no teste).
 - `overlay/p3fes360/unpack.h`: os dados que o VIF1 desempacota para o VU1, em vetores; o `unpack_test` compara com as regras.
   Eles vão da memória do jogo à do VU1 sem trocar a ordem dos bytes; antes trocavam duas vezes, com uma cópia a mais.
+- O medidor de tempo do log lia o relógio a cada mudança de tarefa, dezenas de vezes por malha. No JIT do Xenia, o caminho de
+  uma malha pelo DMA e pelo VIF1, na thread do jogo, levava 5,6 microssegundos com ele e 1,9 sem. Agora outra thread olha, a cada
+  2 ms, o que cada uma faz, e o caminho leva de 1,6 a 1,8 com a medição ligada.
+  O VIF1 lê cada pedaço direto da memória do jogo, e o `dma_vif1_test` compara o que sai com o caminho antigo, comando a comando.
 - No console: jogo na thread de hardware 0, VU1 na 2, imagem na 3, GS na 4 e som na 5. Num filme, as threads 2 a 5 ajudam a decodificar.
 
 ## Resultados
 
 | Medida | Resultado |
 |---|---|
-| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 29 de 29 no x86 e no PowerPC Linux (qemu), 31 de 31 com o compilador do console (qemu, kernel substituto) |
+| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 30 de 30 no x86 e no PowerPC Linux (qemu), 32 de 32 com o compilador do console (qemu, kernel substituto) |
 | Cada função do jogo com estado aleatório, x86 contra PowerPC | 929.472 execuções idênticas (64 sementes) |
 | O mesmo, x86 contra o código do console | 14.523 execuções idênticas (1 semente) |
 | Alcance da comparação com 64 sementes | 12.272 de 14.523 entradas foram até o fim ao menos uma vez; as outras param antes nos dois |
 | GS pela GPU, no modelo em C++, contra o software | cenas de teste: diferença média de até 1,4 em 255 com mistura comum; `gpu_test` lista cada uma |
-| Shaders do GS compilados para o Xenos, no simulador do xsdk | 6.000 pixels iguais ao modelo, a menos de 0,002 |
+| Shaders do GS compilados para o Xenos, no simulador do xsdk | 18.000 pixels iguais ao modelo, a menos de 0,002 |
 | `p3boot --smoke` | os três param no mesmo ciclo, com a mesma RAM e memória de vídeo; no x86 e no console, com 0 e com 2 threads |
 
 Os testes que montam dados com `memcpy` rodam em cópias adaptadas, porque supõem um PC little-endian. Casos que precisam

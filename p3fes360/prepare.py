@@ -318,21 +318,18 @@ def main():
     # The tag quadword is already native, so only the data blocks go through the window; the SPR channels are bytes.
     t = sub(t, r"dma_sink\(ch, reinterpret_cast<u128\*>\(p\), n, c\.tag\)",
             "ch >= 8 ? dma_sink(ch, reinterpret_cast<u128*>(p), n, c.tag)\n"
-            "                    : ch < 8 && (c.chcr & 1u) && dma_handlers_[static_cast<unsigned>(ch)]->takes_bytes() ? [&] {  // VIF1 turns them round itself\n"
-            "                          const void*& raw = ::p3fes360::g_raw_quads.get();\n"
-            "                          raw = p;\n"
-            "                          const std::size_t took = dma_sink(ch, reinterpret_cast<u128*>(p), n, c.tag);\n"
-            "                          raw = nullptr;\n"
-            "                          return took;\n"
-            "                      }()\n"
+            "                    : bytes ? sink->take_bytes(p, n)\n"
             "                    : dma_window_[ch](reinterpret_cast<u128*>(p), n, ch == 3 || ch == 5 || !(c.chcr & 1u),\n"
             "                                      [&](u128* q) { return dma_sink(ch, q, n, c.tag); })", 1, name)
-    # Most transfers are a tag or a few quadwords: looking at the clock twice for each would cost as much as they do.
-    t = sub(t, r"    const prof::Scope prof_zone\(dma_zone\(ch\)\);\n", """    const struct Zone {
-        std::uint8_t was;
-        ~Zone() { if (was != prof::kOff) prof::leave(was); }
-    } zone{qwc < 8 ? prof::kOff : prof::enter(dma_zone(ch))};
-""", 1, name)
+    # VIF1 gets the bytes as they are in RAM, the tag's own half blanked, straight from here: a mesh is ten such transfers.
+    t = sub(t, r"(    c\.in_pump = true;\n    c\.stalled = false;\n)",
+            r"\1    DmaChannelHandler* const sink = ch < 8 ? dma_handlers_[static_cast<unsigned>(ch)] : nullptr;\n"
+            r"    const bool bytes = sink && (c.chcr & 1u) && sink->takes_bytes();\n", 1, name)
+    t = sub(t, r"dma_sink\(ch, &c\.tagqw, 1, c\.tag\)", """bytes ? [&] {
+                alignas(16) u8 raw[16];
+                """ + guest + """raw, &c.tagqw, 16);
+                return sink->take_bytes(raw, 1);
+            }() : dma_sink(ch, &c.tagqw, 1, c.tag)""", 1, name)
     save("kernel/dmac.cpp", t)
     name = "runtime/include/p3fes/prof.h"  # which thread's times: see own.h
     t = sub(load(name), r"inline thread_local State\* t_prof = &g_prof;\n", """struct Mine {
@@ -345,14 +342,26 @@ def main():
 };
 inline Mine t_prof;
 """, 1, name)
+    # A look at the clock at every change of zone cost two thirds of a mesh's way through the DMAC and VIF1: whoever wants
+    # the times calls look() now and then instead, and counts what each thread was at.
+    t = sub(t, r"    State& s = cur\(\);\n    const std::uint64_t t = now\(\);\n    s\.ticks\[s\.cur\] \+= t - s\.last;\n    s\.last = t;\n", "    State& s = cur();\n", 1, name)
+    t = sub(t, r"(\nclass Scope \{)", """
+inline void look(State& s) noexcept {
+    const std::uint8_t z = static_cast<const volatile std::uint8_t&>(s.cur);
+    if (z < kZones) ++s.ticks[z];
+}
+\\1""", 1, name)
     save("p3fes/prof.h", sub(t, r"(#include <chrono>\n)", r'#include "p3fes360/own.h"\n\1', 1, name))
     # A device says whether it can take the bytes as they are in RAM; VIF1 can, unless it is sending to memory.
     name = "runtime/include/p3fes/hle/hw_bus.h"
     save("p3fes/hle/hw_bus.h", sub(load(name), r"(    virtual std::size_t transfer\(u128\* data, std::size_t qwc, u64 tag\) = 0;\n)",
-                                   r"\1    virtual bool takes_bytes() const { return false; }  // finds them in p3fes360::g_raw_quads\n", 1, name))
+                                   r"\1    virtual bool takes_bytes() const { return false; }\n"
+                                   r"    virtual std::size_t take_bytes(const void*, std::size_t) { return 0; }  // the quadwords taken\n", 1, name))
     name = "runtime/include/p3fes/gs/vif1.h"
-    save("p3fes/gs/vif1.h", sub(load(name), r"(class Vif1DmaHandler final(?s:.)*?u64 tag\) override;\n)",
-                                r"\1    bool takes_bytes() const override { return !(busdir_ && (*busdir_ & 1u)); }\n", 1, name))
+    t = sub(load(name), r"(    std::size_t transfer\(std::span<const u128> q\);\n)", r"\1    std::size_t transfer_words(const u32* w, std::size_t quads);  // as they are in RAM\n", 1, name)
+    save("p3fes/gs/vif1.h", sub(t, r"(class Vif1DmaHandler final(?s:.)*?u64 tag\) override;\n)",
+                                r"\1    bool takes_bytes() const override { return !(busdir_ && (*busdir_ & 1u)); }\n"
+                                r"    std::size_t take_bytes(const void* p, std::size_t quads) override { return vif_.transfer_words(static_cast<const u32*>(p), quads); }\n", 1, name))
     name = "runtime/hle/kernel/kernel_core.h"
     t = sub(load(name), r"#pragma once\n", "#pragma once\n" + words, 1, name)
     t = sub(t, r"(    kc::Fiber host_fiber_\{\};\n)", r"    ::p3fes360::DmaWindow dma_window_[8];\n\1", 1, name)
@@ -407,7 +416,12 @@ inline Mine t_prof;
     t = sub(t, r"(begin_code|buf_\.push_back)\((w\[i\+\+\])\)", rf"\1({port}stream_word(\2))", 2, name)
     t = sub(t, r"std::memcpy\(&q, direct_part_, 16\)", f"q = *{port}qwords_of(direct_part_, 1)", 1, name)
     t = sub(t, r"reinterpret_cast<const u128\*>\(p\)", port + "qwords_of(p, count)", 1, name)
-    t = sub(t, r"reinterpret_cast<const u32\*>\(q\.data\(\)\)", port + "words_of(q)", 1, name)
+    t = sub(t, r"std::size_t Vif1::transfer\(std::span<const u128> q\) \{\n",
+            f"std::size_t Vif1::transfer(std::span<const u128> q) {{ return transfer_words({port}words_of(q), q.size()); }}\n\n"
+            "std::size_t Vif1::transfer_words(const u32* w, std::size_t quads) {\n", 1, name)
+    t = sub(t, r"    const u32\* w = reinterpret_cast<const u32\*>\(q\.data\(\)\);\n    const std::size_t n = q\.size\(\) \* 4u;\n", "    const std::size_t n = quads * 4u;\n", 1, name)
+    # A tag's own half and the ends of unpacks not a multiple of a quadword long: NOPs, all but for what they count.
+    t = sub(t, r"(        case State::Idle:\n)", r"\1            if (!w[i]) {\n                ++word_pos_, ++i, ++stats_.codes[0];\n                code_ = cmd_ = num_ = 0;\n                break;\n            }\n", 1, name)
     t = sub(t, r"q\.u32, q\.u32 \+ 4", "{" + ", ".join(f"{port}stream_word(q.u32[{i}])" for i in range(4)) + "}", 1, name)
     t = sub(t, r"\n    u32 cyc = 0;\n    for \(u32 n = 0; n < num; \+\+n\) \{\n        u32 val\[4\] = \{0, 0, 0, 0\};\n        for \(u32 j = 0; j < Comps;.*?\n    \}\n\}\n",
             f"\n    {port}unpack<Comps, Bytes, Usn>(num, addr, cl, wl, mode, src, mem, row);\n}}\n", 1, name)
