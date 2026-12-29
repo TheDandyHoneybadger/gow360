@@ -54,6 +54,15 @@ P3_VEC void store16(std::uint8_t* p, U16 v) {
 #endif
     std::memcpy(p, &v, 16);
 }
+// The same to a place that is a multiple of 4.
+P3_VEC void store_words(std::uint8_t* p, U16 v) {
+#if defined(__ALTIVEC__)
+    const auto w = (__vector unsigned int)vec_perm((__vector unsigned char)v, (__vector unsigned char)v, vec_lvsr(0, p));
+    for (int i = 0; i < 16; i += 4) vec_ste(w, i, reinterpret_cast<unsigned*>(p));
+#else
+    std::memcpy(p, &v, 16);
+#endif
+}
 P3_VEC void store8(std::uint8_t* p, U16 v) {
 #if defined(__ALTIVEC__)
     if ((reinterpret_cast<std::uintptr_t>(p) & 7u) == 0) {

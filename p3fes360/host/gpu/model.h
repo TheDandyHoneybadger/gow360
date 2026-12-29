@@ -19,7 +19,7 @@ public:
     volatile u32* vertices(u32& room) override;
     void draw(const State& s, u32 first, u32 count) override;
     void copy_out(const Surface& from, const Image& to) override;
-    void show(const Surface& from) override;
+    void show(const Surface& from, u32 y, bool last) override;
 
     // A pixel of a surface as 0xAABBGGRR, the alpha doubled as the renderer keeps it.
     u32 pixel(const Surface& s, u32 x, u32 y) const { return color_[place(s.color, s.w, x, y)]; }
@@ -36,7 +36,7 @@ private:
     static u32 place(u32 tile, u32 w, u32 x, u32 y) {
         return (tile + y / 16 * ((w + 79) / 80) + x / 80) % kTiles * 1280 + y % 16 * 80 + x % 80;
     }
-    void triangle(const State& s, const Stored* t, const u32* v);
+    void triangle(const State& s, const Stored* t, const Stored* under, const u32* v);
 
     std::vector<u32> color_, vertices_;
     std::vector<float> depth_;

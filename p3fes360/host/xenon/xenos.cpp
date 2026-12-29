@@ -1,6 +1,6 @@
 #include "xenos.h"
 
-#include "p3fes_shaders.h"  // xsdk_add_shaders: gs_vert, gs_frag, gs_plain_frag
+#include "p3fes_shaders.h"  // xsdk_add_shaders: gs_vert, gs_frag, gs_plain_frag, gs_over_vert, gs_over_frag
 #include "xsdk/kernel.h"
 #include "xsdk/present.h"
 
@@ -35,6 +35,8 @@ u32 factor(Factor f) {
     return kFactors[static_cast<unsigned>(f)];
 }
 
+// Which shaders: without a texture, with one, by what is there.
+u32 kind(const State& s) { return s.under ? 2 : s.image ? 1 : 0; }
 u32 depth_index(const State& s) { return s.depth_test ? 1 + static_cast<u32>(s.compare) * 2 + s.depth_write : 0; }
 
 } // namespace
@@ -49,6 +51,9 @@ bool Xenos::open() {
     if (!good("vertex shader", xsdk_shader_load(&vertex_, gs_vert.container, gs_vert.container_bytes)) ||
         !good("textured shader", xsdk_shader_load(&textured_, gs_frag.container, gs_frag.container_bytes)) ||
         !good("plain shader", xsdk_shader_load(&plain_, gs_plain_frag.container, gs_plain_frag.container_bytes)) ||
+        !good("vertex shader over", xsdk_shader_load(&vertex_over_, gs_over_vert.container, gs_over_vert.container_bytes)) ||
+        !good("shader over", xsdk_shader_load(&over_, gs_over_frag.container, gs_over_frag.container_bytes)) ||
+        !good("vertex layout over", xsdk_shader_set_vertex_layout(&vertex_over_, layout, 3, stride)) ||
         !good("vertex layout", xsdk_shader_set_vertex_layout(&vertex_, layout, 3, stride)))
         return false;
     ring_ = xsdk_gpu_alloc(kBlocks * kBlockVertices * kVertexBytes);
@@ -89,6 +94,8 @@ void Xenos::close() {
     images_.clear();
     if (ring_) xsdk_gpu_free(ring_);
     ring_ = nullptr;
+    xsdk_shader_free(&over_);
+    xsdk_shader_free(&vertex_over_);
     xsdk_shader_free(&plain_);
     xsdk_shader_free(&textured_);
     xsdk_shader_free(&vertex_);
@@ -212,18 +219,27 @@ void Xenos::target(const Surface& s) {
 void Xenos::draw(const State& s, u32 first, u32 count) {
     target(s.to);
     const bool all = !ready_;
-    if (all || (s.image != 0) != (now_.image != 0)) {
-        xsdk_gpu_set_shaders(&vertex_, s.image ? &textured_ : &plain_);
-        xsdk_built_shader_set_literals(&gs_vert);
-        xsdk_built_shader_set_literals(s.image ? &gs_frag : &gs_plain_frag);
-        const float to_clip[4] = {2.0f / s.to.w, -2.0f / s.to.h, -1, 1};
+    const bool other = all || kind(s) != kind(now_);
+    if (other) {
+        const XsdkShader* const shaders[] = {&plain_, &textured_, &over_};
+        xsdk_gpu_set_shaders(s.under ? &vertex_over_ : &vertex_, shaders[kind(s)]);
+        xsdk_built_shader_set_literals(s.under ? &gs_over_vert : &gs_vert);
+        xsdk_built_shader_set_literals(s.under ? &gs_over_frag : s.image ? &gs_frag : &gs_plain_frag);
+        const float scale = s.to.scale, to_clip[4] = {2 * scale / s.to.w, -2 * scale / s.to.h, -1, 1};
+        // Where a pixel is in a copy of the target: a sample sits on a whole coordinate, a texel's middle half on.
+        const float to_copy[4] = {scale / s.to.w, scale / s.to.h, 0.5f / s.to.w, 0.5f / s.to.h};
         xsdk_gpu_set_vertex_constants(GS_VERT_PUSH, to_clip, 1);
-        static_assert(int{GS_FRAG_PUSH} == int{GS_PLAIN_FRAG_PUSH});
+        static_assert(int{GS_VERT_PUSH} == int{GS_OVER_VERT_PUSH});
+        if (s.under) xsdk_gpu_set_vertex_constants(GS_OVER_VERT_PUSH + 1, to_copy, 1);
+        static_assert(int{GS_FRAG_PUSH} == int{GS_PLAIN_FRAG_PUSH} && int{GS_FRAG_PUSH} == int{GS_OVER_FRAG_PUSH});
         xsdk_gpu_set_pixel_constants(GS_FRAG_PUSH, reinterpret_cast<const float*>(&s.k), kConstants);
     } else if (!(s.k == now_.k)) {
         xsdk_gpu_set_pixel_constants(GS_FRAG_PUSH, reinterpret_cast<const float*>(&s.k), kConstants);
     }
-    if (s.image && (all || s.image != now_.image || s.wrap_u != now_.wrap_u || s.wrap_v != now_.wrap_v || s.linear != now_.linear))
+    static_assert(int{GS_FRAG_SAMPLER_0_0} == int{GS_OVER_FRAG_SAMPLER_0_0});
+    if (s.under && (other || s.under != now_.under)) xsdk_gpu_set_texture(GS_OVER_FRAG_SAMPLER_0_1, &images_.at(s.under).texture, &samplers_[0]);
+    if (s.under && !s.image && (other || now_.image || s.under != now_.under)) xsdk_gpu_set_texture(GS_OVER_FRAG_SAMPLER_0_0, &images_.at(s.under).texture, &samplers_[0]);
+    if (s.image && (other || s.image != now_.image || s.wrap_u != now_.wrap_u || s.wrap_v != now_.wrap_v || s.linear != now_.linear))
         xsdk_gpu_set_texture(GS_FRAG_SAMPLER_0_0, &images_.at(s.image).texture, &samplers_[s.wrap_u | s.wrap_v << 1 | s.linear << 2]);
     if (all || depth_index(s) != depth_index(now_)) xsdk_gpu_set_depth_stencil(&depths_[depth_index(s)]);
     if (all || s.src != now_.src || s.dst != now_.dst || s.op != now_.op || s.mask != now_.mask) {
@@ -259,18 +275,18 @@ void Xenos::copy_out(const Surface& from, const Image& to) {
     ready_ = false;
 }
 
-void Xenos::show(const Surface& from) {
-    const u64 t0 = now_us();
-    u32 buffer = 0;
-    const NTSTATUS st = xsdk_present_begin(&buffer, kTimeoutMs);
-    waited_us_ += now_us() - t0;
-    if (!NT_SUCCESS(st)) {
-        ++timeouts_;
-        return;
+void Xenos::show(const Surface& from, u32 y, bool last) {
+    if (!y) {
+        const u64 t0 = now_us();
+        front_ = 0;
+        if (!NT_SUCCESS(xsdk_present_begin(&front_, kTimeoutMs))) front_ = 0, ++timeouts_;
+        waited_us_ += now_us() - t0;
     }
+    if (!front_) return;
     target(from);
-    xsdk_gpu_resolve(buffer, from.w, from.h, 0xFF000000u);
+    xsdk_gpu_resolve(front_ + y * from.w * 4, from.w, from.h, 0xFF000000u);  // whole rows of its tiles before these
     ready_ = false;
+    if (!last) return;
     fence();
     xsdk_present_end();
 }

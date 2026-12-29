@@ -61,14 +61,15 @@ void Model::draw(const State& s, u32 first, u32 count) {
     ++draws;
     triangles += count / 3;
     const Stored* t = s.image ? &images_.at(s.image) : nullptr;
-    for (u32 i = 0; i + 2 < count; i += 3) triangle(s, t, vertices_.data() + (first + i) * kVertexWords);
+    const Stored* under = s.under ? &images_.at(s.under) : nullptr;
+    for (u32 i = 0; i + 2 < count; i += 3) triangle(s, t, under, vertices_.data() + (first + i) * kVertexWords);
 }
 
-void Model::triangle(const State& s, const Stored* t, const u32* words) {
+void Model::triangle(const State& s, const Stored* t, const Stored* under, const u32* words) {
     // Coverage in sixteenths, a sample on a top or left edge inside, as the GPU and the GS both have it.
     const u32* v[3] = {words, words + kVertexWords, words + 2 * kVertexWords};
     double X[3], Y[3];
-    for (int i = 0; i < 3; ++i) X[i] = as_float(v[i][0]), Y[i] = as_float(v[i][1]);
+    for (int i = 0; i < 3; ++i) X[i] = double{as_float(v[i][0])} * s.to.scale, Y[i] = double{as_float(v[i][1])} * s.to.scale;
     double area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
     if (area == 0) return;
     if (area < 0) {
@@ -124,6 +125,7 @@ void Model::triangle(const State& s, const Stored* t, const u32* words) {
                 a = std::min(k.alpha_both * ta * va + k.alpha_texel * ta + k.alpha_vertex * va, 1.9921875f);
             }
             if ((a - k.test_low) * (k.test_high - a) * k.test_sign < 0) continue;
+            if (under && ((under->texels[static_cast<u32>(y) * under->image.pitch + static_cast<u32>(x)] & 255) / 255.0f - 254.5f / 255) * k.under_sign < 0) continue;
             const float f = word(3);
             for (int i = 0; i < 3; ++i) c.c[i] = saturate((k.fog[i] + (c.c[i] - k.fog[i]) * f) * (a * k.premultiply[0] + k.premultiply[1]));
             const float sa = saturate(a * k.out_alpha[0] + k.out_alpha[1]);
@@ -157,11 +159,11 @@ void Model::copy_out(const Surface& from, const Image& to) {
         for (u32 x = 0; x < from.w; ++x) s.texels[y * to.pitch + x] = __builtin_bswap32(pixel(from, x, y));
 }
 
-void Model::show(const Surface& from) {
-    ++pictures;
+void Model::show(const Surface& from, u32 top, bool last) {
+    pictures += last;
     shown.resize(std::size_t{kDisplayW} * kDisplayH);
-    for (u32 y = 0; y < kDisplayH; ++y)
-        for (u32 x = 0; x < kDisplayW; ++x) shown[y * kDisplayW + x] = pixel(from, x, y) | 0xFF000000;
+    for (u32 y = 0; y < from.h && top + y < kDisplayH; ++y)
+        for (u32 x = 0; x < kDisplayW; ++x) shown[(top + y) * kDisplayW + x] = pixel(from, x, y) | 0xFF000000;
 }
 
 } // namespace p3fes360::gpu

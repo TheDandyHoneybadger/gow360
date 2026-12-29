@@ -37,6 +37,8 @@ P3_VEC F4 times(F4 a, F4 b) {
     return a * b;
 #endif
 }
+// The first of the words there, in every lane.
+P3_VEC F4 every(U4 v) { return (F4)__builtin_shufflevector(v, v, 0, 0, 0, 0); }
 struct Matrix {
     F4 c[4];
 };
@@ -88,6 +90,64 @@ bool skin_step(p3fes::EEContext& ctx, std::uint32_t bone, std::uint32_t inverse,
         store(o + k * 16, r.c[k]);
     }
     std::memcpy(ctx.vu0.acc, &acc, 16);
+    return true;
+}
+
+bool matrix_product(p3fes::EEContext& ctx, std::uint32_t dst, std::uint32_t a, std::uint32_t b) {
+    if ((dst | a | b) & 15u) return false;
+    std::uint8_t *const pa = ctx.memory->fast_ptr(a, 16), *const pb = ctx.memory->fast_ptr(b, 16), *const o = ctx.memory->fast_ptr(dst, 16);
+    if (!pa || !pb || !o || ctx.memory->fast_ptr(a + 48, 16) != pa + 48 || ctx.memory->fast_ptr(b + 48, 16) != pb + 48 || ctx.memory->fast_ptr(dst + 48, 16) != o + 48) return false;
+    // The last lane is no number: the flags, or whatever is there. What VU0 held in it stays, and is stored.
+    const U4 xyz = {~0u, ~0u, ~0u, 0};
+    U4 m[8], w[4], acc_w;
+    I4 bad = {};
+    for (int k = 0; k < 4; ++k) {
+        m[k] = load(pa + k * 16), m[k + 4] = load(pb + k * 16);
+        bad |= odd(m[k] & xyz) | odd(m[k + 4] & xyz);
+        std::memcpy(&w[k], ctx.vu0.vf[9 + k], 16);
+    }
+    if (any((U4)bad)) return false;
+    std::memcpy(&acc_w, ctx.vu0.acc, 16);
+    const auto matrix = [&](const U4* c) { return Matrix{{(F4)(c[0] & xyz), (F4)(c[1] & xyz), (F4)(c[2] & xyz), (F4)(c[3] & xyz)}}; };
+    F4 acc = {};
+    const Matrix r = product(matrix(m + 4), matrix(m), acc);
+    for (int k = 0; k < 4; ++k) {
+        const U4 row = ((U4)r.c[k] & xyz) | (w[k] & ~xyz);
+        std::memcpy(ctx.vu0.vf[1 + k], &m[k], 16);
+        std::memcpy(ctx.vu0.vf[5 + k], &m[4 + k], 16);
+        std::memcpy(ctx.vu0.vf[9 + k], &row, 16);
+        store(o + k * 16, (F4)(k ? row : ((U4)r.c[k] & xyz) | (m[0] & m[4] & ~xyz)));
+    }
+    acc_w = ((U4)acc & xyz) | (acc_w & ~xyz);
+    std::memcpy(ctx.vu0.acc, &acc_w, 16);
+    return true;
+}
+
+bool frame_mix(p3fes::EEContext& ctx, std::uint32_t out, std::uint32_t a, std::uint32_t b, std::uint32_t limit) {
+    // Four numbers of the turn at +8, three of the place at +24 and three of the size at +36.
+    constexpr std::uint32_t kAll = 40;
+    if ((out | a | b | limit) & 3u) return false;
+    std::uint8_t *const o = ctx.memory->ram_ptr(out + 8, kAll), *const pa = ctx.memory->ram_ptr(a + 8, kAll), *const pb = ctx.memory->ram_ptr(b + 8, kAll),
+                       *const l = ctx.memory->ram_ptr(limit, 16);
+    if (!o || !pa || !pb || !l) return false;
+    const U4 a0 = load(pa), a1 = load(pa + 16), a2 = load(pa + 24), b0 = load(pb), b1 = load(pb + 16), b2 = load(pb + 24);
+    const F4 t = every((U4)load16(reinterpret_cast<const std::uint8_t*>(&ctx.fpr[12]))), least = every(load(l)), zero = {};
+    if (any((U4)(odd(a0) | odd(a1) | odd(a2) | odd(b0) | odd(b1) | odd(b2) | odd((U4)t) | odd((U4)least)))) return false;
+    const F4 p = times((F4)a0, (F4)b0), half = p + __builtin_shufflevector(p, p, 2, 3, 0, 1), dot = half + __builtin_shufflevector(half, half, 1, 0, 3, 2);
+    const U4 against = (U4)(dot < zero) & 0x80000000u;  // the other way round is the same turn, and nearer
+    if (any((U4)((F4)((U4)dot ^ against) < least))) return false;
+    const U4 near = b0 ^ against;
+    if (any(against)) {
+        const U16 v = (U16)near;
+        store_words(pb, __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ ? __builtin_shufflevector(v, v, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12) : v);
+    }
+    const auto put = [](std::uint8_t* to, F4 x) {
+        const U16 v = (U16)x;
+        store_words(to, __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__ ? __builtin_shufflevector(v, v, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12) : v);
+    };
+    put(o, times(splat(1) - t, (F4)a0) + times(t, (F4)near));
+    put(o + 16, (F4)a1 + times(t, (F4)b1 - (F4)a1));
+    put(o + 24, (F4)a2 + times(t, (F4)b2 - (F4)a2));
     return true;
 }
 

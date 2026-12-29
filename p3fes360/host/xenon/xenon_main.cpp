@@ -61,6 +61,7 @@ struct Settings {
     bool meshes = true;      // meshes=0|1: draw the common meshes without VU1
     bool smoke = false;      // smoke: run without a disc, till the program misses its data
     bool wide = true;        // wide=0|1: 16:9, the cameras seeing more to the sides; 0: the game's own 4:3
+    unsigned scale = 2;      // scale=1|2: pixels each way the GPU draws the game's pictures with for one of the PS2's
     bool mute = false;       // mute
     bool unpaced = false;    // unpaced: as fast as it goes, to measure
     u64 vblanks = 0;         // vblanks=N: leave after N
@@ -86,6 +87,7 @@ Settings read_settings() {
         else if (key == "meshes") s.meshes = on;
         else if (key == "smoke") s.smoke = on;
         else if (key == "wide") s.wide = on;
+        else if (key == "scale") s.scale = std::strtoul(v.c_str(), nullptr, 0) == 1 ? 1 : 2;
         else if (key == "mute") s.mute = on;
         else if (key == "unpaced") s.unpaced = on;
         else if (key == "vblanks") s.vblanks = std::strtoull(v.c_str(), nullptr, 0);
@@ -361,7 +363,7 @@ int main() {
     std::unique_ptr<p3fes360::Meshes> meshes;
     if (s.gpu) {
         if (screen.lend(p3fes360::gpu::kDisplayW, p3fes360::gpu::kDisplayH) && gpu.open()) {
-            renderer = std::make_unique<p3fes360::gpu::Renderer>(m.gs().core(), gpu, [](const std::string& line) { std::printf("[gpu] %s\n", line.c_str()); });
+            renderer = std::make_unique<p3fes360::gpu::Renderer>(m.gs().core(), gpu, [](const std::string& line) { std::printf("[gpu] %s\n", line.c_str()); }, false, 48u << 20, s.scale);
             if (s.meshes) {
                 gs::GsPipeline* pipe = m.gs().pipeline();
                 meshes = std::make_unique<p3fes360::Meshes>([&r = *renderer](const p3fes360::Mesh& mesh) { r.draw(mesh); },

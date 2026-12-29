@@ -30,7 +30,7 @@ def cut(v, lo=0.0, hi=1.0):
     return min(max(v, lo), hi)
 
 
-def pixel(textured, k, color, stq, fog, texel):
+def pixel(textured, k, color, stq, fog, texel, under=1.0, sign=1.0):
     """What a pixel comes to: its colour or None, and where the texture was read."""
     uv, edge, mix, alphas, fogc, test, finish = k
     va, at = color[3] * TEXEL, None
@@ -42,6 +42,8 @@ def pixel(textured, k, color, stq, fog, texel):
         a = min(alphas[0] * ta * va + alphas[1] * ta + alphas[2] * va, TEXEL)
     if (a - test[0]) * (test[1] - a) * test[2] < 0:
         return None, at
+    if (under - 254.5 / 255) * sign < 0:
+        return None, at
     c = [fogc[i] + (c[i] - fogc[i]) * fog for i in range(3)]
     return [cut(v * (a * finish[0] + finish[1])) for v in c] + [cut(a * finish[2] + finish[3])], at
 
@@ -49,8 +51,8 @@ def pixel(textured, k, color, stq, fog, texel):
 def main():
     r = random.Random(1)
     with tempfile.TemporaryDirectory() as work:
-        programs = {name: build(name, work) for name in ("gs.vert", "gs.frag", "gs_plain.frag")}
-    for name in ("gs.frag", "gs_plain.frag"):
+        programs = {name: build(name, work) for name in ("gs.vert", "gs.frag", "gs_plain.frag", "gs_over.vert", "gs_over.frag")}
+    for name in ("gs.frag", "gs_plain.frag", "gs_over.frag"):
         blob, literals = programs[name]
         killed = 0
         for case in range(3000):
@@ -64,10 +66,23 @@ def main():
             color, texel = [r.random() for _ in range(4)], [r.random() for _ in range(4)]
             q = r.uniform(0.1, 5)
             stq, fog, read = [r.uniform(-1, 2) * q, r.uniform(-1, 2) * q, q], r.random(), []
+            textured, under, sign = name == "gs.frag", 1.0, 1.0
+            if name == "gs_over.frag":
+                textured, under, sign = r.random() < 0.7, r.choice((0.0, 0.5, 254 / 255, 1.0)), r.choice((-1.0, 1.0))
+                k[3][3], k[4][3] = sign, float(textured)
+            place, reads = [r.random(), r.random()], []
             constants = dict(enumerate(k))
             constants.update({reg: list(v) for reg, v in literals})
-            got = simulate.run(blob, {0: color, 1: stq + [fog]}, constants, texture_fetch=lambda slot, at: read.append(at) or texel)
-            want, at = pixel(name == "gs.frag", k, color, stq, fog, texel)
+            def fetch(slot, at):
+                if slot == 1:
+                    reads.append(at)
+                    return [0.0, 0.0, 0.0, under]
+                read.append(at)
+                return texel
+            got = simulate.run(blob, {0: color, 1: stq + [fog], 2: place + [0.0, 0.0]}, constants, texture_fetch=fetch)
+            want, at = pixel(textured, k, color, stq, fog, texel, under, sign)
+            if reads and any(abs(a - b) > 1e-6 for a, b in zip(reads[0], place)):
+                sys.exit(f"FAIL: {name} case {case}: what is there read at {reads}, not {place}")
             killed += got.killed
             values = None if got.killed else got.exports[0]
             near_edge = want is None or got.killed
@@ -78,17 +93,20 @@ def main():
             if at and any(abs(a - b) > 1e-4 for a, b in zip(read[0], at)):
                 sys.exit(f"FAIL: {name} case {case}: read at {read}, not {at}")
         print(f"{name}: 3000 pixels as the model has them, {killed} of them dropped by the test")
-    blob, literals = programs["gs.vert"]
-    place, color, stq = [100.5, 200.25, 0.75, 0.5], [0.1, 0.2, 0.3, 0.4], [1.5, 2.5, 3.5, 0.0]
-    constants = {0: [2 / 640, -2 / 448, -1.0, 1.0]}
-    constants.update({reg: list(v) for reg, v in literals})
-    want = {62: [100.5 * 2 / 640 - 1, 1 - 200.25 * 2 / 448, 0.75, 1.0], 0: color, 1: stq[:3] + [0.5]}
-    # xsdk tells the program's fetches apart by their usages, the simulator by their order, which is the compiler's.
-    runs = [simulate.run(blob, {0: [0.0] * 4}, constants, vertex_fetch=lambda n, fetch, index: order[n]).exports
-            for order in itertools.permutations((place, color, stq))]
-    if not any(all(abs(a - b) < 1e-6 for reg in want for a, b in zip(e[reg], want[reg])) for e in runs):
-        sys.exit(f"FAIL: gs.vert: {runs}")
-    print("gs.vert: the place, the colour, the texture's and the fog")
+    for name in ("gs.vert", "gs_over.vert"):
+        blob, literals = programs[name]
+        place, color, stq = [100.5, 200.25, 0.75, 0.5], [0.1, 0.2, 0.3, 0.4], [1.5, 2.5, 3.5, 0.0]
+        constants = {0: [2 / 640, -2 / 448, -1.0, 1.0], 1: [1 / 640, 1 / 448, 0.5 / 640, 0.5 / 448]}
+        constants.update({reg: list(v) for reg, v in literals})
+        want = {62: [100.5 * 2 / 640 - 1, 1 - 200.25 * 2 / 448, 0.75, 1.0], 0: color, 1: stq[:3] + [0.5]}
+        if name == "gs_over.vert":
+            want[2] = [101 / 640, 200.75 / 448]
+        # xsdk tells the program's fetches apart by their usages, the simulator by their order, which is the compiler's.
+        runs = [simulate.run(blob, {0: [0.0] * 4}, constants, vertex_fetch=lambda n, fetch, index: order[n]).exports
+                for order in itertools.permutations((place, color, stq))]
+        if not any(all(abs(a - b) < 1e-6 for reg in want for a, b in zip(e[reg], want[reg])) for e in runs):
+            sys.exit(f"FAIL: {name}: {runs}")
+        print(f"{name}: the place, the colour, the texture's and the fog")
 
 
 main()

@@ -28,7 +28,7 @@ endif()
 set(ADAPTED_HEADERS "${ADAPTED}" CACHE INTERNAL "the headers prepare.py adapted last time")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   prepare.py overlay/p3fes/ee_types.h overlay/p3fes360/words.h overlay/p3fes360/place.h overlay/p3fes360/draws.h overlay/p3fes360/compose.h overlay/p3fes360/spans.inc
-  overlay/p3fes360/unpack.h overlay/p3fes360/skin.h overlay/p3fes360/registers.h overlay/p3fes360/own.h)
+  overlay/p3fes360/unpack.h overlay/p3fes360/skin.h overlay/p3fes360/bust_up.h overlay/p3fes360/registers.h overlay/p3fes360/own.h)
 
 # The adapted headers first, then the decomp's own. The FPU model works on exact bits, so no contraction to fmadd.
 include_directories(BEFORE ${BE})  # before any directory a target adds itself
@@ -155,7 +155,7 @@ target_link_libraries(p3_ipu PUBLIC p3_core Threads::Threads)
 
 # The game's functions. Unused ones are not dropped here: this target is also the measure of the code's size.
 file(GLOB_RECURSE GAME ${D}/game/src/*.cpp)
-foreach(F render/mesh render/core3 fx/fx_layers fx/fx_epl battle/battle_fx battle/battle_camera battle/battle_camera_1 battle/battle_camera_2
+foreach(F render/mesh render/core3 render/rw_leaves render/render_game2_hg model/anim fx/fx_layers fx/fx_epl battle/battle_fx battle/battle_camera battle/battle_camera_1 battle/battle_camera_2
         battle/battle_camera_3 battle/battle_camera_4 battle/battle_camera_5)  # adapted
   list(REMOVE_ITEM GAME ${D}/game/src/${F}.cpp)
   get_filename_component(F ${F} NAME)
@@ -188,7 +188,7 @@ if(XSDK)
   target_include_directories(p3fes PRIVATE host/xenon ../runtime)
   target_link_libraries(p3fes PRIVATE p3_machine p3_gpu)
   xsdk_add_shaders(p3fes ${CMAKE_SOURCE_DIR}/../runtime/x360/xenon/blit.vert ${CMAKE_SOURCE_DIR}/../runtime/x360/xenon/blit.frag
-    host/xenon/shaders/gs.vert host/xenon/shaders/gs.frag host/xenon/shaders/gs_plain.frag)
+    host/xenon/shaders/gs.vert host/xenon/shaders/gs.frag host/xenon/shaders/gs_plain.frag host/xenon/shaders/gs_over.vert host/xenon/shaders/gs_over.frag)
   xsdk_add_xex(p3fes TITLE_ID 0x50334645 NAME "Persona 3 FES")
   list(APPEND PROGRAMS p3fes)
 endif()
@@ -247,6 +247,9 @@ add_test(NAME mods_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/
 add_test(NAME buttons_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/buttons.py)
 p3_lib_test(draws_test p3_gs tests/draws.cpp)
 p3_lib_test(gpu_test p3_gpu tests/gpu.cpp)
+foreach(PART RANGE 3)  # slow under an emulator: in parts, which ctest -j runs side by side
+  add_test(NAME gpu_test_finer_${PART} COMMAND gpu_test 2 ${PART} 4)
+endforeach()
 if(XSDK)  # the shaders, on xsdk's simulator
   add_test(NAME shaders_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/shaders.py ${XSDK_ROOT} ${XSDK_GLSLANG})
 endif()

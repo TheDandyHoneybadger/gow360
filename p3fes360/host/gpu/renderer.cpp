@@ -16,9 +16,8 @@ using detail::DrawState;
 
 namespace {
 
-constexpr u32 kDisplayTile = kTiles - tiles_of(kDisplayW, kDisplayH);  // the rest is the game's
 constexpr float kTexel = 255.0f / 128.0f, kEps = 1.0f / 1024;
-constexpr const char* kOddNames[] = {"blend", "DATE", "PABE", "part of a channel masked", "target read as another format", "below its target", "points or lines", "no room", "local copy or read"};
+constexpr const char* kOddNames[] = {"blend", "PABE", "part of a channel masked", "target read as another format", "below its target", "points or lines", "no room", "local copy or read"};
 
 u32 float_bits(float f) {
     u32 u;
@@ -74,8 +73,9 @@ struct Hash {
 
 } // namespace
 
-Renderer::Renderer(GsCore& core, Device& device, std::function<void(const std::string&)> log, bool beside, u32 texture_bytes)
-    : core_(core), dev_(device), log_(std::move(log)), texture_limit_(texture_bytes) {
+Renderer::Renderer(GsCore& core, Device& device, std::function<void(const std::string&)> log, bool beside, u32 texture_bytes, u32 scale)
+    : core_(core), dev_(device), log_(std::move(log)), texture_limit_(texture_bytes),
+      scale_(scale), band_(scale > 1 ? 128 : kDisplayH), display_tile_(kTiles - tiles_of(kDisplayW, band_)) {
     core_.set_draw_observer(this);
     core_.set_software_raster(beside);
     core_.leave_cluts(true);  // on_clut_load reads them itself, and fewer
@@ -339,40 +339,84 @@ const Renderer::Texture* Renderer::find(const Texels& t) {
 
 // ---- eDRAM ---------------------------------------------------------------------------------------------------------
 
-// A free run of tiles; whoever was drawn on longest ago makes room.
-u32 Renderer::tiles(u32 n) {
+// Writes what is in a target's tiles to its copy, and gives them up.
+void Renderer::evict(Target& t) {
+    if (!t.in) return;
+    flush();  // what waits may draw on it, or read the copy
+    if (t.owned && t.stale) {
+        if (t.copy.id || dev_.new_copy(t.copy, t.at.w, t.at.h)) {
+            dev_.copy_out(t.at, t.copy);
+            t.stale = t.over = false;
+            ++n_.copies;
+        } else {
+            ++n_.lost;
+        }
+    }
+    t.in = false;
+    t.saved = t.owned && !t.stale;
+}
+
+// A free run of tiles, the first or the last; whoever was drawn on longest ago makes room.
+u32 Renderer::tiles(u32 n, bool high) {
+    if (n > display_tile_) return kTiles;
     for (;;) {
-        u32 at = 0;
+        u32 at = high ? display_tile_ - n : 0;
+        const auto past = [&](u32 first, u32 size) {
+            if (at >= first + size || first >= at + n) return false;
+            at = high ? first - n : first + size;  // past the end either way when there is no room
+            return true;
+        };
         for (bool moved = true; moved;) {
             moved = false;
             for (const Target& t : targets_)
-                if (at < t.at.color + t.tiles && t.at.color < at + n) at = t.at.color + t.tiles, moved = true;
+                if (t.in && at <= display_tile_ - n) moved |= past(t.at.color, t.tiles);
             for (const Depth& d : depths_)
-                if (at < d.tile + d.tiles && d.tile < at + n) at = d.tile + d.tiles, moved = true;
+                if (at <= display_tile_ - n) moved |= past(d.tile, d.tiles);
         }
-        if (at + n <= kDisplayTile) return at;
-        auto oldest = targets_.end();
-        for (auto t = targets_.begin(); t != targets_.end(); ++t)
-            if (&*t != plan_.target && (oldest == targets_.end() || t->touched < oldest->touched)) oldest = t;
-        flush();
-        if (oldest != targets_.end()) {
-            if (oldest->owned) ++n_.lost;
-            if (oldest->copy.id) dev_.drop(oldest->copy);
-            targets_.erase(oldest);
+        if (at <= display_tile_ - n) return at;
+        Target* oldest = nullptr;
+        for (Target& t : targets_)
+            if (t.in && &t != hold_ && (!oldest || t.touched < oldest->touched)) oldest = &t;
+        if (oldest) {
+            evict(*oldest);
         } else if (!depths_.empty()) {
-            depths_.erase(depths_.begin());
-        } else if (plan_.target) {
-            plan_ = {};
+            flush();
+            depths_.erase(std::min_element(depths_.begin(), depths_.end(), [](const Depth& a, const Depth& b) { return a.tiles != b.tiles ? a.tiles < b.tiles : a.touched < b.touched; }));  // the frame's last
+            ++n_.lost;
         } else {
             return kTiles;
         }
     }
 }
 
+// Has a target in eDRAM, with what it held when it last was.
+bool Renderer::resident(Target& t) {
+    if (t.in) return true;
+    const u32 at = tiles(t.tiles);
+    if (at >= kTiles) return false;
+    t.at.color = static_cast<u16>(at);
+    t.in = true;
+    if (!t.saved) return true;
+    t.saved = false;
+    State s;
+    s.to = t.at;
+    s.image = t.copy.id;
+    s.w = t.at.w, s.h = t.at.h;
+    s.k.alpha_scale = s.k.alpha_texel = 1;
+    s.k.alpha_vertex = 0;
+    const float w = static_cast<float>(t.w()), h = static_cast<float>(t.h()), whole[] = {0, 0, w, h};
+    // A sample sits on a whole coordinate, a texel's middle half a texel on.
+    const float du = 0.5f / t.at.w, dv = 0.5f / t.at.h, uv[] = {du, dv, 1 + du, 1 + dv};
+    quad(s, whole, uv, 0xFFFFFFFF);
+    ++n_.back;
+    return true;
+}
+
 void Renderer::lose(Target& t) {
     if (t.owned) ++n_.lost;
     if (&t == plan_.target) flush();
     t.owned = false;
+    t.saved = false;
     t.rows = 0;
     t.x0 = t.x1 = 0;
 }
@@ -385,8 +429,8 @@ Renderer::Target* Renderer::target(u32 base, u32 bw, u32 psm, u32 rows) {
             if (!t.owned) {  // what is in local memory now counts
                 t.owned = true;
                 t.x0 = t.y0 = 0;
-                t.x1 = t.at.w;
-                t.y1 = t.at.h;
+                t.x1 = static_cast<s32>(t.w());
+                t.y1 = static_cast<s32>(t.h());
             }
             return &t;
         }
@@ -396,12 +440,13 @@ Renderer::Target* Renderer::target(u32 base, u32 bw, u32 psm, u32 rows) {
     t.psm = psm;
     const u32 w = std::clamp(bw, 1u, 16u) * 64, usual = bw >= 10 ? 448 : half(psm) ? 256 : bw * 64;
     const u32 h = std::max(usual, std::min((rows + 31) & ~31u, w > 640 ? 448u : 512u));
-    t.tiles = tiles_of(w, h);
-    t.at.w = static_cast<u16>(w);
-    t.at.h = static_cast<u16>(h);
-    const u32 at = tiles(t.tiles);
-    if (at >= kTiles) return nullptr;
-    t.at.color = static_cast<u16>(at);
+    // Only the game's whole pictures are drawn finer, where one fits with its depth.
+    u32 scale = w == 640 ? scale_ : 1;
+    if (2 * tiles_of(w * scale, h * scale) > display_tile_) scale = 1;
+    t.tiles = tiles_of(w * scale, h * scale);
+    t.at.w = static_cast<u16>(w * scale);
+    t.at.h = static_cast<u16>(h * scale);
+    t.at.scale = static_cast<u16>(scale);
     t.owned = true;
     t.touched = ++serial_;
     t.x1 = static_cast<s32>(w);
@@ -410,29 +455,34 @@ Renderer::Target* Renderer::target(u32 base, u32 bw, u32 psm, u32 rows) {
     return &targets_.back();
 }
 
-u32 Renderer::depth(u32 base, u32 need) {
+u32 Renderer::depth(u32 base, const Target& t) {
     for (Depth& d : depths_)
-        if (d.base == base) {
-            if (d.tiles >= need) return d.tile;
+        if (d.base == base && d.w == t.at.w) {
+            if (d.tiles >= t.tiles) {
+                d.touched = ++serial_;
+                return d.tile;
+            }
+            flush();
             d = depths_.back();
             depths_.pop_back();
             break;
         }
     Depth d;
     d.base = base;
-    d.tiles = std::max(need, tiles_of(640, 448));
-    d.tile = tiles(d.tiles);
+    d.w = t.at.w;
+    d.tiles = t.tiles;
+    d.tile = tiles(d.tiles, true);  // from the other end, so that the targets have one run of the rest
+    d.touched = ++serial_;
     if (d.tile >= kTiles) return kTiles;
     depths_.push_back(d);
     // The GS's memory starts as zeros, the farthest depth there is.
     State s;
-    const u32 rows = d.tiles / 8 * 16;
-    s.to = {640, static_cast<u16>(rows), static_cast<u16>(kDisplayTile), static_cast<u16>(d.tile)};
+    s.to = {t.at.w, static_cast<u16>(d.tiles / tiles_of(t.at.w, 16) * 16), 0, static_cast<u16>(d.tile)};
     s.depth_test = s.depth_write = true;
     s.mask = 0;
-    s.w = 640;
-    s.h = static_cast<u16>(rows);
-    const float at[] = {0, 0, 640, static_cast<float>(rows)}, uv[4] = {};
+    s.w = s.to.w;
+    s.h = s.to.h;
+    const float at[] = {0, 0, static_cast<float>(s.w), static_cast<float>(s.h)}, uv[4] = {};
     quad(s, at, uv, 0);
     return d.tile;
 }
@@ -457,9 +507,14 @@ void Renderer::quad(const State& s, const float at[4], const float uv[4], u32 co
 // What was uploaded over a target is drawn onto it.
 void Renderer::restore(Target& t) {
     if (t.x1 <= t.x0) return;
-    const s32 x0 = std::clamp<s32>(t.x0, 0, t.at.w), x1 = std::clamp<s32>(t.x1, 0, t.at.w), y0 = std::clamp<s32>(t.y0, 0, t.at.h), y1 = std::clamp<s32>(t.y1, 0, t.at.h);
+    const s32 w = static_cast<s32>(t.w()), h = static_cast<s32>(t.h());
+    const s32 x0 = std::clamp<s32>(t.x0, 0, w), x1 = std::clamp<s32>(t.x1, 0, w), y0 = std::clamp<s32>(t.y0, 0, h), y1 = std::clamp<s32>(t.y1, 0, h);
     t.x0 = t.x1 = 0;
     if (x1 <= x0 || y1 <= y0) return;
+    if (!resident(t)) {
+        odd(kNoRoom, ds_);
+        return;
+    }
     flush();
     Texels e;
     e.psm = t.psm;
@@ -477,12 +532,12 @@ void Renderer::restore(Target& t) {
     State s;
     s.to = t.at;
     s.image = i.id;
-    s.x = static_cast<u16>(x0), s.y = static_cast<u16>(y0), s.w = static_cast<u16>(x1 - x0), s.h = static_cast<u16>(y1 - y0);
+    const s32 scale = t.at.scale;
+    s.x = static_cast<u16>(x0 * scale), s.y = static_cast<u16>(y0 * scale), s.w = static_cast<u16>((x1 - x0) * scale), s.h = static_cast<u16>((y1 - y0) * scale);
     s.k.alpha_scale = kTexel;
     s.k.alpha_texel = 1;
     s.k.alpha_vertex = 0;
-    // A sample sits on a whole coordinate, a texel's middle half a texel on.
-    const float du = 0.5f / static_cast<float>(e.x.n), dv = 0.5f / static_cast<float>(e.y.n);
+    const float du = 0.5f / static_cast<float>(e.x.n * t.at.scale), dv = 0.5f / static_cast<float>(e.y.n * t.at.scale);
     const float at[] = {static_cast<float>(x0), static_cast<float>(y0), static_cast<float>(x1), static_cast<float>(y1)}, uv[] = {du, dv, 1 + du, 1 + dv};
     quad(s, at, uv, 0xFFFFFFFF);
     dev_.drop(i);
@@ -495,11 +550,21 @@ const Image& Renderer::copy_of(Target& t) {
     if (!t.copy.id && !dev_.new_copy(t.copy, t.at.w, t.at.h)) return t.copy;
     if (t.stale || (&t == plan_.target && count_)) {
         flush();
+        if (!t.in) return t.copy;  // never drawn on
         dev_.copy_out(t.at, t.copy);
-        t.stale = false;
+        t.stale = t.over = false;
         ++n_.copies;
     }
     return t.copy;
+}
+
+// The copy a draw asks what alpha there is of. Should many follow one another over a whole picture, the later ones no
+// longer see what the ones before them wrote.
+const Image& Renderer::alpha_of(Target& t) {
+    if (&t == plan_.target) flush();
+    if (t.copy.id && t.w() >= 640 && t.looks >= (t.over ? 8u : 24u)) return t.copy;
+    ++t.looks;
+    return copy_of(t);
 }
 
 Surface Renderer::surface(u32 fbp) {
@@ -507,8 +572,9 @@ Surface Renderer::surface(u32 fbp) {
     Target* best = nullptr;
     for (Target& t : targets_)
         if (t.owned && t.base == fbp && t.drawn && (!best || t.drawn > best->drawn)) best = &t;
-    if (!best) return {};
+    if (!best || !resident(*best)) return {};
     restore(*best);
+    recheck_ = true;  // where what is planned draws may have moved
     return best->at;
 }
 
@@ -540,7 +606,7 @@ bool Renderer::texture(const DrawState& ds, State& s, Constants& k) {
             odd(kNoRoom, ds);
             return false;
         }
-        const u32 off = bp / 32 - from->base, dims[2] = {from->at.w, from->at.h}, start[2] = {off % bw * 64, off / bw * from->page_rows()};
+        const u32 off = bp / 32 - from->base, dims[2] = {from->w(), from->h()}, start[2] = {off % bw * 64, off / bw * from->page_rows()};
         bool wrap[2] = {};
         for (int a = 0; a < 2; ++a) {
             const float d = static_cast<float>(dims[a]);
@@ -552,8 +618,9 @@ bool Renderer::texture(const DrawState& ds, State& s, Constants& k) {
             lo = std::min(lo, hi);
             wrap[a] = modes[a] == 0 && !start[a] && size[a] == dims[a];
             if (wrap[a]) continue;
-            k.uv_low[a] = (static_cast<float>(start[a] + lo) + 0.5f) / d;
-            k.uv_high[a] = (static_cast<float>(start[a] + hi) + 0.5f) / d;
+            const float half = 0.5f / from->at.scale;
+            k.uv_low[a] = (static_cast<float>(start[a] + lo) + half) / d;
+            k.uv_high[a] = (static_cast<float>(start[a] + hi) + 1 - half) / d;
         }
         s.image = i.id;
         s.wrap_u = wrap[0];
@@ -675,29 +742,52 @@ Renderer::Plan Renderer::plan(const DrawState& ds) {
         return p;
     }
     State s;
-    s.to = t->at;
+    // The texture first: what it is read from may need the room, and give it back.
+    if (ds.tme && !texture(ds, s, s.k)) return p;
+    struct Hold {
+        const Target*& held;
+        ~Hold() { held = nullptr; }
+    } hold{hold_};
+    hold_ = t;
+    if (!resident(*t)) {
+        odd(kNoRoom, ds);
+        return p;
+    }
+    u16 z = 0;
     const bool ztest = ds.ztst >= 2;
     if (ztest || zwrite || fails_z) {
-        const u32 at = depth(ds.zbp / 32, t->tiles);
-        if (at >= kTiles || t != target(ds.fbp / 32, std::max(ds.fbw, 1u), ds.fpsm, rows)) {
+        const u32 at = depth(ds.zbp / 32, *t);
+        if (at >= kTiles) {
             odd(kNoRoom, ds);
             return p;
         }
-        s.to.depth = static_cast<u16>(at);
+        z = static_cast<u16>(at);
         s.depth_test = true;
         s.depth_write = zwrite;
         s.compare = ds.ztst == 2 ? Compare::GreaterEqual : ds.ztst == 3 ? Compare::Greater : Compare::Always;
     }
-    if (ds.tme && !texture(ds, s, s.k)) return p;
     restore(*t);
+    s.to = t->at;
+    s.to.depth = z;
+    if (ds.date && (ds.fpsm & 0xF) != 1) {  // drawn by the alpha there: 24-bit pixels have none, and pass
+        const Image& there = alpha_of(*t);
+        if (!there.id) {
+            odd(kNoRoom, ds);
+            return p;
+        }
+        s.under = there.id;
+        s.k.under_sign = ds.datm ? 1 : -1;
+        s.k.textured = ds.tme ? 1 : 0;
+    }
     s.mask = static_cast<u8>(mask);
-    s.x = static_cast<u16>(std::min<s32>(ds.scax0, t->at.w - 1));
-    s.y = static_cast<u16>(std::min<s32>(ds.scay0, t->at.h - 1));
-    s.w = static_cast<u16>(std::min<s32>(ds.scax1 + 1, t->at.w) - s.x);
-    s.h = static_cast<u16>(std::min<s32>(ds.scay1 + 1, t->at.h) - s.y);
+    const s32 w = static_cast<s32>(t->w()), h = static_cast<s32>(t->h()), scale = t->at.scale;
+    const s32 x0 = std::min<s32>(ds.scax0, w - 1), y0 = std::min<s32>(ds.scay0, h - 1);
+    s.x = static_cast<u16>(x0 * scale);
+    s.y = static_cast<u16>(y0 * scale);
+    s.w = static_cast<u16>((std::min<s32>(ds.scax1 + 1, w) - x0) * scale);
+    s.h = static_cast<u16>((std::min<s32>(ds.scay1 + 1, h) - y0) * scale);
     if (ds.abe) blend(ds, s);
     if (ds.abe && ds.pabe) odd(kPabe, ds);
-    if (ds.date) odd(kDate, ds);
     if (ds.fge)
         for (int c = 0; c < 3; ++c) s.k.fog[c] = static_cast<float>(ds.fogcol >> (8 * c) & 255) / 255;
     // The alpha written is also what blends the destination: change it only where it does not.
@@ -741,10 +831,11 @@ void Renderer::flush() {
     first_ += count_;
     room_ -= count_;
     count_ = 0;
+    t.over = plan_.pass[0].under && (t.over || !t.stale);
     t.stale = true;
     t.drawn = ++serial_;
-    t.rows = std::max(t.rows, static_cast<u32>(std::clamp<s32>((bottom_ + 15) >> 4, 1, plan_.pass[0].y + plan_.pass[0].h)));
-    if ((bottom_ + 15) >> 4 > t.at.h && ds_.scay1 >= t.at.h) odd(kClip, ds_);
+    t.rows = std::max(t.rows, static_cast<u32>(std::clamp<s32>((bottom_ + 15) >> 4, 1, clip_[3] >> 4)));
+    if (const s32 h = static_cast<s32>(t.h()); (bottom_ + 15) >> 4 > h && ds_.scay1 >= h) odd(kClip, ds_);
     bottom_ = 0;
 }
 
@@ -761,7 +852,8 @@ void Renderer::settle(const GsRegs& regs) {
                 plan_ = p;
                 if (p.passes) {
                     const State& s = p.pass[0];
-                    clip_[0] = s.x * 16, clip_[1] = s.y * 16, clip_[2] = (s.x + s.w) * 16, clip_[3] = (s.y + s.h) * 16;
+                    const s32 per = 16 / s.to.scale;
+                    clip_[0] = s.x * per, clip_[1] = s.y * per, clip_[2] = (s.x + s.w) * per, clip_[3] = (s.y + s.h) * per;
                 }
             }
             ds_ = ds;
@@ -889,22 +981,18 @@ void Renderer::present(const DisplayRegs& r, bool wide) {
         share = 1;
     }
     State s;
-    s.to = {kDisplayW, kDisplayH, static_cast<u16>(kDisplayTile), 0};
-    s.w = kDisplayW;
-    s.h = kDisplayH;
-    const float whole[] = {0, 0, kDisplayW, kDisplayH}, none[4] = {};
-    quad(s, whole, none, 0xFF000000);
-
     float uv[4] = {}, from_w = 0, from_h = 0;
     Image made;
     Target* shown = nullptr;
+    u32 fine = 1;  // how much finer than the GS's the picture is
     if ((on1 || on2) && w && h && w <= 1024 && h <= 1024) {
         for (Target& t : targets_)
             if (t.owned && t.drawn && t.base == (f & 0x1FF) && (!shown || t.drawn > shown->drawn)) shown = &t;
         if (shown) {
             const Image& i = copy_of(*shown);
             s.image = i.id;
-            from_w = shown->at.w, from_h = shown->at.h;
+            from_w = static_cast<float>(shown->w()), from_h = static_cast<float>(shown->h());
+            fine = shown->at.scale;
             uv[0] = static_cast<float>(f >> 32 & 0x7FF);
             uv[1] = line;
             uv[2] = uv[0] + static_cast<float>(w);
@@ -925,22 +1013,46 @@ void Renderer::present(const DisplayRegs& r, bool wide) {
             }
         }
     }
+    const float across = wide ? kDisplayW : kDisplayH * 4 / 3, left = (kDisplayW - across) / 2;
+    float tex[4] = {};
     if (s.image) {
-        const float across = wide ? kDisplayW : kDisplayH * 4 / 3, left = (kDisplayW - across) / 2;
-        const float at[] = {left, 0, left + across, kDisplayH};
         // Pixel samples sit on whole coordinates, so the picture is half a pixel on.
         const float du = 0.5f * (uv[2] - uv[0]) / across, dv = 0.5f * (uv[3] - uv[1]) / kDisplayH;
         for (int a = 0; a < 2; ++a) {
             const float size = a ? from_h : from_w;
-            s.k.uv_low[a] = (uv[a] + 0.5f) / size;
-            s.k.uv_high[a] = (uv[a + 2] - 0.5f) / size;
+            s.k.uv_low[a] = (uv[a] + 0.5f / static_cast<float>(fine)) / size;
+            s.k.uv_high[a] = (uv[a + 2] - 0.5f / static_cast<float>(fine)) / size;
         }
-        const float tex[] = {(uv[0] + du) / from_w, (uv[1] + dv) / from_h, (uv[2] + du) / from_w, (uv[3] + dv) / from_h};
+        const float of[] = {(uv[0] + du) / from_w, (uv[1] + dv) / from_h, (uv[2] + du) / from_w, (uv[3] + dv) / from_h};
+        std::copy_n(of, 4, tex);
         s.linear = true;
         for (int i = 0; i < 3; ++i) s.k.fog[i] = static_cast<float>(r.bgcolor >> (8 * i) & 255) / 255;
-        quad(s, at, tex, 0xFFFFFFFF, 0, share);
     }
-    dev_.show(s.to);
+    for (u32 y = 0; y < kDisplayH; y += band_) {
+        const float top = -static_cast<float>(y);
+        State back;
+        back.to = {kDisplayW, static_cast<u16>(std::min(band_, kDisplayH - y)), static_cast<u16>(display_tile_), 0};
+        back.w = back.to.w, back.h = back.to.h;
+        const float whole[] = {0, 0, kDisplayW, kDisplayH}, none[4] = {}, at[] = {left, top, left + across, top + kDisplayH};
+        quad(back, whole, none, 0xFF000000);
+        if (s.image) {
+            s.to = back.to, s.w = back.w, s.h = back.h;
+            // A finer picture is the mean of four readings around each place: edges come out smooth, and what the GS
+            // had in single pixels as it would without the finer ones.
+            const u32 takes = fine > 1 ? 4 : 1;
+            for (u32 i = 0; i < takes; ++i) {
+                const float dx = takes > 1 ? (i & 1 ? 0.5f : -0.5f) / static_cast<float>(fine) / from_w : 0;
+                const float dy = takes > 1 ? (i & 2 ? 0.5f : -0.5f) / static_cast<float>(fine) / from_h : 0;
+                const float take[] = {tex[0] + dx, tex[1] + dy, tex[2] + dx, tex[3] + dy};
+                s.dst = i ? Factor::InvConst : Factor::Zero;
+                s.k.premultiply[0] = 0;
+                s.k.premultiply[1] = s.constant = 1 / static_cast<float>(i + 1);
+                quad(s, at, take, 0xFFFFFFFF, 0, share);
+            }
+        }
+        dev_.show(back.to, y, y + band_ >= kDisplayH);
+    }
+    for (Target& t : targets_) t.looks = 0;
     if (made.id) dev_.drop(made);
 
     ++picture_;
@@ -954,9 +1066,9 @@ void Renderer::present(const DisplayRegs& r, bool wide) {
 std::string Renderer::report() {
     const u32 p = std::max(n_.pictures, 1u);
     char line[320];
-    std::snprintf(line, sizeof line, "%u pictures (%u from local memory); in each %u batches, %u triangles, %u textures made (%u texels), %u copies, %u uploads drawn; %u textures in %u KB, %u targets, %u lost",
+    std::snprintf(line, sizeof line, "%u pictures (%u from local memory); in each %u batches, %u triangles, %u textures made (%u texels), %u copies, %u uploads drawn; %u drawn back; %u textures in %u KB, %u targets, %u lost",
                   unsigned(n_.pictures), unsigned(n_.local), unsigned(n_.batches / p), unsigned(n_.triangles / p), unsigned(n_.decoded / p), unsigned(n_.texels / p), unsigned(n_.copies / p),
-                  unsigned(n_.restored / p), unsigned(textures_.size()), unsigned(texture_bytes_ / 1024), unsigned(targets_.size()), unsigned(n_.lost));
+                  unsigned(n_.restored / p), unsigned(n_.back / p), unsigned(textures_.size()), unsigned(texture_bytes_ / 1024), unsigned(targets_.size()), unsigned(n_.lost));
     std::string out = line;
     for (unsigned i = 0; i < kOdds; ++i)
         if (n_.odd[i]) out += std::string("; ") + kOddNames[i] + ": " + std::to_string(n_.odd[i]);

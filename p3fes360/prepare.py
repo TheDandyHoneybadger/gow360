@@ -269,7 +269,7 @@ def main():
 
     guest = "::p3fes::guest_copy("
     for f in ("p3fes/ee_types.h", "p3fes360/words.h", "p3fes360/place.h", "p3fes360/draws.h", "p3fes360/compose.h", "p3fes360/spans.inc",
-              "p3fes360/unpack.h", "p3fes360/skin.h", "p3fes360/registers.h", "p3fes360/own.h"):
+              "p3fes360/unpack.h", "p3fes360/skin.h", "p3fes360/bust_up.h", "p3fes360/registers.h", "p3fes360/own.h"):
         save(f, (HERE / "overlay" / f).read_text(encoding="utf-8"))
 
     # EEMemory::read / write: values in guest order.
@@ -433,6 +433,12 @@ inline Mine t_prof;
             }
         }
 \2""", 1, name)
+    # A VU1 program that signals after all: from there on the game waits at every read of CSR, as without speculate_csr.
+    t = sub(t, r"(?s)(        \+\+st_\.speculated_reads;\n        check_spec\(\);\n)        return;\n    \}\n    flush\(\);",
+            r"\1        if (opt_.speculate_csr) return;\n    }\n    flush();", 1, name)
+    t = sub(t, r"(?s)(    if \(!failed\) return;\n).*?std::abort\(\);\n", r"""\1    opt_.speculate_csr = false;
+    if (on_fail_) on_fail_("a VU1 program signals: the game waits for VU1 at every blank from here on");
+""", 1, name)
     save("gs/gs_pipeline.cpp", words + "#include \"p3fes360/place.h\"\n#include \"p3fes360/draws.h\"\n" + t)
 
     # VU1 data and micro memory are bytes; the VI register snapshots are not.
@@ -754,6 +760,17 @@ struct near {
             lambda m: f"{m[1]}                    if (!::p3fes360::skin_step(ctx, {m[3]}.u(), {'a1' if m[3] == 'a2' else 'a0'}.u(), {m[5]}.u(), "
                       f"{'true' if m[4] == '4' else 'false'})) {{\n{m[2]}                    }}\n", 2, name)
     save("game/mesh.cpp", '#include "p3fes360/skin.h"\n' + t)
+    name = "game/src/render/rw_leaves.cpp"  # and RwMatrixMultiply, likewise
+    t = sub(load(name), r"(?s)(\nvoid sub_4C2F30\(.*?enter\(ctx, 31\);[^\n]*\n)(.*?)(    v0 = dst;\n\}\n)",
+            lambda m: f"{m[1]}    if (!::p3fes360::matrix_product(ctx, dst.u(), a.u(), b.u())) {{\n{m[2]}    }}\n{m[3]}", 1, name)
+    save("game/rw_leaves.cpp", '#include "p3fes360/skin.h"\n' + t)
+    name = "game/src/model/anim.cpp"  # and a model's bones between two keyframes
+    t = sub(load(name), r"(\nvoid sub_35A3F0\((?s:.*?)enter\(ctx, 29\);[^\n]*\n)",
+            r"\1    if (::p3fes360::frame_mix(ctx, a0.u(), a1.u(), a2.u(), gp.u() - 32728u)) {\n        charge(ctx, 77);\n        return;\n    }\n", 1, name)
+    save("game/anim.cpp", '#include "p3fes360/skin.h"\n' + t)
+    name = "game/src/render/render_game2_hg.cpp"  # portraits keep their shape on a wide picture
+    t = sub(load(name), r"(lwc1\((f\d), s0, bust::kScaleX\);)", r"\1 ::p3fes360::bust_up_width(ctx, \2.r);", 3, name)
+    save("game/render_game2_hg.cpp", '#include "p3fes360/bust_up.h"\n' + t)
     save("game/dispatch.cpp", dispatch(load("game/replaced.txt"), load("game/forwarders.txt")))
 
     name = "runtime/audio/wav.cpp"  # PCM goes to the file as bytes
@@ -777,6 +794,27 @@ struct near {
             # Both sides of this comparison touch `pos`; C++ leaves their order open and GCC's is not MSVC's.
             t = re.sub(r"CHECK\((fdec_wait\(\w+\)) == (.*)\);", r"{ const u32 got = \1; CHECK(got == \2); }", t)
             save(f"tests/{d}/{f.name}", tests + t)
+    name = "tests/gs/test_gs_pipeline.cpp"  # and with speculate_csr, on a stream that does signal
+    t = sub((a.out / name).read_text(encoding="utf-8"), r"(\n// mode: -1 synchronous[^\n]*\n)", r"\nbool g_speculate = false;\nint g_told = 0;\n\1", 1, name)
+    t = sub(t, r"(        o\.batch_bytes = 4096;[^\n]*\n        f\.gs->start_pipeline\(o\);\n)",
+            r"        o.speculate_csr = g_speculate;\n\1        f.gs->pipeline()->set_fail_handler([](const char*) { ++g_told; });\n", 1, name)
+    save(name, t + """
+TEST_CASE("pipeline: a signal where none was expected is told of once, and nothing drawn is lost") {
+    const Run want = scenario(-1);
+    for (int n = 0; n < 8; ++n) {
+        g_speculate = true;
+        g_told = 0;
+        const Run got = scenario(2);
+        g_speculate = false;
+        CHECK(g_told == 1);
+        CHECK(got.vram == want.vram);
+        CHECK(got.vu_data == want.vu_data);
+        CHECK(got.vu_regs == want.vu_regs);
+        CHECK(got.traps == want.traps);
+        CHECK(got.intc == want.intc);
+    }
+}
+""")
     name = "tests/vu1/test_vu1_aot.cpp"  # without its tests of the SSE kernels (tests/vu1_kernels.cpp has ours)
     t = (a.out / name).read_text(encoding="utf-8")
     t = sub(t, r"\n\nnamespace \{\n// Biased random lanes.*", "\n", 1, name)

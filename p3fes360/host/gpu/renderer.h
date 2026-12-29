@@ -27,7 +27,8 @@ class Renderer final : public p3fes::gs::IGsDrawObserver {
 public:
     // `beside`: the software GS goes on drawing too, to compare. `texture_bytes`: how much memory textures may take
     // before those not used lately go.
-    Renderer(p3fes::gs::GsCore& core, Device& device, std::function<void(const std::string&)> log, bool beside = false, u32 texture_bytes = 48u << 20);
+    // `scale`: the pixels each way the game's 640-wide pictures get for one of the GS's, 1 or 2.
+    Renderer(p3fes::gs::GsCore& core, Device& device, std::function<void(const std::string&)> log, bool beside = false, u32 texture_bytes = 48u << 20, u32 scale = 1);
     ~Renderer() override;
 
     // A mesh that never was a packet (compat/meshes.h), with the GS as its registers are now.
@@ -53,16 +54,22 @@ private:
         Surface at;
         u32 tiles = 0;
         Image copy;
+        bool in = false, saved = false;    // it has its tiles of eDRAM; if not, `copy` is all there is of it
         bool owned = false, stale = true;  // what is drawn there counts; drawn on since `copy`
+        bool over = false;                 // ... though only by draws that asked what alpha was there
+        u32 looks = 0;                     // copies this picture for such draws
         u32 rows = 0;                      // drawn on so far
         s32 x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // uploaded to local memory since: to be drawn onto it
         u64 drawn = 0, touched = 0;  // when it was last drawn on, and last asked for
+        u32 w() const { return at.w / at.scale; }  // in the GS's pixels
+        u32 h() const { return at.h / at.scale; }
         u32 page_rows() const { return psm == 2 || psm == 10 ? 64 : 32; }
         u32 pages() const { return bw * ((rows + page_rows() - 1) / page_rows()); }
         bool holds(u32 page) const { return owned && page >= base && page < base + pages(); }
     };
     struct Depth {
-        u32 base = 0, tile = 0, tiles = 0;
+        u32 base = 0, w = 0, tile = 0, tiles = 0;  // for targets w pixels wide
+        u64 touched = 0;
     };
     // One direction of a texture: texel i is the buffer's lo + i, or (i & mask) | lo.
     struct Axis {
@@ -103,18 +110,21 @@ private:
         Target* target = nullptr;
         bool operator==(const Plan&) const = default;
     };
-    enum Odd : unsigned { kBlend, kDate, kPabe, kMask, kReadAs, kClip, kPoints, kNoRoom, kLocal, kOdds };
+    enum Odd : unsigned { kBlend, kPabe, kMask, kReadAs, kClip, kPoints, kNoRoom, kLocal, kOdds };
 
     void settle(const p3fes::gs::GsRegs& regs);
     Plan plan(const p3fes::gs::detail::DrawState& ds);
     bool texture(const p3fes::gs::detail::DrawState& ds, State& s, Constants& k);
     void blend(const p3fes::gs::detail::DrawState& ds, State& s);
     Target* target(u32 base, u32 bw, u32 psm, u32 rows);
-    u32 depth(u32 base, u32 tiles);
-    u32 tiles(u32 n);
+    u32 depth(u32 base, const Target& t);
+    bool resident(Target& t);
+    void evict(Target& t);
+    u32 tiles(u32 n, bool high = false);
     void restore(Target& t);
     void lose(Target& t);
     const Image& copy_of(Target& t);
+    const Image& alpha_of(Target& t);
     void quad(const State& s, const float at[4], const float uv[4], u32 colour, float z = 0, float fog = 1);
 
     void settle_clut();
@@ -131,6 +141,8 @@ private:
     Device& dev_;
     std::function<void(const std::string&)> log_;
     const u32 texture_limit_;
+    const u32 scale_, band_, display_tile_;  // the picture for the screen is made `band_` rows at a time, in the tiles from there
+    const Target* hold_ = nullptr;           // keeps its tiles, whoever needs some
 
     p3fes::gs::detail::DrawState ds_;
     u64 generation_ = 0;  // of the GS's registers, as ds_ has them
@@ -163,7 +175,7 @@ private:
     s32 last_csa_ = -1;  // what last_hash_ is of: these sixteen entries, -2 all, -1 nothing
 
     struct Counts {
-        u32 pictures = 0, batches = 0, triangles = 0, decoded = 0, texels = 0, copies = 0, restored = 0, lost = 0, local = 0, odd[kOdds] = {};
+        u32 pictures = 0, batches = 0, triangles = 0, decoded = 0, texels = 0, copies = 0, restored = 0, lost = 0, local = 0, back = 0, odd[kOdds] = {};
     } n_;
     unsigned said_[kOdds] = {};
 };

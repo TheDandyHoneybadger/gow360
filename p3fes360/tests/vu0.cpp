@@ -121,7 +121,63 @@ TEST_CASE("a bone's matrix is the game's but for the last bits") {
             for (int j = 0; j < 4; ++j)
                 REQUIRE(std::fabs(get(kOut + i * 16 + j * 4) - (world ? all : local)[i][j]) <= (world ? big : s1)[i][j] * 1e-6);
     }
+    // RwMatrixMultiply: every bit but the last few of the numbers, onto one of its own matrices too.
+    for (int k = 0; k < 2000; ++k) {
+        for (u32 at : {kBone, kInverse})
+            for (int i = 0; i < 16; ++i) put(at + i * 4, i % 4 == 3 ? static_cast<u32>(g()) : ee::fpu::bits(value()));
+        for (auto& r : c->vu0.vf)
+            for (u32& x : r) x = static_cast<u32>(g());
+        const u32 vf0[4] = {0, 0, 0, 0x3F800000u}, out = k % 3 == 0 ? kOut : k % 3 == 1 ? kBone : kInverse;
+        std::memcpy(c->vu0.vf[0], vf0, 16);
+        for (u32& x : c->vu0.acc) x = static_cast<u32>(g());
+        auto d = std::make_unique<EEContext>(*c);
+        for (int i = 0; i < 8; ++i)
+            for (int j = 0; j < 4; ++j) d->vu0.vf[1 + i][j] = ee::fpu::bits(get((i < 4 ? kBone : kInverse - 64) + i * 16 + j * 4));
+        for (int i = 0; i < 4; ++i) {
+            vu0::mula_bc(d->vu0, 0xE, 5, 1 + i, 0), vu0::madda_bc(d->vu0, 0xE, 6, 1 + i, 1);
+            if (i < 3) vu0::madd_bc(d->vu0, 0xE, 9 + i, 7, 1 + i, 2);
+            else vu0::madda_bc(d->vu0, 0xE, 7, 4, 2), vu0::madd_bc(d->vu0, 0xE, 12, 8, 0, 3);
+        }
+        const u32 flags = d->vu0.vf[1][3] & d->vu0.vf[5][3];
+        REQUIRE(p3fes360::matrix_product(*c, out, kBone, kInverse));
+        const auto near = [](u32 p, u32 q) { return std::fabs(std::bit_cast<float>(p) - std::bit_cast<float>(q)) < 0.3f; };  // of sums past 60000
+        for (int i = 0; i < 12; ++i)
+            for (int j = 0; j < 4; ++j) REQUIRE((j == 3 || i < 8 ? c->vu0.vf[1 + i][j] == d->vu0.vf[1 + i][j] : near(c->vu0.vf[1 + i][j], d->vu0.vf[1 + i][j])));
+        for (int j = 0; j < 4; ++j) REQUIRE((j == 3 ? c->vu0.acc[j] == d->vu0.acc[j] : near(c->vu0.acc[j], d->vu0.acc[j])));
+        for (int i = 0; i < 16; ++i) REQUIRE(ee::fpu::bits(get(out + i * 4)) == (i == 3 ? flags : c->vu0.vf[9 + i / 4][i % 4]));
+    }
+    // Keyframes: against the mix in doubles, the second turned round where the game turns it, and left alone when far apart.
+    unsigned near = 0, turned = 0;
+    for (int k = 0; k < 4000; ++k) {
+        const u32 a = kBone + 4 * (g() % 4), b = kInverse + 4 * (g() % 4), out = kOut + 4 * (g() % 4), limit = kOut + 0x100;
+        float fa[10], fb[10];
+        double dot = 0, size = 0;
+        for (int i = 0; i < 10; ++i) fa[i] = value() / 143, fb[i] = i < 4 ? fa[i] + value() / (k % 2 ? 1430 : 143) : value();
+        if (k % 3 == 0)
+            for (int i = 0; i < 4; ++i) fb[i] = -fb[i];
+        for (int i = 0; i < 4; ++i) dot += double(fa[i]) * fb[i], size += double(fa[i]) * fa[i];
+        for (int i = 0; i < 10; ++i) put(a + 8 + i * 4, ee::fpu::bits(fa[i])), put(b + 8 + i * 4, ee::fpu::bits(fb[i])), put(out + 8 + i * 4, 0x12345678u);
+        put(out + 48, 0xCAFEF00Du), put(out + 4, 0xCAFEF00Du);
+        const float least = static_cast<float>(size * 0.8), t = static_cast<float>(g() % 1001) / 1000;
+        put(limit, ee::fpu::bits(least));
+        c->fpr[12] = ee::fpu::bits(t);
+        if (std::fabs(std::fabs(dot) - least) < 1e-4 * size) continue;
+        const bool mixed = p3fes360::frame_mix(*c, out, a, b, limit);
+        REQUIRE(mixed == (std::fabs(dot) >= least));
+        REQUIRE((ee::fpu::bits(get(out + 4)) == 0xCAFEF00Du && ee::fpu::bits(get(out + 48)) == 0xCAFEF00Du));
+        const bool turn = mixed && dot < 0;
+        near += mixed, turned += turn;
+        for (int i = 0; i < 10; ++i) {
+            const double y = turn && i < 4 ? -double(fb[i]) : fb[i];
+            REQUIRE(get(b + 8 + i * 4) == static_cast<float>(y));
+            REQUIRE(get(a + 8 + i * 4) == fa[i]);
+            if (mixed) REQUIRE(std::fabs(get(out + 8 + i * 4) - (fa[i] + t * (y - fa[i]))) < 1e-4);
+        }
+    }
+    CHECK(near > 500);
+    CHECK(turned > 100);
     put(kBone, 0x7F800001u);  // no ordinary number: left to the game's instructions
     CHECK_FALSE(p3fes360::skin_step(*c, kBone, kInverse, kOut, true));
+    CHECK_FALSE(p3fes360::matrix_product(*c, kOut, kBone, kInverse));
     CHECK_FALSE(p3fes360::skin_step(*c, EEMemory::kMainRamSize - 16, kInverse, kOut, true));
 }

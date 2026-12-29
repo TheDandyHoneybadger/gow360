@@ -6,8 +6,9 @@ Camada big-endian para rodar no Xenon o código do
 **Ainda não é jogável.** O `p3fes.xex` compila (29 MB: jogo, kernel, IOP, GS, VU1, IPU, vídeo, som e controle), e o jogo
 inicia com a cópia do usuário no PC e no Xenia. Com o desenho pela GPU, a abertura e os menus rodaram a 100% da velocidade
 no Xenia; depois os filmes também chegaram a 100%, e o 3D da tela inicial foi a 28 a 30 dos 30 quadros por segundo. Já no
-dormitório ele caiu para 23, com metade do tempo do jogo à espera do VU1. As malhas sem o VU1 (`compat/meshes.cpp`,
-abaixo) vieram para resolver isso e ainda não foram medidas no jogo. Num console ainda não foi testado.
+dormitório ele caiu para 23, com metade do tempo do jogo à espera do VU1. Contra isso vieram as malhas sem o VU1
+(`compat/meshes.cpp`, abaixo) e, depois, o jogo deixou de esperar o VU1 a cada quadro; a segunda parte ainda não foi medida
+no jogo. Num console ainda não foi testado.
 
 Aqui só há código nosso. O decomp não declara licença para o próprio código, então nada dele é copiado: o
 `prepare.py` adapta os arquivos necessários a partir do **seu** checkout, na pasta de build. O jogo também vem da sua
@@ -32,8 +33,15 @@ original, que o port carrega na memória, e os 114 programas do VU1 (a geometria
 ### 16:9
 
 É o mesmo ajuste do patch conhecido do PCSX2: a proporção que o jogo usa nas câmeras passa de 4:3 para 16:9, e a imagem ocupa
-a tela toda. O 3D mostra mais dos lados, sem distorcer; menus, textos e retratos, que são 2D, ficam mais largos. Os filmes
-continuam em 4:3. Com `wide=0` no `p3fes.txt`, tudo volta a 4:3.
+a tela toda. O 3D mostra mais dos lados, sem distorcer, e os retratos das conversas mantêm a proporção original. O retrato da
+tela de Social Link e as faixas com o rosto nas batalhas ainda ficam esticados. Menus e textos, que são 2D, ficam mais largos. Os
+filmes continuam em 4:3. Com `wide=0` no `p3fes.txt`, tudo volta a 4:3.
+
+### Serrilhado
+
+O jogo desenha em 640x448. O port desenha as mesmas telas em 1280x896 e faz a média ao levar para a TV: o 3D ganha detalhe e perde
+o serrilhado, e textos e menus ficam como eram. Quem paga é a GPU, que tinha folga; o processador faz o mesmo trabalho. Com
+`scale=1` no `p3fes.txt`, volta à resolução do PS2.
 
 ### Botões do Xbox 360
 
@@ -121,6 +129,7 @@ Back+Start+LB+RB por 2 segundos sai do jogo. Um `p3fes.txt` opcional, com uma op
 | `raster=0` a `3` | com `gpu=0`, threads que ajudam a desenhar (padrão 3) |
 | `wide=1` ou `0` | 16:9, com as câmeras 3D mais abertas (padrão), ou 4:3 com barras dos lados |
 | `meshes=1` ou `0` | desenha as malhas sem o VU1 (padrão), ou tudo pelo VU1, para comparar |
+| `scale=2` ou `1` | desenha as telas do jogo com o dobro de pontos em cada direção (padrão), ou com os do PS2 |
 | `mute` | sem som |
 | `unpaced` | sem limite de velocidade, para medir |
 | `vblanks=N` | sai depois de N quadros |
@@ -168,9 +177,11 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
   `compat/compose.cpp`: a imagem da tela, linha a linha. Resultado igual ao original, conferido pelo mesmo teste.
 - `host/gpu/renderer.cpp`: o GS pela GPU. Texturas e telas são achadas pela página de memória de vídeo que ocupam; o que o
   jogo desenha fica na eDRAM do Xenos, e o que ele lê de volta como textura é copiado de lá. `model.cpp` é uma GPU em C++
-  para os testes, `host/xenon/xenos.cpp` a de verdade, e `host/xenon/shaders` os shaders. Aproximações: alfa acima de 1 não
-  se guarda, máscaras de escrita só por canal, sem teste do alfa de destino, e o que o jogo lê da memória de vídeo pela CPU
-  não inclui o que a GPU desenhou. O log conta cada caso na linha `[gpu]`.
+  para os testes, `host/xenon/xenos.cpp` a de verdade, e `host/xenon/shaders` os shaders. Uma tela que não cabe mais na eDRAM
+  vai para a memória e volta quando o jogo a usa; por isso a imagem final é montada em faixas de 128 linhas. O teste do alfa de
+  destino (DATE) lê uma cópia da tela: é ele que limita as sombras ao contorno do personagem. Aproximações: alfa acima de 1 não
+  se guarda, máscaras de escrita só por canal, primitivas de um mesmo lote não veem o alfa umas das outras, e o que o jogo lê da
+  memória de vídeo pela CPU não inclui o que a GPU desenhou. O log conta cada caso na linha `[gpu]`.
 - `compat/movies.cpp`: os filmes são decodificados sem emular o IPU, pelo decodificador do próprio decomp, com as contas
   pesadas refeitas em vetores do Xenon. Compensação de movimento, soma e cor dão os mesmos bytes; a IDCT difere em 1 em
   uma amostra a cada 5.500, no teste. As fatias de cada imagem e a conversão de cor são divididas entre as threads que
@@ -198,7 +209,9 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
   textura iguais. Uma sombra que precise de recorte continua no VU1, e a linha `[mesh]` do log conta quantas.
 - `overlay/p3fes360/own.h`: valores por thread. No console, `thread_local` chama o kernel a cada acesso, e cada pedaço de DMA
   fazia vários.
-- `compat/skin.cpp`: as matrizes dos ossos de um modelo, que ocupavam um quinto do tempo do código do jogo numa cena.
+- Fila do VU1: o jogo lê um registrador do GS a cada quadro e, ali, esperava o VU1 terminar tudo, caso um programa dele
+  tivesse avisado algo. Nenhum programa do jogo avisa, então ele segue em frente. Se algum avisar, o log diz (`[gs]`) e a espera volta.
+- `compat/skin.cpp`: as matrizes dos ossos de um modelo e a multiplicação de matrizes do RenderWare e a passagem dos ossos de um quadro-chave da animação ao próximo, que ocupavam boa parte do código do jogo numa cena.
   Arredonda ao mais próximo, então os últimos bits diferem do PS2 (até 2 em 10 milhões, no teste).
 - `overlay/p3fes360/unpack.h`: os dados que o VIF1 desempacota para o VU1, em vetores; o `unpack_test` compara com as regras.
 - No console: jogo na thread de hardware 0, VU1 na 2, imagem na 3, GS na 4 e som na 5. Num filme, as threads 2 a 5 ajudam a decodificar.
@@ -207,7 +220,7 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
 
 | Medida | Resultado |
 |---|---|
-| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 24 de 24 no x86 e no PowerPC Linux (qemu), 26 de 26 com o compilador do console (qemu, kernel substituto) |
+| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 29 de 29 no x86 e no PowerPC Linux (qemu), 31 de 31 com o compilador do console (qemu, kernel substituto) |
 | Cada função do jogo com estado aleatório, x86 contra PowerPC | 929.472 execuções idênticas (64 sementes) |
 | O mesmo, x86 contra o código do console | 14.523 execuções idênticas (1 semente) |
 | Alcance da comparação com 64 sementes | 12.272 de 14.523 entradas foram até o fim ao menos uma vez; as outras param antes nos dois |

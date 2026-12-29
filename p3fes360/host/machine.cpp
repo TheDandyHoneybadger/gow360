@@ -175,7 +175,11 @@ std::string Machine::init(MachineOptions o) {
         gs::GsPipelineOptions po;
         po.threads = opt_.gs_threads;
         po.max_batches = 64;
+        // The game reads CSR at every blank, and would wait there till VU1 has done all it was given, in case a VU1
+        // program signals: none of the game's does. (Should one, the pipeline goes back to waiting: prepare.py.)
+        po.speculate_csr = true;
         gs_->start_pipeline(po);
+        gs_->pipeline()->set_fail_handler([say = log("gs")](const char* what) { say(what); });
     }
     return {};
 }

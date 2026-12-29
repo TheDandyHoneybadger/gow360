@@ -33,11 +33,15 @@ struct Rng {
     u32 pick(std::initializer_list<u32> l) { return *(l.begin() + below(static_cast<u32>(l.size()))); }
 };
 
+u32 g_scale = 1;  // the renderers' made from here on
+u32 g_part = 0, g_parts = 1, g_scene = 0;  // of the scenes, every g_parts-th from g_part: slow ones side by side
+bool mine() { return g_scene++ % g_parts == g_part; }
+
 struct Both {
     std::unique_ptr<GsCore> soft = std::make_unique<GsCore>(), core = std::make_unique<GsCore>();
     std::unique_ptr<Model> gpu = std::make_unique<Model>();
     std::string said;
-    std::unique_ptr<Renderer> r = std::make_unique<Renderer>(*core, *gpu, [this](const std::string& s) { said += s + "\n"; }, false, 4u << 20);
+    std::unique_ptr<Renderer> r = std::make_unique<Renderer>(*core, *gpu, [this](const std::string& s) { said += s + "\n"; }, false, 4u << 20, g_scale);
 
     void reg(u32 n, u64 v) {
         soft->write_reg(n, v);
@@ -95,7 +99,7 @@ Off compare(Both& b, u32 fbp, u32 fbw, u32 psm, u32 w, u32 h, bool alpha) {
         for (u32 x = 0; x < w; ++x) {
             u32 want = b.soft->mem().read(psm, fbp * 32, fbw, x, y);
             if (psm) want = (want & 31) << 3 | (want >> 5 & 31) << 11 | (want >> 10 & 31) << 19 | (want >> 15) << 31;
-            const u32 got = b.gpu->pixel(at, x, y);
+            const u32 got = b.gpu->pixel(at, x * at.scale, y * at.scale);
             u32 most = 0;
             for (u32 c = 0; c < (alpha ? 4u : 3u); ++c) {
                 s32 p = static_cast<s32>(want >> (8 * c) & 255), q = static_cast<s32>(got >> (8 * c) & 255);
@@ -115,7 +119,7 @@ Off compare(Both& b, u32 fbp, u32 fbw, u32 psm, u32 w, u32 h, bool alpha) {
 
 void check(const char* what, const Off& o, double mean, double far) {
     const bool ok = o.mean <= mean && o.far <= far;
-    std::printf("%s %-40s mean %.3f (%.2f allowed), far off %.3f%% (%.2f)\n", ok ? "ok  " : "FAIL", what, o.mean, mean, o.far, far);
+    std::printf("%s %ux %-40s mean %.3f (%.2f allowed), far off %.3f%% (%.2f)\n", ok ? "ok  " : "FAIL", unsigned(g_scale), what, o.mean, mean, o.far, far);
     failures += !ok;
 }
 
@@ -198,9 +202,10 @@ void sprite(Both& b, u32 attributes, float x0, float y0, float x1, float y1, u32
 
 } // namespace
 
-int main() {
+void scenes() {
     // Each blend by itself, over a background of every colour and alpha.
     for (const u32 abcd : {0x44u, 0x48u, 0x42u, 0x58u, 0x54u, 0x52u, 0x64u, 0x68u, 0x6Au, 0x24u, 0x46u, 0x09u, 0x11u, 0x81u}) {
+        if (!mine()) continue;
         Both b;
         start(b);
         b.tex0(11264, 2, 0, 7, 6, 1);
@@ -213,6 +218,7 @@ int main() {
         check(name, compare(b, 0, 10, 0, 640, 448, true), abcd == 0x24 ? 6 : 1.3, abcd == 0x24 ? 30 : 0);  // 24: Cs * (1 + FIX) - Cd * FIX, cut at 1 before the difference
     }
     for (u32 seed = 1; seed <= 3; ++seed) {
+        if (!mine()) continue;
         Both b;
         Rng r{std::mt19937_64(seed)};
         start(b);
@@ -221,7 +227,7 @@ int main() {
         objects(b, r, 40, true, false);
         check("... and blended ones", compare(b, 0, 10, 0, 640, 448, false), 2.2, 1.6);
     }
-    {
+    if (mine()) {
         // An object tested by alpha and blended goes in two passes, not triangle by triangle: more may differ.
         Both b;
         Rng r{std::mt19937_64(11)};
@@ -229,7 +235,7 @@ int main() {
         objects(b, r, 80, false, true);
         check("alpha tests", compare(b, 0, 10, 0, 640, 448, false), 2.0, 1.6);
     }
-    {
+    if (mine()) {
         // Pictures at their own size, nearest texels: each on its own pixel.
         Both b;
         start(b);
@@ -251,7 +257,7 @@ int main() {
         check("an upload over a drawing", compare(b, 140, 10, 0, 640, 448, true), 0.6, 0.0);
         if (before != b.gpu->copies) std::printf("FAIL: copies nobody read\n"), ++failures;
     }
-    {
+    if (mine()) {
         // Render to texture: a small target drawn on, then read back into the frame; the frame read into a half-size
         // 16-bit one, and that one over the frame; masks; then uploads take the small target's place.
         Both b;
@@ -288,7 +294,7 @@ int main() {
         sprite(b, 16, 300, 20, 556, 148, 0, 0x80808080);
         check("a texture where a target was", compare(b, 0, 10, 0, 640, 448, false), 4.5, 1.5);
     }
-    {
+    if (mine()) {
         // The same place in memory with new texels and new palettes between draws, as the game streams them.
         Both b;
         Rng r{std::mt19937_64(31)};
@@ -328,7 +334,7 @@ int main() {
             if (std::abs(static_cast<s32>(want >> 8 * c & 255) - static_cast<s32>(got >> 8 * c & 255)) > 4) std::printf("FAIL: an uploaded picture: %08X for %08X\n", unsigned(got), unsigned(want)), ++failures, c = 3;
         std::printf("     %s\n%s", b.r->report().c_str(), b.said.c_str());
     }
-    {
+    if (mine()) {
         // Meshes that never were packets, against the same triangles through the GS's registers.
         for (const bool fogged : {false, true}) {
             Both b;
@@ -369,6 +375,74 @@ int main() {
             check(fogged ? "meshes in fog" : "meshes", compare(b, 0, 10, 0, 640, 448, false), 1.5, 0.5);
         }
     }
+    if (mine()) {
+        // The game's shadows: a figure black on a small target, whose lower part three gradients then soften, only
+        // where the figure is.
+        Both b;
+        start(b);
+        b.frame(488, 2, 0, 128, 128);
+        b.reg(0x4E, 280 | u64{0xA} << 24 | u64{1} << 32);
+        b.reg(0x47, 1u << 16 | 1u << 17);
+        sprite(b, 0, 0, 0, 128, 128, 0, 0x00000000);
+        sprite(b, 0, 40, 10, 90, 118, 0, 0x80000000);
+        for (const u32 datm : {1u, 0u}) {
+            b.reg(0x47, 1u << 12 | 1u << 1 | datm << 15 | 1u << 14 | 1u << 16 | 1u << 17);
+            b.reg(0x42, 0x44);
+            b.reg(0x00, 4 | 8 | 64);
+            const float y0 = datm ? 48 : 10, y1 = datm ? 128 : 40;
+            b.vertex(0, y0, 0, 0x00FFFFFF, 0, 0, 1, 0, false);
+            b.vertex(128, y0, 0, 0x00FFFFFF, 0, 0, 1, 0, false);
+            b.vertex(0, y1, 0, 0x60FF80FF, 0, 0, 1, 0);
+            b.vertex(128, y1, 0, 0x60FF80FF, 0, 0, 1, 0);
+            check(datm ? "drawn where alpha is set" : "... where it is not", compare(b, 488, 2, 0, 128, 128, true), 0.8, 0.1);
+        }
+        const u32 outside = b.gpu->pixel(b.r->surface(488), 5, 100);
+        if (outside & 0xFFFFFF) std::printf("FAIL: %08X beside the figure\n", unsigned(outside)), ++failures;
+    }
+    if (mine()) {
+        // The same over the frame, with textures and tests, and more of them than get a new look at it.
+        Both b;
+        Rng r{std::mt19937_64(51)};
+        start(b);
+        objects(b, r, 60, false, false);
+        for (u32 i = 0; i < 14; ++i) {
+            some_texture(b, r, false);
+            const u32 test = i % 3 == 2 ? 1 | 5 << 1 | 0x40 << 4 : 0;
+            b.reg(0x47, test | 1u << 14 | (i & 1) << 15 | 1u << 16 | 1u << 17);
+            const float x = static_cast<float>(i % 5 * 128), y = static_cast<float>(i / 5 * 150);
+            sprite(b, (i % 4 ? 16 : 0) | (i % 3 ? 64 : 0), x, y, x + 120, y + 140, 5, 0x80C0A060);
+        }
+        check("by the frame's alpha", compare(b, 0, 10, 0, 640, 448, false), 1.2, 1.2);
+    }
+    if (mine()) {
+        // More pictures than there is room for: each comes back as it was left, and the frame's depth stays.
+        Both b;
+        Rng r{std::mt19937_64(61)};
+        start(b);
+        objects(b, r, 40, false, false);
+        b.reg(0x4E, 280 | u64{0xA} << 24 | u64{1} << 32);
+        for (const u32 at : {140u, 424u}) {
+            const bool small = at != 140;
+            b.frame(at, small ? 8 : 10, small ? 0xA : 0, small ? 512 : 640, small ? 256 : 448);
+            b.tex0(11264, 2, 0, 7, 6, 1);
+            sprite(b, 16, 0, 0, 640, 448, 0, 0x80808080);
+            objects(b, r, 10, true, false, 512, 256, false);
+        }
+        b.reg(0x4E, 280 | u64{0xA} << 24);
+        b.frame(0, 10, 0, 640, 448);
+        objects(b, r, 20, false, false);
+        check("the frame, back again", compare(b, 0, 10, 0, 640, 448, false), 1.2, 0.6);
+        check("... and another", compare(b, 140, 10, 0, 640, 448, false), 2.2, 1.6);
+        check("... and the last", compare(b, 424, 8, 0xA, 512, 256, false), 4.5, 1.6);
+        const std::string said = b.r->report();
+        if (said.find(" 0 lost") == std::string::npos || (said.find(" 0 drawn back") != std::string::npos) != (g_scale == 1)) std::printf("FAIL: %s\n", said.c_str()), ++failures;
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1) g_scale = static_cast<u32>(std::atoi(argv[1]));
+    if (argc > 3) g_part = static_cast<u32>(std::atoi(argv[2])), g_parts = static_cast<u32>(std::atoi(argv[3]));
+    scenes();
     std::printf(failures ? "%d FAILED\n" : "all close\n", failures);
     return failures ? 1 : 0;
 }

@@ -16,9 +16,10 @@ inline constexpr u32 kTiles = 2048;  // of eDRAM, 80 by 16 pixels each
 constexpr u32 tiles_of(u32 w, u32 h) { return (w + 79) / 80 * ((h + 15) / 16); }
 inline constexpr u32 kDisplayW = 1280, kDisplayH = 720;
 
-// Where drawing goes: the tiles its colour and its depth start at.
+// Where drawing goes: the tiles its colour and its depth start at. `scale` of its pixels, each way, are one of what
+// is drawn: a vertex at x lies at x * scale.
 struct Surface {
-    u16 w = 0, h = 0, color = 0, depth = 0;
+    u16 w = 0, h = 0, color = 0, depth = 0, scale = 1;
     bool operator==(const Surface&) const = default;
 };
 
@@ -41,8 +42,10 @@ struct Constants {
     // Colour: the texel times the vertex's (modulate 1) or alone (0), plus `highlight` of the vertex's alpha. A
     // texel's alpha in 128ths is alpha_scale * a + alpha_offset.
     float modulate = 0, highlight = 0, alpha_scale = 0, alpha_offset = 0;
-    float alpha_both = 0, alpha_texel = 0, alpha_vertex = 1, pad0 = 0;  // the pixel's alpha, in 128ths
-    float fog[3] = {}, pad1 = 0;
+    float alpha_both = 0, alpha_texel = 0, alpha_vertex = 1;  // the pixel's alpha, in 128ths
+    float under_sign = 1;  // with State::under: drawn where its alpha is 1 (1) or where it is less (-1)
+    float fog[3] = {};
+    float textured = 0;  // with State::under, whether there is a texture beside it
     float test_low = -1, test_high = 1000, test_sign = 1, pad2 = 0;  // drawn where (a - low) * (high - a) * sign >= 0
     float premultiply[2] = {0, 1};  // the colour times a * [0] + [1]
     float out_alpha[2] = {1, 0};    // the alpha written: a * [0] + [1]
@@ -53,6 +56,7 @@ static_assert(sizeof(Constants) % 16 == 0);
 struct State {
     Surface to;
     u32 image = 0;
+    u32 under = 0;  // a copy of what is drawn on, whose alpha says where to draw; 0: everywhere
     bool wrap_u = false, wrap_v = false, linear = false;
     bool depth_test = false, depth_write = false;
     Compare compare = Compare::Always;
@@ -65,8 +69,8 @@ struct State {
     bool operator==(const State&) const = default;
 };
 
-// A vertex, as words: x, y, z and fog (floats), the colour 0xAABBGGRR, and s, t and q (floats). x and y are pixels of
-// the surface, a pixel's sample at its whole coordinates; z runs from 0 to 1.
+// A vertex, as words: x, y, z and fog (floats), the colour 0xAABBGGRR, and s, t and q (floats). x and y times the
+// surface's scale are its pixels, a pixel's sample at its whole coordinates; z runs from 0 to 1.
 inline constexpr u32 kVertexWords = 8;
 
 class Device {
@@ -87,8 +91,9 @@ public:
     virtual void draw(const State& s, u32 first, u32 count) = 0;
     // The surface's colour into an image of its size from new_copy.
     virtual void copy_out(const Surface& from, const Image& to) = 0;
-    // The surface, kDisplayW by kDisplayH, is the next picture on the screen.
-    virtual void show(const Surface& from) = 0;
+    // The surface, kDisplayW wide, is rows `y` on of the next picture on the screen; `last`: which is whole now. The
+    // rows come in order, 32 or a multiple at a time but for the last.
+    virtual void show(const Surface& from, u32 y, bool last) = 0;
 };
 
 } // namespace p3fes360::gpu
