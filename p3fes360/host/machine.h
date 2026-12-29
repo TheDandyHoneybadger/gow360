@@ -34,6 +34,7 @@ struct MachineOptions {
     std::vector<unsigned> raster_on;  // a thread that helps the GS draw for each: the console's hardware thread it runs on
     std::vector<unsigned> movies_on;  // the same for those that help to decode a movie
     int watch_on = -1;                // where a thread runs that looks at what the game does, for the log; -1: none
+    float aspect = 0;                 // of the picture the game's cameras are to fill; 0: its own 4:3
     audio::AudioSink* audio = nullptr;
     std::function<void(const std::string&)> log;  // may be empty
     // Every vertical blank, on the machine's thread and between two of its instructions.
@@ -52,6 +53,8 @@ public:
     // The functions of the game running most since then, by the address each was called from. Needs watch_on.
     std::string busiest();
     std::string busiest_vu1();
+    // How many pictures of movies were decoded so far.
+    u64 movie_pictures() const { return movies_.stats().shown; }
 
     EEMemory& mem() { return *mem_; }
     EEContext& ctx() { return *ctx_; }

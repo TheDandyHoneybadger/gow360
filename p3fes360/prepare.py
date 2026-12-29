@@ -274,7 +274,7 @@ def main():
 
     # EEMemory::read / write: values in guest order.
     name = "runtime/include/p3fes/ee_memory.h"
-    save("p3fes/ee_memory.h", sub(load(name), r"std::memcpy\(", guest, 4, name))
+    memory = sub(load(name), r"std::memcpy\(", guest, 4, name)  # saved once, below: written twice, it would be new to every build
 
     # The adapter's inline and out-of-line loads and stores.
     name = "recomp/include/p3fes_recomp_rt_inline.h"
@@ -286,8 +286,7 @@ def main():
 
     # An address in main RAM, naturally aligned, is one test.
     name = "runtime/include/p3fes/ee_memory.h"
-    t = (out / "p3fes/ee_memory.h").read_text(encoding="utf-8")
-    save("p3fes/ee_memory.h", sub(t, r"(    u8\* fast_ptr\(u32 vaddr, u32 len\) noexcept \{\n)", r"""\1        if (__builtin_expect(!(vaddr & (~(kMainRamSize - 1u) | (len - 1u))), 1)) {
+    save("p3fes/ee_memory.h", sub(memory, r"(    u8\* fast_ptr\(u32 vaddr, u32 len\) noexcept \{\n)", r"""\1        if (__builtin_expect(!(vaddr & (~(kMainRamSize - 1u) | (len - 1u))), 1)) {
             u8* p = main_ram_.get() + vaddr;
             if (!p) __builtin_unreachable();
             return p;
@@ -465,6 +464,10 @@ inline Mine t_prof;
     t = sub(t, r"std::memcmp\((v\.outside\.data\(\), out, n|m, p\.image, p\.pairs \* 8u)\) == 0", port + r"same_bytes(\1)", 2, name)
     t = sub(t, r"std::memcmp\(m, p\.image, 8\) != 0", f"!{port}same_8(m, p.image)", 1, name)
     save("vu1/vu1_aot.cpp", '#include "bytes.h"\n' + t)
+    # What the hand-written meshes (compat/meshes.cpp) are held against.
+    name = "runtime/native/g3_model.cpp"
+    t = sub(load(name), r"std::memcpy\((w, p, 16|out, data|&v, data|&w, p \+ i|&head, micro|&f, s\.data|&flags, s\.data|s\.data)", guest + r"\1", 8, name)
+    save("tests/meshes/g3_model.cpp", '#include "p3fes360/words.h"\n' + t)
     # The programs compiled ahead of time call compat/vu1/vu1_aot_rt.h, which keeps Q and I in vectors.
     name = "runtime/vu1/aotgen/vu1_aotgen.cpp"
     t = sub(load(name), r'#include "\.\./(vu1_\w+\.h)"', r'#include "\1"', 2, name)

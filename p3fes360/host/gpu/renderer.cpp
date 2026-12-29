@@ -2,6 +2,7 @@
 
 #include "p3fes/gs/gs_output.h"
 #include "p3fes360/compose.h"
+#include "vec.h"
 
 #include <algorithm>
 #include <cmath>
@@ -747,7 +748,8 @@ void Renderer::flush() {
     bottom_ = 0;
 }
 
-void Renderer::on_draw(const GsRegs& regs, const GsVertex* v, u32 count, u64, u64) {
+// The plan for what is drawn with the registers as they are.
+void Renderer::settle(const GsRegs& regs) {
     if (generation_ != core_.state_generation() || recheck_) {
         generation_ = core_.state_generation();
         const DrawState ds = detail::decode_draw_state(regs);
@@ -767,6 +769,66 @@ void Renderer::on_draw(const GsRegs& regs, const GsVertex* v, u32 count, u64, u6
             z_scale_ = z == 0 ? 1 / 4294967295.0f : z == 1 ? 1 / 16777215.0f : 1 / 65535.0f;
         }
     }
+}
+
+void Renderer::draw(const Mesh& m) {
+    using namespace vec;
+    core_.flush_draws();
+    core_.write_reg(reg::PRIM, m.prim);
+    settle(core_.regs());
+    if (!plan_.passes) return;
+    // Each vertex as the GPU takes it, once.
+    if (look_.size() < m.vertices * 2) look_.resize(m.vertices * 2);
+    vec::F4* const look = look_.data();
+    const u32 z = ds_.zpsm & 0xF;
+    const U4 most = {~0u, ~0u, z == 0 ? ~0u : z == 1 ? 0xFFFFFF : 0xFFFF, ~0u};
+    const F4 scale = {0.0625f, 0.0625f, z_scale_, ds_.fge ? 1 / 255.0f : 0};
+    const F4 move = {static_cast<float>(-ds_.ofx) / 16, static_cast<float>(-ds_.ofy) / 16, 0, ds_.fge ? 0.0f : 1.0f};
+    for (u32 i = 0; i < m.vertices; ++i) {
+        const F4* v = reinterpret_cast<const F4*>(&m.v[i]);
+        const U4 at = (U4)v[0], past = (U4)(at > most);
+        look[i * 2] = __builtin_convertvector((at & ~past) | (most & past), F4) * scale + move;
+        look[i * 2 + 1] = v[1];
+    }
+    const F4 low = {static_cast<float>(clip_[0]) / 16, static_cast<float>(clip_[1]) / 16, -1, -1};
+    const F4 high = {static_cast<float>(clip_[2]) / 16, static_cast<float>(clip_[3]) / 16, 1e9f, 1e9f};
+    const std::size_t corners = m.corners.size();
+    for (std::size_t done = 0; done < corners;) {
+        const u32 n = static_cast<u32>(std::min<std::size_t>(corners - done, 768));
+        if (room_ < count_ + n) {
+            flush();
+            memory_ = dev_.vertices(room_);
+            first_ = 0;
+        }
+        std::uint8_t* const start = reinterpret_cast<std::uint8_t*>(const_cast<u32*>(memory_ + (first_ + count_) * kVertexWords));
+        std::uint8_t* to = start;
+        F4 reach = {};
+        for (const u16 *c = &m.corners[done], *end = c + n; c != end; c += 3) {
+            const F4 *p0 = &look[c[0] * 2], *p1 = &look[c[1] * 2], *p2 = &look[c[2] * 2];
+            const F4 hi = most_of(most_of(p0[0], p1[0]), p2[0]), lo = least_of(least_of(p0[0], p1[0]), p2[0]);
+            if (any((U4)(hi < low) | (U4)(lo >= high))) continue;
+            reach = most_of(reach, hi);
+            store16(to, (U16)p0[0]);
+            store16(to + 32, (U16)p1[0]);
+            store16(to + 64, (U16)p2[0]);
+            if (ds_.iip) {
+                store16(to + 16, (U16)p0[1]);
+                store16(to + 48, (U16)p1[1]);
+            } else {  // the last one's colour
+                store16(to + 16, (U16)__builtin_shufflevector(p2[1], p0[1], 0, 5, 6, 7));
+                store16(to + 48, (U16)__builtin_shufflevector(p2[1], p1[1], 0, 5, 6, 7));
+            }
+            store16(to + 80, (U16)p2[1]);
+            to += 96;
+        }
+        bottom_ = std::max(bottom_, static_cast<s32>(reach[1] * 16));
+        count_ += static_cast<u32>(to - start) / (kVertexWords * 4);
+        done += n;
+    }
+}
+
+void Renderer::on_draw(const GsRegs& regs, const GsVertex* v, u32 count, u64, u64) {
+    settle(regs);
     if (!plan_.passes || count < (ds_.prim == 6 ? 2u : 3u)) return;
     s32 x[3], y[3];
     for (u32 i = 0; i < count; ++i) x[i] = static_cast<s32>(v[i].x) - ds_.ofx, y[i] = static_cast<s32>(v[i].y) - ds_.ofy;

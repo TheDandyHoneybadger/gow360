@@ -7,8 +7,10 @@
 // Everything here runs on the thread that runs the GS core.
 #pragma once
 #include "device.h"
+#include "vec.h"
 
 #include "gs_raster.h"
+#include "meshes.h"
 #include "p3fes/gs/gs_core.h"
 #include "p3fes/gs/gs_priv.h"
 
@@ -28,6 +30,8 @@ public:
     Renderer(p3fes::gs::GsCore& core, Device& device, std::function<void(const std::string&)> log, bool beside = false, u32 texture_bytes = 48u << 20);
     ~Renderer() override;
 
+    // A mesh that never was a packet (compat/meshes.h), with the GS as its registers are now.
+    void draw(const Mesh& m);
     void on_draw(const p3fes::gs::GsRegs& regs, const p3fes::gs::GsVertex* v, u32 count, u64, u64) override;
     void on_clut_load(u64 tex0, u64 texclut) override;
     void on_transfer_span(u32 psm, u32 bp, u32 bw, u32 x, u32 y, u32 n) override;
@@ -101,6 +105,7 @@ private:
     };
     enum Odd : unsigned { kBlend, kDate, kPabe, kMask, kReadAs, kClip, kPoints, kNoRoom, kLocal, kOdds };
 
+    void settle(const p3fes::gs::GsRegs& regs);
     Plan plan(const p3fes::gs::detail::DrawState& ds);
     bool texture(const p3fes::gs::detail::DrawState& ds, State& s, Constants& k);
     void blend(const p3fes::gs::detail::DrawState& ds, State& s);
@@ -137,6 +142,8 @@ private:
 
     volatile u32* memory_ = nullptr;
     u32 first_ = 0, count_ = 0, room_ = 0;  // the batch in it, and the vertices that fit from its first on
+
+    std::vector<vec::F4> look_;  // a mesh's vertices for the GPU
 
     std::list<Target> targets_;
     std::vector<Depth> depths_;

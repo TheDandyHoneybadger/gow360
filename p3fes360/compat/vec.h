@@ -124,6 +124,29 @@ P3_VEC I8 narrow(I4 lo, I4 hi) {  // the low halves
     else
         return __builtin_shufflevector((I8)lo, (I8)hi, 0, 2, 4, 6, 8, 10, 12, 14);
 }
+P3_VEC bool any(U4 v) {  // is there a bit set?
+#if defined(__ALTIVEC__)
+    return vec_any_ne((__vector unsigned int)v, (__vector unsigned int)U4{});
+#elif defined(__SSE2__)
+    return _mm_movemask_epi8(_mm_cmpeq_epi8((__m128i)v, _mm_setzero_si128())) != 0xFFFF;
+#else
+    return (v[0] | v[1] | v[2] | v[3]) != 0;
+#endif
+}
+P3_VEC F4 most_of(F4 a, F4 b) {
+#if defined(__ALTIVEC__)
+    return (F4)vec_max((__vector float)a, (__vector float)b);
+#else
+    return a > b ? a : b;
+#endif
+}
+P3_VEC F4 least_of(F4 a, F4 b) {
+#if defined(__ALTIVEC__)
+    return (F4)vec_min((__vector float)a, (__vector float)b);
+#else
+    return a < b ? a : b;
+#endif
+}
 P3_VEC F4 splat(float f) { return F4{f, f, f, f}; }
 
 } // namespace p3fes360::vec

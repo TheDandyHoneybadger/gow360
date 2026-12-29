@@ -90,7 +90,7 @@ add_library(p3_gs STATIC
   ${BE}/gs/gs_mem.cpp ${BE}/gs/gs_core.cpp ${BE}/gs/gs_raster.cpp ${BE}/gs/gs_stream.cpp ${BE}/gs/vif1.cpp
   ${BE}/gs/gs_pipeline.cpp ${G}/gs_raster_ref.cpp ${G}/gs_priv.cpp ${G}/gs_output.cpp ${G}/gif.cpp ${G}/gs_system.cpp
   ${G}/gs_state.cpp ${G}/gs_selftest.cpp ${G}/gs_ops.cpp
-  ${V}/vu1_decode.cpp ${V}/vu1_qtiming.cpp compat/draws.cpp compat/compose.cpp ${BE}/vu1/vu1_interp.cpp ${BE}/vu1/vu1_aot.cpp
+  ${V}/vu1_decode.cpp ${V}/vu1_qtiming.cpp compat/draws.cpp compat/compose.cpp compat/meshes.cpp ${BE}/vu1/vu1_interp.cpp ${BE}/vu1/vu1_aot.cpp
   ${BE}/vu1/vu1_profile.cpp)
 target_include_directories(p3_gs PUBLIC ${G} ${V})
 
@@ -243,6 +243,7 @@ target_compile_definitions(audio_tests PRIVATE P3FES_TEST_TMP_DIR="${CMAKE_BINAR
 p3_lib_test(gs_tests p3_gs ${BE}/tests/gs/gs_test_main.cpp ${BE}/tests/gs/test_gs_mem.cpp ${BE}/tests/gs/test_gif.cpp ${BE}/tests/gs/test_gs_draw.cpp
   ${BE}/tests/gs/test_gs_tex.cpp ${BE}/tests/gs/test_gs_fast.cpp ${BE}/tests/gs/test_vif1.cpp ${BE}/tests/gs/test_gs_priv.cpp
   ${BE}/tests/gs/test_gs_output.cpp ${BE}/tests/gs/test_gs_stream.cpp ${BE}/tests/gs/test_gs_pipeline.cpp)
+add_test(NAME mods_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/mods.py)
 p3_lib_test(draws_test p3_gs tests/draws.cpp)
 p3_lib_test(gpu_test p3_gpu tests/gpu.cpp)
 if(XSDK)  # the shaders, on xsdk's simulator
@@ -250,6 +251,8 @@ if(XSDK)  # the shaders, on xsdk's simulator
 endif()
 p3_lib_test(vu1_tests p3_gs ${BE}/tests/vu1/vu1_test_main.cpp ${BE}/tests/vu1/test_vu1_decode.cpp ${BE}/tests/vu1/test_vu1_census.cpp
   ${BE}/tests/vu1/test_vu1_semantics.cpp ${BE}/tests/vu1/test_vu1_batch.cpp)
+p3_lib_test(meshes_test p3_gs tests/meshes.cpp ${BE}/tests/meshes/g3_model.cpp)
+target_include_directories(meshes_test PRIVATE ${D}/runtime/native)
 p3_lib_test(vu1_kernels_test p3_gs tests/vu1_kernels.cpp)
 # Invented programs through the generator, against the interpreter bit for bit. (The game's cannot be here.)
 set(T1 ${CMAKE_BINARY_DIR}/vu1_test_programs)

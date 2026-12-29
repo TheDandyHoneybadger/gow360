@@ -58,8 +58,9 @@ struct Settings {
     unsigned threads = 2;    // threads=0..2: GsPipelineOptions::threads
     unsigned raster = 3;     // raster=0..3: threads that help the GS draw
     bool gpu = true;         // gpu=0|1: draw by software, exactly and slowly, or on the GPU
+    bool meshes = true;      // meshes=0|1: draw the common meshes without VU1
     bool smoke = false;      // smoke: run without a disc, till the program misses its data
-    bool wide = false;       // wide: stretch the 4:3 picture over the whole screen
+    bool wide = true;        // wide=0|1: 16:9, the cameras seeing more to the sides; 0: the game's own 4:3
     bool mute = false;       // mute
     bool unpaced = false;    // unpaced: as fast as it goes, to measure
     u64 vblanks = 0;         // vblanks=N: leave after N
@@ -82,6 +83,7 @@ Settings read_settings() {
         else if (key == "threads") s.threads = std::min(2u, static_cast<unsigned>(std::atoi(v.c_str())));
         else if (key == "raster") s.raster = std::min(3u, static_cast<unsigned>(std::atoi(v.c_str())));
         else if (key == "gpu") s.gpu = on;
+        else if (key == "meshes") s.meshes = on;
         else if (key == "smoke") s.smoke = on;
         else if (key == "wide") s.wide = on;
         else if (key == "mute") s.mute = on;
@@ -179,8 +181,9 @@ public:
     Pacer(p3fes360::Machine& m, p3fes360::Screen& screen, const Settings& s) : m_(m), screen_(screen), s_(s) {}
 
     // The GPU draws what the GS does from here on, both on the GS's thread. Before the game runs.
-    void draw_on(p3fes360::gpu::Renderer* renderer, p3fes360::Xenos* gpu) {
+    void draw_on(p3fes360::gpu::Renderer* renderer, p3fes360::Xenos* gpu, p3fes360::Meshes* meshes = nullptr) {
         renderer_ = renderer;
+        meshes_ = meshes;
         gpu_ = gpu;
     }
 
@@ -194,7 +197,7 @@ public:
         m_.sif().iop().set_pad_input(0, pad);
         leave_since_ = leave ? (leave_since_ ? leave_since_ : t0) : 0;
         if ((leave_since_ && t0 - leave_since_ > 2'000'000) || (s_.vblanks && time.vblanks >= s_.vblanks)) m_.kernel().request_stop();
-        picture();
+        picture(time.vblanks);
         if (!s_.unpaced) wait(time.cycles);
         waited_ += now_us() - t0;
         report(time.cycles, time.vblanks);
@@ -202,17 +205,20 @@ public:
 
 private:
     // The picture shown, at every flip and at least every other blank, composed after the drawing queued before it.
-    void picture() {
+    void picture(u64 vblanks) {
         gs::GsSystem& gs = m_.gs();
         if (gs.flip_count() == flips_ && ++since_ < 2) return;
         flips_ = gs.flip_count();
         since_ = 0;
         const gs::DisplayRegs regs = gs.priv().display();
-        auto compose = [this, &gs, regs] {
+        // The movies are 4:3 and stay so.
+        if (const u64 now = m_.movie_pictures(); now != movie_) movie_ = now, movie_at_ = vblanks;
+        const bool wide = s_.wide && (!movie_ || vblanks - movie_at_ > 20);
+        auto compose = [this, &gs, regs, wide] {
             {
                 const prof::Scope zone(prof::Zone::GsCrtc);
                 if (renderer_) {
-                    renderer_->present(regs, s_.wide);
+                    renderer_->present(regs, wide);
                     presented_.fetch_add(1, std::memory_order_relaxed);
                 } else {
                 if (!p3fes360::compose_quick(gs.core().mem(), regs, picture_)) picture_ = gs::compose(gs.core().mem(), regs);
@@ -268,6 +274,7 @@ private:
         std::printf("[time] %s\n", m_.where_time_went().c_str());
         if (const std::string top = m_.busiest(); !top.empty()) std::printf("[ee] called from: %s\n", top.c_str());
         if (const std::string top = m_.busiest_vu1(); !top.empty()) std::printf("[vu1] programs: %s\n", top.c_str());
+        if (meshes_) std::printf("[mesh] %s\n", meshes_->report().c_str());
         if (renderer_) {
             auto tell = [this] { std::printf("[gpu] %s; %s\n", renderer_->report().c_str(), gpu_->report().c_str()); };
             if (gs::GsPipeline* pipe = m_.gs().pipeline()) pipe->call_on_gs(tell);
@@ -285,12 +292,14 @@ private:
     const Settings& s_;
     u64 flips_ = ~0ull, leave_since_ = 0, wall0_ = 0, cycles0_ = 0, waited_ = 0, said_ = 0, said_cycles_ = 0;
     unsigned since_ = 0;
+    u64 movie_ = 0, movie_at_ = 0;  // the pictures of movies there were, and when the last came
     u64 drawing_ = 0;
     std::mutex m_done_;
     std::condition_variable composed_;
     gs::Frame picture_;  // the GS's thread's
     p3fes360::gpu::Renderer* renderer_ = nullptr;
     p3fes360::Xenos* gpu_ = nullptr;
+    p3fes360::Meshes* meshes_ = nullptr;
     std::atomic<unsigned> presented_{0};
     unsigned asked_ = 0, done_ = 0;  // pictures
     bool anchored_ = false;
@@ -333,6 +342,7 @@ int main() {
     o.memcard = s.card;
     o.smoke = s.smoke;
     o.gs_threads = s.threads;
+    if (s.wide) o.aspect = 16.0f / 9.0f;
     // Beside the GS's own thread (4): the sound's and the screen's, which mostly wait, then the one next to the game's.
     static constexpr unsigned kHelpers[] = {5, 3, 1};
     if (!s.gpu) o.raster_on.assign(kHelpers, kHelpers + s.raster);
@@ -348,10 +358,17 @@ int main() {
     screen.say("");
     p3fes360::Xenos gpu;
     std::unique_ptr<p3fes360::gpu::Renderer> renderer;
+    std::unique_ptr<p3fes360::Meshes> meshes;
     if (s.gpu) {
         if (screen.lend(p3fes360::gpu::kDisplayW, p3fes360::gpu::kDisplayH) && gpu.open()) {
             renderer = std::make_unique<p3fes360::gpu::Renderer>(m.gs().core(), gpu, [](const std::string& line) { std::printf("[gpu] %s\n", line.c_str()); });
-            pacer.draw_on(renderer.get(), &gpu);
+            if (s.meshes) {
+                gs::GsPipeline* pipe = m.gs().pipeline();
+                meshes = std::make_unique<p3fes360::Meshes>([&r = *renderer](const p3fes360::Mesh& mesh) { r.draw(mesh); },
+                                                            [pipe](std::function<void()> f) { pipe ? pipe->emit_gs(std::move(f)) : f(); });
+                m.gs().vif1().set_run_hook(meshes.get());
+            }
+            pacer.draw_on(renderer.get(), &gpu, meshes.get());
         } else {
             std::printf("[main] drawing by software: the GPU cannot be used\n");
             screen.take_back();
@@ -361,6 +378,7 @@ int main() {
     const hle::RunResult r = m.run();
     if (renderer) {  // the GS's thread is gone
         pacer.draw_on(nullptr, nullptr);
+        m.gs().vif1().set_run_hook(nullptr);
         renderer.reset();
         gpu.close();
         screen.take_back();

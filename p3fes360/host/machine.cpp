@@ -81,6 +81,13 @@ std::string Machine::load_program() {
         std::memset(dst, 0, in_ram);
         std::memcpy(dst, p + at, in_file);
     }
+    // The game keeps its picture's shape in one number, which it makes every camera's view from (sub_1A4580 and
+    // kwlnSetupMainCameraViewport in the decomp): a wider one sees more to the sides, and what is outside it is left out.
+    constexpr u32 kAspect = 0x7CAD1C;
+    if (const float was = mem_->read<float>(kAspect); opt_.aspect > 0) {
+        if (was > 1.3f && was < 1.37f) mem_->write(kAspect, opt_.aspect);
+        else log("main")("the picture stays 4:3: the program does not have its shape where it is looked for");
+    }
     return {};
 }
 

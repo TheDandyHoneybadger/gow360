@@ -5,9 +5,9 @@ Camada big-endian para rodar no Xenon o código do
 
 **Ainda não é jogável.** O `p3fes.xex` compila (29 MB: jogo, kernel, IOP, GS, VU1, IPU, vídeo, som e controle), e o jogo
 inicia com a cópia do usuário no PC e no Xenia. Com o desenho pela GPU, a abertura e os menus rodaram a 100% da velocidade
-no Xenia; depois os filmes também chegaram a 100%, e o 3D da tela inicial foi a 28 a 30 dos 30 quadros por segundo. O que
-veio depois disso (laços inteiros do VU1 numa função só e os itens ligados a ele, abaixo) ainda não foi medido no jogo. Num
-console ainda não foi testado.
+no Xenia; depois os filmes também chegaram a 100%, e o 3D da tela inicial foi a 28 a 30 dos 30 quadros por segundo. Já no
+dormitório ele caiu para 23, com metade do tempo do jogo à espera do VU1. As malhas sem o VU1 (`compat/meshes.cpp`,
+abaixo) vieram para resolver isso e ainda não foram medidas no jogo. Num console ainda não foi testado.
 
 Aqui só há código nosso. O decomp não declara licença para o próprio código, então nada dele é copiado: o
 `prepare.py` adapta os arquivos necessários a partir do **seu** checkout, na pasta de build. O jogo também vem da sua
@@ -28,6 +28,24 @@ Com `PC_TEST=1` antes de `tools/build_all.sh`, ele também roda o jogo sozinho n
 
 O código principal do jogo não sai da ISO: o decomp já o traz convertido para C++. Da ISO vêm os dados, o programa
 original, que o port carrega na memória, e os 114 programas do VU1 (a geometria em 3D), que o build converte e compila.
+
+### 16:9
+
+É o mesmo ajuste do patch conhecido do PCSX2: a proporção que o jogo usa nas câmeras passa de 4:3 para 16:9, e a imagem ocupa
+a tela toda. O 3D mostra mais dos lados, sem distorcer; menus, textos e retratos, que são 2D, ficam mais largos. Os filmes
+continuam em 4:3. Com `wide=0` no `p3fes.txt`, tudo volta a 4:3.
+
+### Botões do Xbox 360
+
+O controle já responde como esperado (A é ×, B é ○, X é □, Y é △), mas os **desenhos** dos botões na tela são imagens do
+próprio jogo, e o port não as troca sozinho. O que o `.bat` faz é aplicar um mod que as troque:
+
+1. Ao lado do `p3fes360.bat`, crie a pasta `mods` e ponha nela a pasta do mod, já descompactada.
+2. Rode o `.bat` de novo. O passo 2 diz quantos arquivos entraram; copie os `p3fes.iso.*` outra vez.
+
+O mod precisa trazer arquivos do jogo, numa pasta `DATA`, `BTL` ou `BGM` como no disco (`DATA/CAMP/X.SPR`), ou de dentro de um
+pacote (`DATA/CAMP/Y.PAK/z.tmx`). Um arquivo maior que o original não entra. Pacotes de texturas do PCSX2 (`.png` ou `.dds` com
+nomes de letras e números) não servem. Tirando o mod da pasta e rodando de novo, os originais voltam. A sua ISO nunca é alterada.
 
 ## Compilar e testar à mão (Linux ou WSL)
 
@@ -81,7 +99,8 @@ Back+Start+LB+RB por 2 segundos sai do jogo. Um `p3fes.txt` opcional, com uma op
 | `gpu=0` ou `1` | desenha por software (exato e lento) ou pela GPU (padrão 1) |
 | `threads=0`, `1` ou `2` | threads que executam o VU1 e o GS (padrão 2) |
 | `raster=0` a `3` | com `gpu=0`, threads que ajudam a desenhar (padrão 3) |
-| `wide` | estica a imagem 4:3 na tela toda |
+| `wide=1` ou `0` | 16:9, com as câmeras 3D mais abertas (padrão), ou 4:3 com barras dos lados |
+| `meshes=1` ou `0` | desenha as malhas sem o VU1 (padrão), ou tudo pelo VU1, para comparar |
 | `mute` | sem som |
 | `unpaced` | sem limite de velocidade, para medir |
 | `vblanks=N` | sai depois de N quadros |
@@ -152,6 +171,11 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
   A ideia de manter os registradores em variáveis locais, e não na memória, é a mesma do mhtri360. O `vu1_bench` roda um programa
   típico escrito à mão (vértices com quatro ossos, três luzes, projeção e recorte): eram 11,9 instruções do Xenon por par do VU1,
   agora são 6,4. O `vu1_looks_test` procura resultados fora da faixa que passariam sem ser vistos.
+- `compat/meshes.cpp`: os dois programas do VU1 que desenham quase todo o 3D (as malhas do RenderWare, com e sem ossos) e o
+  das sombras, refeitos em C++, quatro vértices por vez. O resultado vai direto para a memória da GPU, sem passar pelo VU1,
+  pelo GIF e pela fila do GS. No JIT do Xenia, num PC de teste, um lote de 60 vértices leva de 4 a 7 microssegundos, ou 12
+  quando é recortado pela borda da tela. O `meshes_test` compara com um modelo do decomp: posição, cor, profundidade e
+  textura iguais. Uma sombra que precise de recorte continua no VU1, e a linha `[mesh]` do log conta quantas.
 - `overlay/p3fes360/own.h`: valores por thread. No console, `thread_local` chama o kernel a cada acesso, e cada pedaço de DMA
   fazia vários.
 - `compat/skin.cpp`: as matrizes dos ossos de um modelo, que ocupavam um quinto do tempo do código do jogo numa cena.
@@ -163,7 +187,7 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
 
 | Medida | Resultado |
 |---|---|
-| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 22 de 22 executáveis no x86 e no PowerPC Linux (qemu), 24 de 24 com o compilador do console (qemu, kernel substituto) |
+| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 24 de 24 no x86 e no PowerPC Linux (qemu), 26 de 26 com o compilador do console (qemu, kernel substituto) |
 | Cada função do jogo com estado aleatório, x86 contra PowerPC | 929.472 execuções idênticas (64 sementes) |
 | O mesmo, x86 contra o código do console | 14.523 execuções idênticas (1 semente) |
 | Alcance da comparação com 64 sementes | 12.272 de 14.523 entradas foram até o fim ao menos uma vez; as outras param antes nos dois |
@@ -172,7 +196,7 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
 | `p3boot --smoke` | os três param no mesmo ciclo, com a mesma RAM e memória de vídeo; no x86 e no console, com 0 e com 2 threads |
 
 Os testes que montam dados com `memcpy` rodam em cópias adaptadas, porque supõem um PC little-endian. Casos que precisam
-dos arquivos do jogo se pulam sozinhos. Ficam de fora: as camadas `--native` do decomp, os mods e os estados salvos.
+dos arquivos do jogo se pulam sozinhos. Ficam de fora: as camadas `--native` do decomp, a troca de arquivos dele e os estados salvos.
 
 Não testado: vídeo, som, controle, disco e threads num console de verdade; o jogo em si; a velocidade.
 

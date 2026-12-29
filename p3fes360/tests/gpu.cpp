@@ -328,6 +328,47 @@ int main() {
             if (std::abs(static_cast<s32>(want >> 8 * c & 255) - static_cast<s32>(got >> 8 * c & 255)) > 4) std::printf("FAIL: an uploaded picture: %08X for %08X\n", unsigned(got), unsigned(want)), ++failures, c = 3;
         std::printf("     %s\n%s", b.r->report().c_str(), b.said.c_str());
     }
+    {
+        // Meshes that never were packets, against the same triangles through the GS's registers.
+        for (const bool fogged : {false, true}) {
+            Both b;
+            Rng r{std::mt19937_64(41 + fogged)};
+            start(b);
+            some_texture(b, r, true);
+            b.reg(0x3D, 0x405060);
+            for (u32 k = 0; k < 40; ++k) {
+                p3fes360::Mesh m;
+                m.prim = 3 | (r.chance(80) ? 8u : 0u) | 16 | (fogged ? 32u : 0u);
+                m.fogged = fogged;
+                m.vertices = 3 + r.below(200);
+                const float cx = 640 * r.unit(), cy = 448 * r.unit(), size = 20 + 200 * r.unit();
+                for (u32 i = 0; i < m.vertices; ++i) {
+                    p3fes360::MeshVertex& v = m.v[i];
+                    v.place[0] = 1600 * 16 + static_cast<s32>((cx + size * (r.unit() - 0.5f)) * 16);
+                    v.place[1] = 1600 * 16 + static_cast<s32>((cy + size * (r.unit() - 0.5f)) * 16);
+                    v.place[2] = static_cast<s32>(r.below(fogged ? 0xFFFFFF : 0x7FFFFFFF));
+                    v.place[3] = static_cast<s32>(r.below(256));
+                    v.color = static_cast<u32>(r.g()) | 0x80000000u;
+                    v.q = 0.5f + r.unit();
+                    v.s = r.unit() * v.q, v.t = r.unit() * v.q;
+                }
+                for (u32 i = 0; i < m.vertices; ++i)
+                    for (int l = 0; l < 3; ++l) m.corners.push_back(static_cast<u16>(r.below(m.vertices)));
+                m.corners.resize(std::min<std::size_t>(m.corners.size(), 60) / 3 * 3);
+                b.r->draw(m);
+                b.soft->write_reg(0, m.prim);
+                for (const u16 c : m.corners) {
+                    const p3fes360::MeshVertex& v = m.v[c];
+                    b.soft->write_reg(0x01, v.color | u64{bits_of(v.q)} << 32);
+                    b.soft->write_reg(0x02, bits_of(v.s) | u64{bits_of(v.t)} << 32);
+                    const u32 z = static_cast<u32>(v.place[2]);
+                    if (fogged) b.soft->write_reg(0x04, static_cast<u32>(v.place[0]) | u64{static_cast<u32>(v.place[1])} << 16 | u64{z} << 32 | u64{static_cast<u32>(v.place[3])} << 56);
+                    else b.soft->write_reg(0x05, static_cast<u32>(v.place[0]) | u64{static_cast<u32>(v.place[1])} << 16 | u64{z} << 32);
+                }
+            }
+            check(fogged ? "meshes in fog" : "meshes", compare(b, 0, 10, 0, 640, 448, false), 1.5, 0.5);
+        }
+    }
     std::printf(failures ? "%d FAILED\n" : "all close\n", failures);
     return failures ? 1 : 0;
 }
