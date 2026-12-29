@@ -13,13 +13,28 @@ namespace p3fes360 {
 using namespace vec;
 using p3fes::vu1::VU1State;
 
-// A batch between its steps: a value of four vertices to a vector.
+// Four vertices of a batch as they came, a value of all four to a vector.
+struct Four {
+    F4 x, y, z, nx, ny, nz, r, g, b, a, u, v;
+};
+
+// Quadwords of VU1's memory every batch of an object shares.
+constexpr u32 kBones = 0x2B8, kLightRows = 0x3D0, kLights = 0x3D4, kRows = 0x3F0, kFog = 0x3F6, kScale = 0x3F7, kMiddle = 0x3F8, kShift = 0x3F9, kTag = 0x3FA,
+              kMaterial = 0x3FB, kStrength = 0x3FC, kGuard = 0x3FD, kFlags = 0x3FF, kQuads = 1024;
+enum : u32 { kFlagFog = 1, kFlagCull = 2, kFlagList = 4, kFlagClip = 8 };
+
+// A batch read out of VU1's memory: all the rest of the work takes, wherever it is done.
+struct MeshJob {
+    alignas(16) u8 shared[(kQuads - kLightRows) * 16];  // from the light's rows on
+    F4 rows[4], off;
+    MeshProgram program = MeshProgram::None;
+    u32 n = 0;
+    std::vector<Four> fours;
+};
+
+// What the rest of the work leaves between its steps.
 struct MeshWork {
     static constexpr u32 kGroups = Mesh::kMost / 4;
-    F4 x[kGroups], y[kGroups], z[kGroups];
-    F4 nx[kGroups], ny[kGroups], nz[kGroups];
-    F4 r[kGroups], g[kGroups], b[kGroups], a[kGroups];
-    F4 u[kGroups], v[kGroups];
     F4 cx[kGroups], cy[kGroups], cw[kGroups];  // before the division
     U4 out[kGroups];                           // past which planes of the guard band, a bit for each
     U4 culled[kGroups];                        // the triangle this vertex ends
@@ -28,15 +43,7 @@ struct MeshWork {
 
 namespace {
 
-using Lanes = MeshWork;
-
 constexpr bool kBig = __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__;
-constexpr u32 kQuads = 1024;
-
-// Quadwords of VU1's memory every batch of an object shares.
-constexpr u32 kBones = 0x2B8, kLightRows = 0x3D0, kLights = 0x3D4, kRows = 0x3F0, kFog = 0x3F6, kScale = 0x3F7, kMiddle = 0x3F8, kShift = 0x3F9, kTag = 0x3FA,
-              kMaterial = 0x3FB, kStrength = 0x3FC, kGuard = 0x3FD, kFlags = 0x3FF;
-enum : u32 { kFlagFog = 1, kFlagCull = 2, kFlagList = 4, kFlagClip = 8 };
 
 // ---- vectors ----
 P3_VEC U4 splat(u32 x) { return U4{x, x, x, x}; }
@@ -120,12 +127,15 @@ P3_VEC F4 before2(F4 last, F4 now) { return __builtin_shufflevector(last, now, 2
 
 // ---- memory ----
 const u8* at(const VU1State& s, u32 quad) { return s.data + quad * 16u; }
-u32 word(const VU1State& s, u32 quad, u32 lane) {
+const u8* at(const MeshJob& j, u32 quad) { return j.shared + (quad - kLightRows) * 16u; }
+template <class From>
+u32 word(const From& s, u32 quad, u32 lane) {
     u32 v;
     std::memcpy(&v, at(s, quad) + lane * 4u, 4);
     return kBig ? __builtin_bswap32(v) : v;
 }
-float number(const VU1State& s, u32 quad, u32 lane) {
+template <class From>
+float number(const From& s, u32 quad, u32 lane) {
     u32 v = word(s, quad, lane);
     if (!(v & 0x7F800000u)) v &= 0x80000000u;
     float f;
@@ -175,13 +185,14 @@ P3_VEC void skin(Bones& bones, const u8* weights, F4& p, F4& n) {
 }
 
 template <bool Skinned, bool Morphed>
-bool fetch(const VU1State& s, u32 top, u32 n, float morph, Lanes& l) {
+bool fetch(const VU1State& s, u32 top, u32 n, float morph, Four* to) {
     constexpr u32 kStride = (Skinned ? 5u : 4u) * 16u;
     const u8* from = at(s, top);
     const u8 *to_p = from + n * kStride, *to_n = to_p + n * 16u;  // the shape morphed to
     const F4 keep = vec::splat(1.0f - morph), take = vec::splat(morph);
     Bones bones{s};
     for (u32 g = 0; g < (n + 3) / 4; ++g) {
+        Four& l = to[g];
         F4 p[4], m[4];
         for (u32 i = 0; i < 4; ++i) {  // past the last vertex: whatever is there, for nobody
             const u8* q = from + std::min(g * 4 + i, n - 1) * kStride;
@@ -195,18 +206,18 @@ bool fetch(const VU1State& s, u32 top, u32 n, float morph, Lanes& l) {
             if constexpr (Skinned) skin(bones, q + 64, p[i], m[i]);
         }
         turn(p[0], p[1], p[2], p[3]);
-        l.x[g] = p[0], l.y[g] = p[1], l.z[g] = p[2];
+        l.x = p[0], l.y = p[1], l.z = p[2];
         turn(m[0], m[1], m[2], m[3]);
-        l.nx[g] = m[0], l.ny[g] = m[1], l.nz[g] = m[2];
+        l.nx = m[0], l.ny = m[1], l.nz = m[2];
         const u8* q[4];
         for (u32 i = 0; i < 4; ++i) q[i] = from + std::min(g * 4 + i, n - 1) * kStride;
         F4 u0 = lf(q[0] + 16), u1 = lf(q[1] + 16), u2 = lf(q[2] + 16), u3 = lf(q[3] + 16);
         const F4 a = __builtin_shufflevector(u0, u1, 0, 4, 1, 5), b = __builtin_shufflevector(u2, u3, 0, 4, 1, 5);
-        l.u[g] = __builtin_shufflevector(a, b, 0, 1, 4, 5);
-        l.v[g] = __builtin_shufflevector(a, b, 2, 3, 6, 7);
+        l.u = __builtin_shufflevector(a, b, 0, 1, 4, 5);
+        l.v = __builtin_shufflevector(a, b, 2, 3, 6, 7);
         F4 c0 = lf(q[0] + 32), c1 = lf(q[1] + 32), c2 = lf(q[2] + 32), c3 = lf(q[3] + 32);
         turn(c0, c1, c2, c3);  // integers
-        l.r[g] = value<0>((I4)c0), l.g[g] = value<0>((I4)c1), l.b[g] = value<0>((I4)c2), l.a[g] = value<0>((I4)c3);
+        l.r = value<0>((I4)c0), l.g = value<0>((I4)c1), l.b = value<0>((I4)c2), l.a = value<0>((I4)c3);
     }
     return !bones.wrong;
 }
@@ -215,30 +226,42 @@ bool fetch(const VU1State& s, u32 top, u32 n, float morph, Lanes& l) {
 struct Three {
     float x, y, z;
 };
-Three through(const VU1State& s, u32 quad) {  // a direction by the light's matrix
+Three through(const MeshJob& s, u32 quad) {  // a direction by the light's matrix
     const float x = number(s, quad, 0), y = number(s, quad, 1), z = number(s, quad, 2);
     const auto row = [&](u32 i) { return number(s, kLightRows, i) * x + number(s, kLightRows + 1, i) * y + number(s, kLightRows + 2, i) * z; };
     return {row(0), row(1), row(2)};
 }
 
-bool light(const VU1State& s, u32 groups, Lanes& l) {
+// Whether the list of lights ends.
+bool lights_end(const VU1State& s) {
+    for (u32 at_light = kLights; at_light <= kRows - 3;) {
+        const u32 kind = word(s, at_light, 3) & 0xFFFFu;
+        if (kind == 2) at_light += 1;
+        else if (kind == 1 || kind == 0x80) at_light += 2;
+        else if (kind == 0x81 || kind == 0x82) at_light += 3;
+        else return true;
+    }
+    return false;
+}
+
+void light(const MeshJob& s, u32 groups, Four* fours) {
     const F4 none = {};
     u32 at_light = kLights;
     for (;;) {
-        if (at_light > kRows - 3) return false;  // no end to the list
         const u32 kind = word(s, at_light, 3) & 0xFFFFu;
         const float strength = number(s, kStrength, kind == 2 ? 0 : 2);
         const F4 r = vec::splat(number(s, at_light, 0) * strength), g = vec::splat(number(s, at_light, 1) * strength), b = vec::splat(number(s, at_light, 2) * strength);
         if (kind == 2) {  // from everywhere
-            for (u32 i = 0; i < groups; ++i) l.r[i] += r, l.g[i] += g, l.b[i] += b;
+            for (u32 i = 0; i < groups; ++i) fours[i].r += r, fours[i].g += g, fours[i].b += b;
             at_light += 1;
         } else if (kind == 1) {  // from far away
             const Three d = through(s, at_light + 1);
             const float back = -number(s, kLightRows + 3, 3);
             const F4 x = vec::splat(d.x * back), y = vec::splat(d.y * back), z = vec::splat(d.z * back);
             for (u32 i = 0; i < groups; ++i) {
-                const F4 much = most_of(madd(l.nz[i], z, madd(l.ny[i], y, l.nx[i] * x)), none);
-                l.r[i] = madd(r, much, l.r[i]), l.g[i] = madd(g, much, l.g[i]), l.b[i] = madd(b, much, l.b[i]);
+                Four& l = fours[i];
+                const F4 much = most_of(madd(l.nz, z, madd(l.ny, y, l.nx * x)), none);
+                l.r = madd(r, much, l.r), l.g = madd(g, much, l.g), l.b = madd(b, much, l.b);
             }
             at_light += 2;
         } else if (kind >= 0x80 && kind <= 0x82) {  // from a point; from there in a cone; in one with a soft edge
@@ -255,9 +278,10 @@ bool light(const VU1State& s, u32 groups, Lanes& l) {
                 edge = vec::splat(width * unit), scale = vec::splat(per), start = vec::splat(width * unit * per);
             }
             for (u32 i = 0; i < groups; ++i) {
-                const F4 dx = x - l.x[i], dy = y - l.y[i], dz = z - l.z[i];
+                Four& l = fours[i];
+                const F4 dx = x - l.x, dy = y - l.y, dz = z - l.z;
                 const F4 near = one_over_root(most_of(madd(dy, dy, madd(dz, dz, dx * dx)), vec::splat(1e-30f)));
-                const F4 facing = most_of(madd(dy, l.ny[i], madd(dz, l.nz[i], dx * l.nx[i])), none);
+                const F4 facing = most_of(madd(dy, l.ny, madd(dz, l.nz, dx * l.nx)), none);
                 F4 much = facing * (near - reach);
                 F4 cr = most_of(r * much, none), cg = most_of(g * much, none), cb = most_of(b * much, none);
                 if (kind != 0x80) {
@@ -265,11 +289,11 @@ bool light(const VU1State& s, u32 groups, Lanes& l) {
                     const F4 share = kind == 0x81 ? (F4)((U4)vec::splat(1.0f) & (U4)(along <= edge)) : most_of(nmsub(scale, along, start), none);
                     cr *= share, cg *= share, cb *= share;
                 }
-                l.r[i] += cr, l.g[i] += cg, l.b[i] += cb;
+                l.r += cr, l.g += cg, l.b += cb;
             }
             at_light += kind == 0x80 ? 2 : 3;
         } else {
-            return true;
+            return;
         }
     }
 }
@@ -306,9 +330,11 @@ struct Clipper {
 float lane(const F4* v, u32 i) { return v[i / 4][i % 4]; }
 
 // The triangles of a strip some of whose vertices are past a plane, each cut by all six.
-void clip(const Clipper& c, const Lanes& l, u32 n, bool drawn_if_positive, Mesh& out) {
+void clip(const Clipper& c, const Four* fours, const MeshWork& l, u32 n, bool drawn_if_positive, Mesh& out) {
     const auto corner = [&](u32 i) {
-        return Corner{lane(l.cx, i), lane(l.cy, i), lane(l.cw, i), lane(l.u, i), lane(l.v, i), {lane(l.r, i), lane(l.g, i), lane(l.b, i), lane(l.a, i)}};
+        const Four& f = fours[i / 4];
+        const u32 k = i % 4;
+        return Corner{lane(l.cx, i), lane(l.cy, i), lane(l.cw, i), f.u[k], f.v[k], {f.r[k], f.g[k], f.b[k], f.a[k]}};
     };
     for (u32 k = 2; k < n; ++k) {
         const u32 past[3] = {l.out[(k - 2) / 4][(k - 2) % 4], l.out[(k - 1) / 4][(k - 1) % 4], l.out[k / 4][k % 4]};
@@ -389,39 +415,47 @@ void mesh_end(MeshProgram p, VU1State& s) {
     std::swap(s.vi[13], s.vi[14]);
 }
 
-bool mesh_batch(MeshProgram p, const VU1State& s, MeshWork& l, Mesh& out) {
-    out.vertices = 0;
-    out.corners.clear();
+bool mesh_fetch(MeshProgram p, const VU1State& s, MeshJob& job) {
     const u32 n = s.itop & 1023u, top = s.top & 1023u, flags = word(s, kFlags, 0);
-    const bool flat = p == MeshProgram::SkinnedFlat, skinned = p != MeshProgram::Plain;
-    const bool list = flags & kFlagList, guarded = flags & kFlagCull, clips = guarded && (flags & kFlagClip);
-    const bool fogs = flat || clips || (flags & kFlagFog);
+    const bool skinned = p != MeshProgram::Plain, list = flags & kFlagList, clips = (flags & kFlagCull) && (flags & kFlagClip);
+    const bool fogs = p == MeshProgram::SkinnedFlat || clips || (flags & kFlagFog);
     // The packet's tag: PRIM with it, and s t q, colour, place for each vertex.
-    const u32 tag = word(s, kTag, 1), order = word(s, kTag, 2) & 0xFFFu;
-    out.prim = tag >> 15 & 0x7FFu;
-    out.fogged = order == 0x412u;
+    const u32 tag = word(s, kTag, 1), order = word(s, kTag, 2) & 0xFFFu, prim = tag >> 15 & 0x7FFu;
     if (n < 3 || n > Mesh::kMost || !(tag >> 14 & 1u) || (tag >> 26 & 3u) || tag >> 28 != 3 || (order != 0x412u && order != 0x512u)) return false;
-    if ((out.prim & 7u) != (list ? 3u : 4u) || (out.prim >> 8 & 1u) || (clips && list)) return false;
-    if ((out.prim >> 5 & 1u) && !(fogs && out.fogged)) return false;
+    if ((prim & 7u) != (list ? 3u : 4u) || (prim >> 8 & 1u) || (clips && list)) return false;
+    if ((prim >> 5 & 1u) && !(fogs && order == 0x412u)) return false;
     const float morph = number(s, kStrength, 3);
     if (top + n * (skinned ? 5u : 4u) + (morph != 0 ? n * 2u : 0u) > kQuads) return false;
-
-    const u32 groups = (n + 3) / 4;
-    if (skinned ? !(morph != 0 ? fetch<true, true>(s, top, n, morph, l) : fetch<true, false>(s, top, n, morph, l))
-                : !(morph != 0 ? fetch<false, true>(s, top, n, morph, l) : fetch<false, false>(s, top, n, morph, l)))
+    if ((word(s, kLights, 3) & 0xFFFFu) != 0 && !lights_end(s)) return false;
+    if (job.fours.size() < (n + 3) / 4) job.fours.resize((n + 3) / 4);
+    Four* const to = job.fours.data();
+    if (skinned ? !(morph != 0 ? fetch<true, true>(s, top, n, morph, to) : fetch<true, false>(s, top, n, morph, to))
+                : !(morph != 0 ? fetch<false, true>(s, top, n, morph, to) : fetch<false, false>(s, top, n, morph, to)))
         return false;
-    const bool lit = (word(s, kLights, 3) & 0xFFFFu) != 0;
-    if (lit && !light(s, groups, l)) return false;
-    {
-        const F4 r = vec::splat(number(s, kMaterial, 0)), g = vec::splat(number(s, kMaterial, 1)), b = vec::splat(number(s, kMaterial, 2)), a = vec::splat(number(s, kMaterial, 3));
-        const F4 full = vec::splat(lit ? 255.0f : 3.4e38f);
-        for (u32 i = 0; i < groups; ++i) {
-            l.r[i] = least_of(l.r[i], full) * r, l.g[i] = least_of(l.g[i], full) * g;
-            l.b[i] = least_of(l.b[i], full) * b, l.a[i] = least_of(l.a[i], full) * a;
-        }
-    }
+    job.program = p;
+    job.n = n;
+    vec::copy(job.shared, at(s, kLightRows), sizeof job.shared);
+    vec::copy(job.rows, s.vf[28], sizeof job.rows);
+    vec::copy(&job.off, s.vf[2], sizeof job.off);
+    return true;
+}
 
-    const F4 *row = reinterpret_cast<const F4*>(s.vf[28]), off = *reinterpret_cast<const F4*>(s.vf[2]);
+bool mesh_finish(MeshJob& s, MeshWork& l, Mesh& out) {
+    out.vertices = 0;
+    out.corners.clear();
+    const u32 n = s.n, flags = word(s, kFlags, 0), tag = word(s, kTag, 1);
+    const bool flat = s.program == MeshProgram::SkinnedFlat, list = flags & kFlagList, guarded = flags & kFlagCull, clips = guarded && (flags & kFlagClip);
+    const bool fogs = flat || clips || (flags & kFlagFog);
+    out.prim = tag >> 15 & 0x7FFu;
+    out.fogged = (word(s, kTag, 2) & 0xFFFu) == 0x412u;
+    const u32 groups = (n + 3) / 4;
+    Four* const fours = s.fours.data();
+    const bool lit = (word(s, kLights, 3) & 0xFFFFu) != 0;
+    if (lit) light(s, groups, fours);
+    const F4 mr = vec::splat(number(s, kMaterial, 0)), mg = vec::splat(number(s, kMaterial, 1)), mb = vec::splat(number(s, kMaterial, 2)), ma = vec::splat(number(s, kMaterial, 3));
+    const F4 full = vec::splat(lit ? 255.0f : 3.4e38f);
+
+    const F4 *const row = s.rows, off = s.off;
     const F4 xx = all<0>(row[0]), xy = all<0>(row[1]), xz = all<0>(row[2]), x1 = all<0>(row[3]);
     const F4 yx = all<1>(row[0]), yy = all<1>(row[1]), yz = all<1>(row[2]), y1 = all<1>(row[3]);
     const F4 zx = all<2>(row[0]), zy = all<2>(row[1]), zz = all<2>(row[2]), z1 = all<2>(row[3]);
@@ -447,7 +481,9 @@ bool mesh_batch(MeshProgram p, const VU1State& s, MeshWork& l, Mesh& out) {
     U4 last_out = {};
     U4 all_out = splat(~0u), any_out = {};
     for (u32 i = 0; i < groups; ++i) {
-        const F4 x = l.x[i], y = l.y[i], z = l.z[i];
+        Four& f = fours[i];
+        const F4 x = f.x, y = f.y, z = f.z;
+        f.r = least_of(f.r, full) * mr, f.g = least_of(f.g, full) * mg, f.b = least_of(f.b, full) * mb, f.a = least_of(f.a, full) * ma;
         const F4 cx = madd(xz, z, madd(xy, y, madd(xx, x, x1))), cy = madd(yz, z, madd(yy, y, madd(yx, x, y1))), cw = madd(wz, z, madd(wy, y, madd(wx, x, w1)));
         F4 q = one, sx = cx, sy = cy, sz;
         if (flat) {
@@ -486,8 +522,8 @@ bool mesh_batch(MeshProgram p, const VU1State& s, MeshWork& l, Mesh& out) {
         F4 pz = out.fogged ? (F4)((U4)(depth >> 4) & splat(0xFFFFFFu)) : (F4)depth;
         F4 pf = (F4)(fixed<0>(fog) & (I4)splat(255u));
         turn(px, py, pz, pf);
-        const U4 c = ((U4)fixed<0>(l.r[i]) & splat(255u)) | ((U4)fixed<0>(l.g[i]) & splat(255u)) << 8 | ((U4)fixed<0>(l.b[i]) & splat(255u)) << 16 | (U4)fixed<0>(l.a[i]) << 24;
-        F4 c0 = (F4)c, c1 = l.u[i] * q, c2 = l.v[i] * q, c3 = q;
+        const U4 c = ((U4)fixed<0>(f.r) & splat(255u)) | ((U4)fixed<0>(f.g) & splat(255u)) << 8 | ((U4)fixed<0>(f.b) & splat(255u)) << 16 | (U4)fixed<0>(f.a) << 24;
+        F4 c0 = (F4)c, c1 = f.u * q, c2 = f.v * q, c3 = q;
         turn(c0, c1, c2, c3);
         F4* to = reinterpret_cast<F4*>(&out.v[i * 4]);
         to[0] = px, to[1] = c0, to[2] = py, to[3] = c1, to[4] = pz, to[5] = c2, to[6] = pf, to[7] = c3;
@@ -496,7 +532,7 @@ bool mesh_batch(MeshProgram p, const VU1State& s, MeshWork& l, Mesh& out) {
         if (all_out[0] & all_out[1] & all_out[2] & all_out[3]) return true;  // all past one plane: nothing to draw
         if (any(any_out)) {
             if (flat) return false;
-            clip(Clipper{guard[0], guard[1], guard[2], guard[3], off[0], off[1], off[2], row[3][2], fs, near, out.fogged}, l, n, !undrawn(1, 0), out);
+            clip(Clipper{guard[0], guard[1], guard[2], guard[3], off[0], off[1], off[2], row[3][2], fs, near, out.fogged}, fours, l, n, !undrawn(1, 0), out);
             return true;
         }
     }
@@ -509,6 +545,16 @@ bool mesh_batch(MeshProgram p, const VU1State& s, MeshWork& l, Mesh& out) {
     }
     out.corners.resize(static_cast<std::size_t>(to - out.corners.data()));
     return true;
+}
+
+bool mesh_may_refuse(const MeshJob& s) {
+    const u32 flags = word(s, kFlags, 0);
+    return s.program == MeshProgram::SkinnedFlat && (flags & kFlagCull) && (flags & kFlagClip);
+}
+
+bool mesh_batch(MeshProgram p, const VU1State& s, MeshWork& work, Mesh& out) {
+    MeshJob job;
+    return mesh_fetch(p, s, job) && mesh_finish(job, work, out);
 }
 
 // ---- in VU1's place ----
@@ -524,26 +570,38 @@ MeshProgram Meshes::resident(const p3fes::vu1::MicroMemory& m) {
     return program_;
 }
 
-std::unique_ptr<Mesh> Meshes::take() {
-    {
-        const std::lock_guard lock(m_);
-        if (!free_.empty()) {
-            auto m = std::move(free_.back());
-            free_.pop_back();
-            return m;
-        }
-    }
-    return std::make_unique<Mesh>();
+std::unique_ptr<MeshJob> Meshes::take() {
+    std::unique_lock lock(m_);
+    // The GS's thread behind by this many is given time: they take up memory.
+    room_.wait(lock, [this] { return out_ < kMostOut; });
+    ++out_;
+    if (free_.empty()) return std::make_unique<MeshJob>();
+    std::unique_ptr<MeshJob> job = std::move(free_.back());
+    free_.pop_back();
+    return job;
 }
 
-void Meshes::give(Mesh* m) {
-    const std::lock_guard lock(m_);
-    free_.emplace_back(m);
+void Meshes::give(MeshJob* job) {
+    {
+        const std::lock_guard lock(m_);
+        free_.emplace_back(job);
+        if (out_-- != kMostOut) return;
+    }
+    room_.notify_one();
 }
 
 std::unique_ptr<MeshWork, void (*)(MeshWork*)> mesh_work() {
     return {new MeshWork, [](MeshWork* w) { delete w; }};
 }
+
+static void no_denormals() {  // each thread's own to say
+#if defined(__ALTIVEC__)
+    vec_mtvscr((__vector unsigned int){0, 0, 0, 0x10000});
+#endif
+}
+
+Meshes::Meshes(Draw draw, Emit emit) : draw_(std::move(draw)), emit_(std::move(emit)) {}
+Meshes::~Meshes() = default;
 
 bool Meshes::run(const p3fes::gs::VuRunInfo& r, p3fes::vu1::VU1Interpreter& vu) {
     VU1State& s = vu.state();
@@ -554,26 +612,29 @@ bool Meshes::run(const p3fes::gs::VuRunInfo& r, p3fes::vu1::VU1Interpreter& vu) 
         ++left_;
         return false;
     }
-#if defined(__ALTIVEC__)
-    vec_mtvscr((__vector unsigned int){0, 0, 0, 0x10000});  // denormals are zeros
-#endif
+    no_denormals();
     if (starts) mesh_begin(p, s);  // the program does the same again should it have to run
-    std::unique_ptr<Mesh> m = take();
-    if (!mesh_batch(p, s, *work_, *m)) {
-        give(m.release());
+    std::unique_ptr<MeshJob> job = take();
+    bool can = mesh_fetch(p, s, *job);
+    if (can && mesh_may_refuse(*job)) {
+        MeshJob twin = *job;
+        can = mesh_finish(twin, *mesh_work(), *std::make_unique<Mesh>());
+    }
+    if (!can) {
+        give(job.release());
         ++left_;
         return false;
     }
     mesh_end(p, s);
     ++drawn_;
-    triangles_ += static_cast<u32>(m->corners.size() / 3);
-    if (m->corners.empty()) {
-        give(m.release());
-        return true;
-    }
-    emit_([this, mesh = m.release()] {
-        draw_(*mesh);
-        give(mesh);
+    // The rest on the GS's thread, which has less to do than this one.
+    emit_([this, job = job.release()] {
+        no_denormals();
+        mesh_finish(*job, *work_, mesh_);
+        give(job);
+        if (mesh_.corners.empty()) return;
+        triangles_ += static_cast<u32>(mesh_.corners.size() / 3);
+        draw_(mesh_);
     });
     return true;
 }

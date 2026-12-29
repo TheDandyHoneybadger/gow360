@@ -19,6 +19,26 @@ constexpr vec::U16 order() {  // puts each element at the top of its lane; one g
     }
     return m;
 }
+
+// Four vectors of 32-bit numbers. (Of bytes the same is slower than one at a time: more to permute, and Xenia is slow at it.)
+template <unsigned Comps>
+P3_VEC void four(const std::uint8_t* src, vec::U16 (&v)[4]) {
+    using namespace vec;
+    const U4 a = (U4)load16(src);
+    if constexpr (Comps == 4) {
+        v[0] = (U16)a, v[1] = load16(src + 16), v[2] = load16(src + 32), v[3] = load16(src + 48);
+    } else if constexpr (Comps == 3) {
+        const U4 b = (U4)load16(src + 16), c = (U4)load16(src + 32), xyz = {~0u, ~0u, ~0u, 0u};
+        v[0] = (U16)(a & xyz);
+        v[1] = (U16)(__builtin_shufflevector(a, b, 3, 4, 5, 6) & xyz);
+        v[2] = (U16)(__builtin_shufflevector(b, c, 2, 3, 4, 5) & xyz);
+        v[3] = (U16)(__builtin_shufflevector(c, c, 1, 2, 3, 0) & xyz);
+    } else if constexpr (Comps == 2) {
+        const U4 b = (U4)load16(src + 16);
+        v[0] = (U16)__builtin_shufflevector(a, a, 0, 1, 0, 1), v[1] = (U16)__builtin_shufflevector(a, a, 2, 3, 2, 3);
+        v[2] = (U16)__builtin_shufflevector(b, b, 0, 1, 0, 1), v[3] = (U16)__builtin_shufflevector(b, b, 2, 3, 2, 3);
+    }
+}
 } // namespace unpack_detail
 
 template <unsigned Comps, unsigned Bytes, bool Usn>
@@ -26,6 +46,24 @@ void unpack(std::uint32_t num, std::uint32_t addr, std::uint32_t cl, std::uint32
             std::uint8_t* mem, std::uint32_t row[4]) {
     using namespace vec;
     constexpr unsigned kStep = Comps * Bytes;
+    // As a model's vertices come: nothing added, to places evenly apart.
+    if constexpr (Bytes == 4 && Comps > 1) {
+        if (mem && mode == 0 && (wl == 1 || wl == cl)) {
+            const std::uint32_t apart = wl == 1 ? cl : 1;
+            U16 v[4];
+            while (num) {
+                const std::uint32_t n = num < 4 ? num : 4;
+                alignas(16) std::uint8_t last[4 * kStep + 16];
+                const bool whole = num >= 4;
+                if (!whole) std::memcpy(last, src, std::size_t{n} * kStep);
+                unpack_detail::four<Comps>(whole ? src : last, v);
+                for (std::uint32_t i = 0; i < n; ++i, addr += apart) *reinterpret_cast<U16*>(mem + (addr & 1023u) * 16u) = v[i];
+                src += std::size_t{n} * kStep;
+                num -= n;
+            }
+            return;
+        }
+    }
     const U16 order = unpack_detail::order<Comps, Bytes>();
     const U4 lanes = {~0u, ~0u, ~0u, Comps == 3 ? 0u : ~0u}, by = {32 - 8 * Bytes, 32 - 8 * Bytes, 32 - 8 * Bytes, 32 - 8 * Bytes};
     U4 r;

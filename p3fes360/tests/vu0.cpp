@@ -7,6 +7,7 @@
 #include "p3fes360/skin.h"
 #include "p3fes_recomp_rt.h"
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -176,6 +177,53 @@ TEST_CASE("a bone's matrix is the game's but for the last bits") {
     }
     CHECK(near > 500);
     CHECK(turned > 100);
+    // Many at one go: the bytes that one at a time leaves, up to the first that is the game's and but for the last.
+    const u32 kMany = 0x120000, kMany2 = 0x130000, kTo = 0x140000, kTo2 = 0x150000;
+    const auto same = [&](u32 p, u32 q, u32 bytes) { return std::memcmp(c->memory->ram_ptr(p, bytes), c->memory->ram_ptr(q, bytes), bytes) == 0; };
+    for (int k = 0; k < 400; ++k) {
+        const u32 count = 1 + g() % 40, odd = k % 4 == 0 ? g() % count : count;
+        const bool world = k & 1;
+        for (u32 i = 0; i < count * 16; ++i) put(kMany + i * 4, ee::fpu::bits(value())), put(kMany2 + i * 4, ee::fpu::bits(value()));
+        for (u32 i = 0; i < (count + 1) * 16; ++i) put(kTo + i * 4, 0xCAFEF00Du), put(kTo2 + i * 4, 0xCAFEF00Du);
+        if (odd < count) put((k & 4 ? kMany : kMany2) + odd * 64 + 4 * (g() % 16), 0x7FC00000u);
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) c->vu0.vf[13 + i][j] = ee::fpu::bits(value());
+        const u32 done = p3fes360::skin_bones(*c, kMany, kMany2, kTo, kTo + count * 64, world);
+        REQUIRE(done == std::min(odd, count - 1));
+        for (u32 i = 0; i < done; ++i) REQUIRE(p3fes360::skin_step(*c, kMany + i * 64, kMany2 + i * 64, kTo2 + i * 64, world));
+        REQUIRE(same(kTo, kTo2, (count + 1) * 64));
+    }
+    CHECK(p3fes360::skin_bones(*c, kMany, kMany2, kMany + 64, kMany + 64 * 9, false) == 0);  // onto its own
+    CHECK(p3fes360::skin_bones(*c, kMany, kMany2, kTo, kTo + 100, false) == 0);
+    for (int k = 0; k < 400; ++k) {
+        const u32 count = 1 + g() % 40, size = 64 + 4 * (g() % 4), apart = k % 4 == 0 ? g() % count : count, limit = 0x160000;
+        put(limit, ee::fpu::bits(0.5f));
+        c->fpr[12] = ee::fpu::bits(static_cast<float>(g() % 1001) / 1000);
+        for (u32 n = 0; n < count; ++n) {
+            float f[2][10] = {};
+            for (int i = 4; i < 10; ++i) f[0][i] = value(), f[1][i] = value();
+            f[0][g() % 4] = 1;
+            for (int i = 0; i < 4; ++i) f[1][i] = n == apart ? 0 : k & 1 ? -f[0][i] : f[0][i];
+            for (u32 to : {kTo, kTo2}) {
+                put(to + n * size, kMany + n * 64), put(to + n * size + 4, (to == kTo ? kMany2 : kMany2 + 0x8000) + n * 64);
+                for (int i = 0; i < 10; ++i)
+                    put(kMany + n * 64 + 8 + i * 4, ee::fpu::bits(f[0][i])), put((to == kTo ? kMany2 : kMany2 + 0x8000) + n * 64 + 8 + i * 4, ee::fpu::bits(f[1][i]));
+                for (u32 i = 2; i < size / 4; ++i) put(to + n * size + i * 4, 0xCAFEF00Du);
+            }
+        }
+        const u32 done = p3fes360::frame_mixes(*c, kTo, size, count, limit);
+        REQUIRE(done == (count < 2 ? 0 : std::min(apart, count - 1)));
+        for (u32 n = 0; n < done; ++n) REQUIRE(p3fes360::frame_mix(*c, kTo2 + n * size, kMany + n * 64, kMany2 + 0x8000 + n * 64, limit));
+        for (u32 n = 0; n < count; ++n) REQUIRE(same(kTo + n * size + 8, kTo2 + n * size + 8, size - 8));
+        for (u32 n = 0; n < count; ++n) REQUIRE(same(kMany2 + n * 64 + 8, kMany2 + 0x8000 + n * 64 + 8, 40));
+    }
+    for (int i = 0; i < 24; ++i) put(kTo + i * 4, 0xCAFEF00Du), put(kMany + i * 4, static_cast<u32>(g()));
+    REQUIRE(p3fes360::matrix_copy(*c, kTo, kMany));
+    CHECK(same(kTo, kMany, 64));
+    CHECK(ee::fpu::bits(get(kTo + 64)) == 0xCAFEF00Du);
+    CHECK_FALSE(p3fes360::matrix_copy(*c, kMany + 16, kMany));
+    CHECK_FALSE(p3fes360::matrix_copy(*c, kTo + 4, kMany));
+
     put(kBone, 0x7F800001u);  // no ordinary number: left to the game's instructions
     CHECK_FALSE(p3fes360::skin_step(*c, kBone, kInverse, kOut, true));
     CHECK_FALSE(p3fes360::matrix_product(*c, kOut, kBone, kInverse));

@@ -399,21 +399,21 @@ inline Mine t_prof;
     name = "runtime/gs/gs_stream.cpp"  # recordings stay in host order: they are read back by the same build
     save("gs/gs_stream.cpp", sub(load(name), r"put\(q\.u8, 16\)", "put(&q, 16)", 2, name))
 
-    # VIF1 reads its stream by words, UNPACK and MPG by bytes, DIRECT by quadwords.
+    # VIF1 reads the codes in its stream by words, UNPACK and MPG by bytes, DIRECT by quadwords (words.h).
     name = "runtime/gs/vif1.cpp"
     t = sub(load(name), r"std::memcpy\((&val\[j\]|&h|mem \+|qp \+)", guest + r"\1", 4, name)
-    t = sub(t, r"reinterpret_cast<const u8\*>\(words\)", port + "bytes_of(words, nwords)", 1, name)
-    t = sub(t, r"reinterpret_cast<const u8\*>\(data\)", port + "bytes_of(data, need_)", 1, name)
+    t = sub(t, r"(u64 raw = word < nwords \? )(words\[word\])( : 0u;)", rf"\1{port}stream_word(\2)\3", 1, name)
+    t = sub(t, r"static_cast<u64>\((words\[word \+ 1\])\)", rf"static_cast<u64>({port}stream_word(\1))", 1, name)
+    t = sub(t, r"(begin_code|buf_\.push_back)\((w\[i\+\+\])\)", rf"\1({port}stream_word(\2))", 2, name)
     t = sub(t, r"std::memcpy\(&q, direct_part_, 16\)", f"q = *{port}qwords_of(direct_part_, 1)", 1, name)
     t = sub(t, r"reinterpret_cast<const u128\*>\(p\)", port + "qwords_of(p, count)", 1, name)
     t = sub(t, r"reinterpret_cast<const u32\*>\(q\.data\(\)\)", port + "words_of(q)", 1, name)
-    t = sub(t, r"q\.u32, q\.u32 \+ 4", "{q.u32[0], q.u32[1], q.u32[2], q.u32[3]}", 1, name)
+    t = sub(t, r"q\.u32, q\.u32 \+ 4", "{" + ", ".join(f"{port}stream_word(q.u32[{i}])" for i in range(4)) + "}", 1, name)
     t = sub(t, r"\n    u32 cyc = 0;\n    for \(u32 n = 0; n < num; \+\+n\) \{\n        u32 val\[4\] = \{0, 0, 0, 0\};\n        for \(u32 j = 0; j < Comps;.*?\n    \}\n\}\n",
             f"\n    {port}unpack<Comps, Bytes, Usn>(num, addr, cl, wl, mode, src, mem, row);\n}}\n", 1, name)
     save("gs/vif1.cpp", words + '#include "p3fes360/unpack.h"\n' + t)
-    name = "runtime/gs/gs_pipeline.cpp"  # its queues hold native words; the microprogram goes back to bytes
-    t = sub(load(name), r"std::span<const u8>\(p \+ sizeof r, bytes\)",
-            f"std::span<const u8>({port}bytes_of(reinterpret_cast<const u32*>(p + sizeof r), bytes / 4u), bytes)", 1, name)
+    name = "runtime/gs/gs_pipeline.cpp"
+    t = load(name)
     # The console keeps a new thread on its creator's hardware thread until it moves.
     t = sub(t, r"\[this\] \{ (vu|gs)_thread\(\); \}",
             lambda m: f"[this] {{ {port}place_worker({'2' if m[1] == 'vu' else '4'}); {m[1]}_thread(); }}", 2, name)
@@ -759,6 +759,11 @@ struct near {
     t = sub(load(name), r"(?s)(\n +charge\(ctx, (?:43|30)\);\n)( +lqc2\(vf1, (a2|a1), 0\);\n(?:(?! lqc2\(vf1, | backedge).)*? sqc2\(vf(4|12), (a0|v1), 48\);\n)",
             lambda m: f"{m[1]}                    if (!::p3fes360::skin_step(ctx, {m[3]}.u(), {'a1' if m[3] == 'a2' else 'a0'}.u(), {m[5]}.u(), "
                       f"{'true' if m[4] == '4' else 'false'})) {{\n{m[2]}                    }}\n", 2, name)
+    # All of them but the last at one go. An interrupt then waits till they are done, at the most some microseconds.
+    t = sub(t, r"(\n +for \(;;\) \{\n[^\n]*\n +charge\(ctx, (43|30)\);\n +if \(!::p3fes360::skin_step\(ctx, (\w+)\.u\(\), (\w+)\.u\(\), (\w+)\.u\(\), (\w+)\)\))",
+            r"\n                if (const u32 done = ::p3fes360::skin_bones(ctx, \3.u(), \4.u(), \5.u(), at.u(), \6)) {\n"
+            r"                    charge(ctx, \2 * done);\n                    \3 = addiu(\3, 64 * done);\n"
+            r"                    \4 = addiu(\4, 64 * done);\n                    \5 = addiu(\5, 64 * done);\n                }\1", 2, name)
     save("game/mesh.cpp", '#include "p3fes360/skin.h"\n' + t)
     name = "game/src/render/rw_leaves.cpp"  # and RwMatrixMultiply, likewise
     t = sub(load(name), r"(?s)(\nvoid sub_4C2F30\(.*?enter\(ctx, 31\);[^\n]*\n)(.*?)(    v0 = dst;\n\}\n)",
@@ -767,6 +772,20 @@ struct near {
     name = "game/src/model/anim.cpp"  # and a model's bones between two keyframes
     t = sub(load(name), r"(\nvoid sub_35A3F0\((?s:.*?)enter\(ctx, 29\);[^\n]*\n)",
             r"\1    if (::p3fes360::frame_mix(ctx, a0.u(), a1.u(), a2.u(), gp.u() - 32728u)) {\n        charge(ctx, 77);\n        return;\n    }\n", 1, name)
+    # All of a model's but the last at one go, and its matrices copied by vectors: as the bones in mesh.cpp.
+    t = sub(t, r"(\n +for \(;;\) \{\n +// 0x004b7450\n)", """
+            if (ctx.memory->read<u32>(s0.u() + anim::kItpInterpolateCB) == 0x35A3F0u) {
+                lwc1(f12, s0, anim::kItpTime);
+                const Gpr gp{ctx, 28};
+                const u32 size = ctx.memory->read<u32>(s0.u() + anim::kItpFrameSize);
+                const u32 done = ::p3fes360::frame_mixes(ctx, s2.u(), size, s1.u(), gp.u() - 32728u);
+                charge(ctx, 119 * done);  // of each: the turn's here, and all of sub_35A3F0's
+                s2 = addiu(s2, size * done);
+                s3 = addiu(s3, done);
+            }\\1""", 1, name)
+    t = sub(t, r"(?s)\n( +)for \(;;\) \{\n( +// 0x004(?:674d8|671f4)\n +charge\(ctx, 8\);\n.*?backedge\(ctx\);\n)\1\}\n",
+            r"\n\1if (::p3fes360::matrix_copy(ctx, a1.u(), a2.u())) {\n\1    charge(ctx, 64);\n\1    lw(v1, a2, 56);\n\1    lw(v0, a2, 60);\n"
+            r"\1    a0 = 0;\n\1    a1 = addiu(a1, 64);\n\1    a2 = addiu(a2, 64);\n\1} else {\n\1for (;;) {\n\2\1}\n\1}\n", 2, name)
     save("game/anim.cpp", '#include "p3fes360/skin.h"\n' + t)
     name = "game/src/render/render_game2_hg.cpp"  # portraits keep their shape on a wide picture
     t = sub(load(name), r"(lwc1\((f\d), s0, bust::kScaleX\);)", r"\1 ::p3fes360::bust_up_width(ctx, \2.r);", 3, name)

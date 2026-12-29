@@ -45,6 +45,12 @@ P3_VEC U16 load8(const std::uint8_t* p) {
     return v;
 #endif
 }
+// Whole vectors from one aligned place to another.
+P3_VEC void copy(void* to, const void* from, std::size_t bytes) {
+    U16* const t = static_cast<U16*>(to);
+    const U16* const f = static_cast<const U16*>(from);
+    for (std::size_t i = 0; i < bytes / 16; ++i) t[i] = f[i];
+}
 P3_VEC void store16(std::uint8_t* p, U16 v) {
 #if defined(__ALTIVEC__)
     if ((reinterpret_cast<std::uintptr_t>(p) & 15u) == 0) {
@@ -54,13 +60,14 @@ P3_VEC void store16(std::uint8_t* p, U16 v) {
 #endif
     std::memcpy(p, &v, 16);
 }
-// The same to a place that is a multiple of 4.
+// The same to a place that is a multiple of 4, but for the first `From` words.
+template <int From = 0>
 P3_VEC void store_words(std::uint8_t* p, U16 v) {
 #if defined(__ALTIVEC__)
     const auto w = (__vector unsigned int)vec_perm((__vector unsigned char)v, (__vector unsigned char)v, vec_lvsr(0, p));
-    for (int i = 0; i < 16; i += 4) vec_ste(w, i, reinterpret_cast<unsigned*>(p));
+    for (int i = From * 4; i < 16; i += 4) vec_ste(w, i, reinterpret_cast<unsigned*>(p));
 #else
-    std::memcpy(p, &v, 16);
+    std::memcpy(p + From * 4, reinterpret_cast<const char*>(&v) + From * 4, 16 - From * 4);
 #endif
 }
 P3_VEC void store8(std::uint8_t* p, U16 v) {

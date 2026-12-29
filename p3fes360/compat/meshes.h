@@ -7,6 +7,7 @@
 #include "p3fes/gs/vif1.h"
 #include "p3fes/vu1/vu1_interp.h"
 
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -54,6 +55,12 @@ std::unique_ptr<MeshWork, void (*)(MeshWork*)> mesh_work();
 void mesh_begin(MeshProgram p, p3fes::vu1::VU1State& s);
 // The batch at TOP. False: not one for here, and `out` holds nothing.
 bool mesh_batch(MeshProgram p, const p3fes::vu1::VU1State& s, MeshWork& work, Mesh& out);
+// The same in two steps, of which only the first needs VU1: the second can be done elsewhere, and can fail only where
+// mesh_may_refuse. It uses the job up.
+struct MeshJob;
+bool mesh_fetch(MeshProgram p, const p3fes::vu1::VU1State& s, MeshJob& job);
+bool mesh_may_refuse(const MeshJob& job);
+bool mesh_finish(MeshJob& job, MeshWork& work, Mesh& out);
 // What later runs of the program read of what this one left.
 void mesh_end(MeshProgram p, p3fes::vu1::VU1State& s);
 
@@ -62,23 +69,28 @@ class Meshes final : public p3fes::gs::IVuRunHook {
 public:
     using Draw = std::function<void(const Mesh&)>;
     using Emit = std::function<void(std::function<void()>)>;
-    Meshes(Draw draw, Emit emit) : draw_(std::move(draw)), emit_(std::move(emit)) {}
+    Meshes(Draw draw, Emit emit);
+    ~Meshes() override;
     bool run(const p3fes::gs::VuRunInfo& r, p3fes::vu1::VU1Interpreter& vu) override;
     std::string report();  // since the last
 
 private:
     MeshProgram resident(const p3fes::vu1::MicroMemory& m);
-    std::unique_ptr<Mesh> take();
-    void give(Mesh* m);
+    std::unique_ptr<MeshJob> take();
+    void give(MeshJob* job);
 
     Draw draw_;
     Emit emit_;
-    decltype(mesh_work()) work_ = mesh_work();
+    decltype(mesh_work()) work_ = mesh_work();  // the GS's thread's, as is the next
+    Mesh mesh_;
     u64 generation_ = 0;
     MeshProgram program_ = MeshProgram::None;
     std::mutex m_;
-    std::vector<std::unique_ptr<Mesh>> free_;
-    u32 drawn_ = 0, triangles_ = 0, left_ = 0;  // written by VU1's thread, read by the log
+    std::condition_variable room_;
+    static constexpr u32 kMostOut = 1024;  // some 5 KB each
+    u32 out_ = 0;
+    std::vector<std::unique_ptr<MeshJob>> free_;
+    u32 drawn_ = 0, triangles_ = 0, left_ = 0;  // for the log, which may read them a moment old
 };
 
 } // namespace p3fes360

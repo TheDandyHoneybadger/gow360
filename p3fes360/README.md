@@ -3,11 +3,12 @@
 Camada big-endian para rodar no Xenon o código do
 [P3FES-Decompilation](https://github.com/C-GBL/P3FES-Decompilation) (testado no commit `78bb577`).
 
-**Ainda não é jogável.** O `p3fes.xex` compila (29 MB: jogo, kernel, IOP, GS, VU1, IPU, vídeo, som e controle), e o jogo
+**Ainda não é jogável.** O `p3fes.xex` compila (39 MB: jogo, kernel, IOP, GS, VU1, IPU, vídeo, som e controle), e o jogo
 inicia com a cópia do usuário no PC e no Xenia. Com o desenho pela GPU, a abertura e os menus rodaram a 100% da velocidade
 no Xenia; depois os filmes também chegaram a 100%, e o 3D da tela inicial foi a 28 a 30 dos 30 quadros por segundo. Já no
 dormitório ele caiu para 23, com metade do tempo do jogo à espera do VU1. Contra isso vieram as malhas sem o VU1
-(`compat/meshes.cpp`, abaixo) e, depois, o jogo deixou de esperar o VU1 a cada quadro; a segunda parte ainda não foi medida
+(`compat/meshes.cpp`, abaixo) e, depois, o jogo deixou de esperar o VU1 a cada quadro. Uma sala de aula cheia ainda ficou em
+23; as mudanças feitas por causa dela (fila maior, malhas divididas entre duas threads, menos cópias) ainda não foram medidas
 no jogo. Num console ainda não foi testado.
 
 Aqui só há código nosso. O decomp não declara licença para o próprio código, então nada dele é copiado: o
@@ -40,7 +41,8 @@ filmes continuam em 4:3. Com `wide=0` no `p3fes.txt`, tudo volta a 4:3.
 ### Serrilhado
 
 O jogo desenha em 640x448. O port desenha as mesmas telas em 1280x896 e faz a média ao levar para a TV: o 3D ganha detalhe e perde
-o serrilhado, e textos e menus ficam como eram. Quem paga é a GPU, que tinha folga; o processador faz o mesmo trabalho. Com
+o serrilhado, e textos e menus ficam como eram. (Na primeira versão isso nunca ligava no jogo: ele limpa a tela com um recorte
+de 1024x1024, e o port tomava a tela por grande demais. O `gpu_test` agora limpa como o jogo.) Quem paga é a GPU, que tinha folga; o processador faz o mesmo trabalho. Com
 `scale=1` no `p3fes.txt`, volta à resolução do PS2.
 
 ### Botões do Xbox 360
@@ -206,14 +208,21 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
   das sombras, refeitos em C++, quatro vértices por vez. O resultado vai direto para a memória da GPU, sem passar pelo VU1,
   pelo GIF e pela fila do GS. No JIT do Xenia, num PC de teste, um lote de 60 vértices leva de 4 a 7 microssegundos, ou 12
   quando é recortado pela borda da tela. O `meshes_test` compara com um modelo do decomp: posição, cor, profundidade e
-  textura iguais. Uma sombra que precise de recorte continua no VU1, e a linha `[mesh]` do log conta quantas.
+  textura iguais. A thread do VU1 lê os vértices e aplica os ossos; luz, projeção e recorte ficam com a do GS, que tinha
+  folga, quase metade do trabalho para cada uma. Uma sombra que precise de recorte continua no VU1, e a linha `[mesh]` do log conta quantas.
 - `overlay/p3fes360/own.h`: valores por thread. No console, `thread_local` chama o kernel a cada acesso, e cada pedaço de DMA
   fazia vários.
 - Fila do VU1: o jogo lê um registrador do GS a cada quadro e, ali, esperava o VU1 terminar tudo, caso um programa dele
   tivesse avisado algo. Nenhum programa do jogo avisa, então ele segue em frente. Se algum avisar, o log diz (`[gs]`) e a espera volta.
-- `compat/skin.cpp`: as matrizes dos ossos de um modelo e a multiplicação de matrizes do RenderWare e a passagem dos ossos de um quadro-chave da animação ao próximo, que ocupavam boa parte do código do jogo numa cena.
-  Arredonda ao mais próximo, então os últimos bits diferem do PS2 (até 2 em 10 milhões, no teste).
+  O jogo também parava quando a fila enchia; ela agora tem 12 MB, e a linha `[time]` diz quanto ele esperou e por quê.
+- `host/gpu/renderer.cpp`, sombras: o jogo põe paletas nos últimos blocos antes de uma sombra. O port via a página inteira
+  como reescrita e jogava a sombra fora; e, se ela ainda estava na fila, procurava-a na memória, onde só havia restos: as
+  listras coloridas que piscavam no chão. A última cena do `gpu_test` repete os dois casos.
+- `compat/skin.cpp`: as matrizes dos ossos de um modelo, a multiplicação de matrizes do RenderWare e a passagem dos ossos de um
+  quadro-chave da animação ao próximo, que ocupavam boa parte do código do jogo numa cena. Os ossos de um modelo vão todos
+  numa chamada, menos o último, que deixa os registradores como o jogo os deixaria. Arredonda ao mais próximo, então os últimos bits diferem do PS2 (até 2 em 10 milhões, no teste).
 - `overlay/p3fes360/unpack.h`: os dados que o VIF1 desempacota para o VU1, em vetores; o `unpack_test` compara com as regras.
+  Eles vão da memória do jogo à do VU1 sem trocar a ordem dos bytes; antes trocavam duas vezes, com uma cópia a mais.
 - No console: jogo na thread de hardware 0, VU1 na 2, imagem na 3, GS na 4 e som na 5. Num filme, as threads 2 a 5 ajudam a decodificar.
 
 ## Resultados

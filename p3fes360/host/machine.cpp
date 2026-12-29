@@ -13,6 +13,7 @@
 #include "p3fes360/draws.h"
 #include "p3fes360/place.h"
 
+#include <utility>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -174,7 +175,10 @@ std::string Machine::init(MachineOptions o) {
     if (opt_.gs_threads) {
         gs::GsPipelineOptions po;
         po.threads = opt_.gs_threads;
-        po.max_batches = 64;
+        // How much of a picture's work the game may hand over before it waits: 32 KB each. With 64 it stood still through
+        // most of the drawing of a crowded room, and VU1 then idle while the game thought about the next picture. More than
+        // two pictures ahead it does not get in any case (the pacer sees to that).
+        po.max_batches = 384;
         // The game reads CSR at every blank, and would wait there till VU1 has done all it was given, in case a VU1
         // program signals: none of the game's does. (Should one, the pipeline goes back to waiting: prepare.py.)
         po.speculate_csr = true;
@@ -214,6 +218,16 @@ std::string Machine::where_time_went() {
                " interpreted, " + std::to_string(now[2] - vu1_runs_[2]) + " handed over, " + std::to_string(slow - vu1_slow_) + " operations out of range";
         vu1_slow_ = slow;
         std::copy(now, now + 3, vu1_runs_);
+    }
+    if (const gs::GsPipeline* pipe = gs_->pipeline()) {  // what the game waited for, in milliseconds
+        const gs::GsPipelineStats& w = pipe->stats();
+        const char* between = "; waited for ";
+        const auto told = [&](const char* why, u64 ns, u64& before) {
+            if (const u64 ms = (ns - before) / 1'000'000) out += std::exchange(between, ", ") + std::string(why) + " " + std::to_string(ms) + " ms";
+            before = ns;
+        };
+        told("room in the queue", w.backpressure_ns, waited_[0]);
+        for (unsigned k = 0; k < static_cast<unsigned>(gs::SyncWhy::Count); ++k) told(gs::to_string(static_cast<gs::SyncWhy>(k)), w.wait_ns[k], waited_[k + 1]);
     }
     return out;
 }

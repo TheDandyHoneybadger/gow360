@@ -437,6 +437,37 @@ void scenes() {
         const std::string said = b.r->report();
         if (said.find(" 0 lost") == std::string::npos || (said.find(" 0 drawn back") != std::string::npos) != (g_scale == 1)) std::printf("FAIL: %s\n", said.c_str()), ++failures;
     }
+    if (mine()) {
+        // The game clears its pictures with the scissor open to all of the GS's space: they are as high as ever, the
+        // frame as fine as asked. A palette in the last blocks before a shadow takes nothing from the shadow.
+        Both b;
+        start(b);
+        const auto cleared = [&](u32 fbp, u32 bw, u32 w, u32 h, u32 colour) {
+            b.frame(fbp, bw, 0, 1024, 1024);
+            b.reg(0x47, 1u << 16 | 1u << 17);
+            sprite(b, 0, 0, 0, static_cast<float>(w), static_cast<float>(h), 0, colour);
+            b.frame(fbp, bw, 0, w, h);
+        };
+        cleared(140, 10, 640, 448, 0x80604020);
+        const auto palette = [](u32 x, u32 y) { return smooth(x + y * 16, y, 3, 256, 16); };
+        b.reg(0x4E, 280 | u64{0xA} << 24 | u64{1} << 32);
+        cleared(504, 2, 128, 128, 0x00000000);
+        sprite(b, 0, 40, 10, 90, 118, 0, 0x80203040);
+        sprite(b, 0, 10, 60, 120, 90, 0, 0x80A05070);
+        b.upload(503 * 32 + 28, 1, 0, 0, 0, 16, 16, palette);
+        b.upload(503 * 32 + 26, 1, 2, 0, 0, 16, 16, palette);
+        b.upload(502 * 32 + 16, 2, 0x14, 0, 0, 128, 64, [](u32 x, u32 y) { return (x / 9 + y / 11) % 16; });
+        b.upload(503 * 32 + 16, 2, 0x13, 0, 0, 64, 32, [](u32 x, u32 y) { return x + y; });
+        b.reg(0x4E, 280 | u64{0xA} << 24);
+        b.frame(140, 10, 0, 640, 448);
+        b.tex0(504 * 32, 2, 0, 7, 7, 1);
+        sprite(b, 16, 20, 40, 620, 400, 5, 0x80808080);
+        check("a shadow with palettes beside it", compare(b, 140, 10, 0, 640, 448, false), 1.0, 0.3);
+        const std::string said = b.r->report();
+        const Surface frame = b.r->surface(140), shadow = b.r->surface(504);
+        if (said.find(" 0 lost") == std::string::npos || frame.scale != g_scale || frame.h != 448 * g_scale || shadow.h != 128)
+            std::printf("FAIL: frame %u rows at %u, shadow %u rows; %s\n", unsigned(frame.h), unsigned(frame.scale), unsigned(shadow.h), said.c_str()), ++failures;
+    }
 }
 
 int main(int argc, char** argv) {

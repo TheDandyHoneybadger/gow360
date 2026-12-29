@@ -123,6 +123,7 @@ private:
     u32 tiles(u32 n, bool high = false);
     void restore(Target& t);
     void lose(Target& t);
+    void settle_drawn(u32 first, u32 last);
     const Image& copy_of(Target& t);
     const Image& alpha_of(Target& t);
     void quad(const State& s, const float at[4], const float uv[4], u32 colour, float z = 0, float fog = 1);

@@ -72,6 +72,7 @@ private:
     u64 vblanks_ = 0;
     u64 ticks_[3][prof::kZones] = {};
     std::uint64_t vu1_runs_[3] = {}, vu1_slow_ = 0;  // aot_stats() and aot_slow_ops() as last reported
+    u64 waited_[1 + static_cast<unsigned>(gs::SyncWhy::Count)] = {};  // the pipeline's waits, as last reported
     std::mutex watch_m_;
     std::condition_variable watch_cv_;
     std::unordered_map<u32, u32> seen_;  // how often the watching thread found each return address

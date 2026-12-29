@@ -17,15 +17,14 @@ namespace p3fes360 {
 using p3fes::kBigEndianHost;
 using p3fes::u128;
 
-// `n` bytes from one place to another, the bytes of each `Unit` of them turned round, or its 32-bit halves changed over.
-template <unsigned Unit, bool Halves = false>
+// `n` bytes from one place to another, the bytes of each `Unit` of them turned round.
+template <unsigned Unit>
 inline void turned_copy(void* to, const void* from, std::size_t n) {
     using namespace vec;
     auto* d = static_cast<std::uint8_t*>(to);
     const auto* s = static_cast<const std::uint8_t*>(from);
     const auto turn = [](U16 v) {
-        if constexpr (Halves) return (U16)__builtin_shufflevector((U4)v, (U4)v, 1, 0, 3, 2);
-        else if constexpr (Unit == 8) return __builtin_shufflevector(v, v, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
+        if constexpr (Unit == 8) return __builtin_shufflevector(v, v, 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
         else return __builtin_shufflevector(v, v, 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
     };
     for (; n >= 64; d += 64, s += 64, n -= 64) {
@@ -33,31 +32,37 @@ inline void turned_copy(void* to, const void* from, std::size_t n) {
         store16(d, a), store16(d + 16, b), store16(d + 32, c), store16(d + 48, e);
     }
     for (; n >= 16; d += 16, s += 16, n -= 16) store16(d, turn(load16(s)));
-    for (std::size_t i = 0; i < n; ++i) d[i] = s[Halves ? i ^ 4u : i ^ (Unit - 1u)];
+    for (std::size_t i = 0; i < n; ++i) d[i] = s[i ^ (Unit - 1u)];
 }
 
 // The quadwords VIF1 is being given, when they are still bytes in the game's memory.
 inline Own<const void*> g_raw_quads;
 
-// Quadwords as the stream of words VIF1 reads.
+// VIF1's stream stays the bytes it is in the game's memory all the way to VU1's: most of it is vertices, which go through
+// here only to be copied. What VIF1 itself reads of it, a word at a time, it reads by this.
+inline std::uint32_t stream_word(std::uint32_t w) {
+    if constexpr (kBigEndianHost) return __builtin_bswap32(w);
+    return w;
+}
+
+// Quadwords as that stream.
 inline const std::uint32_t* words_of(std::span<const u128> q) {
-    if constexpr (!kBigEndianHost) return reinterpret_cast<const std::uint32_t*>(q.data());
+    if (!kBigEndianHost || q.data() == g_raw_quads.get()) return reinterpret_cast<const std::uint32_t*>(q.data());
     static Own<std::vector<u128>> bufs;  // u128 for its alignment
     auto& buf = bufs.get();
     if (buf.size() < q.size()) buf.resize(q.size());
     auto* w = reinterpret_cast<std::uint32_t*>(buf.data());
-    if (q.data() == g_raw_quads.get()) turned_copy<4>(w, q.data(), q.size() * 16);
-    else turned_copy<8, true>(w, q.data(), q.size() * 16);
+    turned_copy<8>(w, q.data(), q.size() * 16);
     return w;
 }
 
-// The other way: `n` quadwords from a stream of words.
+// The other way: `n` quadwords from the stream.
 inline const u128* qwords_of(const std::uint32_t* w, std::size_t n) {
     if constexpr (!kBigEndianHost) return reinterpret_cast<const u128*>(w);
     static Own<std::vector<u128>> bufs;
     auto& buf = bufs.get();
     if (buf.size() < n) buf.resize(n);
-    turned_copy<8, true>(buf.data(), w, n * 16);
+    turned_copy<8>(buf.data(), w, n * 16);
     return buf.data();
 }
 

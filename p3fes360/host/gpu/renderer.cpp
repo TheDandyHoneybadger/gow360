@@ -171,13 +171,33 @@ u64 Renderer::clut_hash(const Texels& t) {
     return h.h;
 }
 
+// What a target holds is known once its draws have gone: if any wait that may be on these pages, now.
+void Renderer::settle_drawn(u32 first, u32 last) {
+    if (!count_) return;
+    const Target& t = *plan_.target;
+    if (last >= t.base && first < t.base + t.bw * ((t.h() + t.page_rows() - 1) / t.page_rows())) flush();
+}
+
 void Renderer::on_transfer_span(u32 psm, u32 bp, u32 bw, u32 x, u32 y, u32 n) {
     settle_clut();  // the one before this upload
     recheck_ = true;
     ++uploads_;
     const Layout l = layout(psm);
-    const u32 row = bp / 32 + y / l.ph * pages_across(l, bw), first = row + x / l.pw, last = row + (x + n - 1) / l.pw + (bp % 32 ? 1 : 0);
+    const u32 row = bp / 32 + y / l.ph * pages_across(l, bw);
+    u32 first = row + x / l.pw, last = row + (x + n - 1) / l.pw;
+    if (bp % 32) {
+        // A palette goes to the last blocks of its picture's pages. The page after those can be a shadow's, which is not
+        // to be lost for it: so block by block.
+        const u16* const at = row_offsets(psm, y);
+        u32 least = ~0u, most = 0;
+        for (u32 i = x & ~(l.bw - 1); i < x + n; i += l.bw) {
+            const u32 in = at[i & (l.pw - 1)], page = row + i / l.pw + (bp % 32 + (psm == 0x14 ? in >> 9 : in >> 8)) / 32;
+            least = std::min(least, page), most = std::max(most, page);
+        }
+        first = least, last = most;
+    }
     for (u32 p = first; p <= last; ++p) page_[p % 512] = uploads_;
+    settle_drawn(first, last);
     for (Target& t : targets_) {
         if (!t.owned || last < t.base || first >= t.base + t.pages()) continue;
         const u32 from = bp / 32 - t.base;
@@ -439,7 +459,8 @@ Renderer::Target* Renderer::target(u32 base, u32 bw, u32 psm, u32 rows) {
     t.bw = bw;
     t.psm = psm;
     const u32 w = std::clamp(bw, 1u, 16u) * 64, usual = bw >= 10 ? 448 : half(psm) ? 256 : bw * 64;
-    const u32 h = std::max(usual, std::min((rows + 31) & ~31u, w > 640 ? 448u : 512u));
+    // To clear a picture the game opens the scissor to all of the GS's space, which says nothing of how high it is.
+    const u32 h = rows > 512 ? usual : std::max(usual, std::min((rows + 31) & ~31u, w > 640 ? 448u : 512u));
     // Only the game's whole pictures are drawn finer, where one fits with its depth.
     u32 scale = w == 640 ? scale_ : 1;
     if (2 * tiles_of(w * scale, h * scale) > display_tile_) scale = 1;
@@ -593,6 +614,7 @@ bool Renderer::texture(const DrawState& ds, State& s, Constants& k) {
     k.alpha_vertex = !t.tcc || t.tfx == 2 ? 1 : 0;
 
     // A place something was drawn at, the last if several.
+    settle_drawn(bp / 32, bp / 32);
     Target* from = nullptr;
     for (Target& c : targets_)
         if (c.drawn && c.holds(bp / 32) && (!from || c.drawn > from->drawn)) from = &c;
