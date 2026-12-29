@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Puts the files of a mods folder into the disc's pieces that split_iso.py made. The disc image itself is only read.
 
-    python3 mods.py "Persona 3 FES.iso" PIECES MODS
+    python3 mods.py "Persona 3 FES.iso" PIECES MODS [BUTTONS]
 
 A mod keeps the disc's paths below a folder named DATA, BTL or BGM, at any depth: MODS/xbox/DATA/CAMP/X.SPR replaces that
 file, MODS/xbox/DATA/CAMP/Y.PAK/z.tmx (or .../CAMP/Y/z.tmx) the file z.tmx inside the archive Y.PAK. A file can't be larger
-than the one it replaces: the game's program knows every size. What an earlier run replaced is first put back."""
+than the one it replaces: the game's program knows every size. BUTTONS has the pictures of an Xbox 360 pad that take the
+place of the PlayStation's (buttons.py); a mod of the same file wins. What an earlier run replaced is first put back."""
 import pathlib
 import sys
 
+import buttons
 from split_iso import PIECE, SECTOR, program
 
 VOLUMES = {"DATA": "DATA.CVM", "BTL": "BTL.CVM", "BGM": "BGM.CVM"}
@@ -104,12 +106,13 @@ def write(pieces: pathlib.Path, at: int, data: bytes) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) != 4:
+    if len(sys.argv) not in (4, 5):
         raise SystemExit(__doc__)
-    image, pieces, mods = map(pathlib.Path, sys.argv[1:])
+    image, pieces, mods, *pad = map(pathlib.Path, sys.argv[1:])
     record = pieces / RECORD
     found = sorted(p for p in mods.rglob("*") if p.is_file()) if mods.is_dir() else []
-    if not found and not record.exists():
+    pad = [p for p in pad if p.is_dir()]
+    if not found and not pad and not record.exists():
         return
     if wrong := program(image)[0]:
         raise SystemExit(f"{image}: {wrong}")
@@ -119,7 +122,18 @@ def main() -> None:
             f.seek(at)
             write(pieces, at, f.read(size))
         done, ignored = [], 0
-        files = disc_files(f) if found else {}
+        files = disc_files(f) if found or pad else {}
+        swapped = buttons.changes(image, files, pad[0], pieces) if pad else []
+        for at, data, name in swapped:
+            done.append(f"{at} {len(data)} {name} (botões)\n")
+        if swapped:
+            record.write_text("".join(done), "utf-8")
+            for at, data, _ in swapped:
+                write(pieces, at, data)
+        if pad:
+            n = len({name for *_, name in swapped})
+            print(f"botões: os do Xbox 360 entraram em {n} arquivos do jogo (lista em botoes_trocados.txt)" if n else
+                  "botões: nenhum botão do PlayStation foi reconhecido no disco; as imagens ficam como são")
         for p in found:
             parts = tuple(x.upper() for x in p.relative_to(mods).parts)
             start = next((k for k, x in enumerate(parts[:-1]) if x in VOLUMES), None)
@@ -138,9 +152,9 @@ def main() -> None:
                 done.append(f"{where[0]} {where[1]} {shown}\n")
                 record.write_text("".join(done), "utf-8")  # before the pieces change, so a run cut short is put back too
                 write(pieces, where[0], data.ljust(where[1], b"\0"))
-    if done:
-        print(f"mods: {len(done)} arquivos trocados")
-    else:
+    if len(done) > len(swapped):
+        print(f"mods: {len(done) - len(swapped)} arquivos trocados")
+    if not done:
         record.unlink(missing_ok=True)
     if ignored:
         print(f"mods: {ignored} arquivos fora de uma pasta DATA, BTL ou BGM; ignorados")

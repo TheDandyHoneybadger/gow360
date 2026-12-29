@@ -72,8 +72,9 @@ if [ "$(cat "$OUT/.disco_ok" 2>/dev/null || true)" != "$MARK" ]; then
 	python3 "$SRC/tools/split_iso.py" "$ISO" "$OUT" || die "o disco nao serve, ou faltou espaco (o motivo esta acima)"
 	echo "$MARK" >"$OUT/.disco_ok"
 fi
-# Os arquivos da pasta mods entram nos pedacos do disco; o que sair dela volta a ser o original. A ISO nao muda
-PYTHONDONTWRITEBYTECODE=1 python3 "$SRC/tools/mods.py" "$ISO" "$OUT" "$SRC/mods" || echo "Os mods nao entraram (o motivo esta acima); sigo sem eles"
+# Os botoes do Xbox 360 (pasta botoes) tomam o lugar dos do PlayStation, e os arquivos da pasta mods entram nos pedacos do
+# disco; o que sair das duas pastas volta a ser o original. A ISO nao muda
+PYTHONDONTWRITEBYTECODE=1 python3 "$SRC/tools/mods.py" "$ISO" "$OUT" "$SRC/mods" "$SRC/botoes" || echo "Os botoes e os mods nao entraram (o motivo esta acima); sigo sem eles"
 
 step "3/7 Codigo do jogo (P3FES-Decompilation)"
 checkout "$WORK/decomp" https://github.com/C-GBL/P3FES-Decompilation "$DECOMP_REV"

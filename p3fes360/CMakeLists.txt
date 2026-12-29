@@ -244,6 +244,7 @@ p3_lib_test(gs_tests p3_gs ${BE}/tests/gs/gs_test_main.cpp ${BE}/tests/gs/test_g
   ${BE}/tests/gs/test_gs_tex.cpp ${BE}/tests/gs/test_gs_fast.cpp ${BE}/tests/gs/test_vif1.cpp ${BE}/tests/gs/test_gs_priv.cpp
   ${BE}/tests/gs/test_gs_output.cpp ${BE}/tests/gs/test_gs_stream.cpp ${BE}/tests/gs/test_gs_pipeline.cpp)
 add_test(NAME mods_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/mods.py)
+add_test(NAME buttons_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/buttons.py)
 p3_lib_test(draws_test p3_gs tests/draws.cpp)
 p3_lib_test(gpu_test p3_gpu tests/gpu.cpp)
 if(XSDK)  # the shaders, on xsdk's simulator

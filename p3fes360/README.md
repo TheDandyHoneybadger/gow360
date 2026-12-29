@@ -37,15 +37,35 @@ continuam em 4:3. Com `wide=0` no `p3fes.txt`, tudo volta a 4:3.
 
 ### Botões do Xbox 360
 
-O controle já responde como esperado (A é ×, B é ○, X é □, Y é △), mas os **desenhos** dos botões na tela são imagens do
-próprio jogo, e o port não as troca sozinho. O que o `.bat` faz é aplicar um mod que as troque:
+O controle responde assim: A é ×, B é ○, X é □, Y é △, LB e RB são L1 e R1, LT e RT são L2 e R2. Os desenhos na tela são os
+mesmos ícones do mhtri360, os do Xelu (pasta `botoes/xelu`).
+
+No jogo, esses desenhos fazem parte das imagens e da fonte, e não há lista de onde ficam. O passo 2 do `.bat` procura no disco
+os símbolos ○ × △ □ (e L1, R1, L2, R2 escritos num botão) pela forma e pela cor, e põe os ícones no lugar. Na fonte, que tem uma
+cor só, entra um círculo com a letra recortada. A procura leva alguns minutos e só é feita na primeira vez. No fim, ficam em
+`saida_xbox360`:
+
+* `botoes_trocados.txt`: o que foi trocado, arquivo por arquivo;
+* `botoes_trocados.png`: cada imagem antes e depois.
+
+**Isso foi testado com imagens feitas para o teste, não com o disco de verdade.** Um botão que o jogo desenhe de outro jeito, ou menor que uns
+18 pixels, pode ficar como era. Start, Select e o direcional não são trocados.
+
+* Para usar os seus ícones, ponha os `.png` na pasta `botoes` (o `LEIA-ME.txt` de lá explica os nomes).
+* Para voltar aos do PlayStation, tire a pasta `botoes` e rode o `.bat` de novo.
+* Depois de qualquer troca, copie os `p3fes.iso.*` outra vez. A sua ISO nunca é alterada.
+
+Ícones: "FREE Controller & Keyboard Prompts" de Nicolae (Xelu) Berbece, [Those Awesome Guys](https://thoseawesomeguys.com/prompts/), licença CC0.
+
+### Mods
 
 1. Ao lado do `p3fes360.bat`, crie a pasta `mods` e ponha nela a pasta do mod, já descompactada.
 2. Rode o `.bat` de novo. O passo 2 diz quantos arquivos entraram; copie os `p3fes.iso.*` outra vez.
 
 O mod precisa trazer arquivos do jogo, numa pasta `DATA`, `BTL` ou `BGM` como no disco (`DATA/CAMP/X.SPR`), ou de dentro de um
-pacote (`DATA/CAMP/Y.PAK/z.tmx`). Um arquivo maior que o original não entra. Pacotes de texturas do PCSX2 (`.png` ou `.dds` com
-nomes de letras e números) não servem. Tirando o mod da pasta e rodando de novo, os originais voltam. A sua ISO nunca é alterada.
+pacote (`DATA/CAMP/Y.PAK/z.tmx`). Um arquivo maior que o original não entra. Se um mod e os botões mexem no mesmo arquivo, vale o
+mod. Pacotes de texturas do PCSX2 (`.png` ou `.dds` com nomes de letras e números) não servem. Tirando o mod da pasta e rodando
+de novo, os originais voltam.
 
 ## Compilar e testar à mão (Linux ou WSL)
 

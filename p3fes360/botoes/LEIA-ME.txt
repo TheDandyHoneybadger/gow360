@@ -1,0 +1,6 @@
+Os ícones usados são os do Xelu, da pasta xelu. Para trocar algum, coloque aqui os seus ícones de botões, em .png, e rode o p3fes360.bat de novo.
+
+O nome do arquivo termina com o botão: A, B, X, Y, LB, RB, LT ou RT.
+Exemplos: "360 A.png", "360_LB.png", "ButtonIcon-Xbox360-X.png".
+
+Botão sem arquivo aqui sai com o do Xelu.
