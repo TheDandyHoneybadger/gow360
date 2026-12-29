@@ -1,4 +1,5 @@
 #include "machine.h"
+#include "vu1/ahead.h"
 #include "vu1/counts.h"
 
 #include "p3fes/vu1/vu1_aot.h"
@@ -12,6 +13,7 @@
 #include "p3fes_recomp_rt.h"
 #include "p3fes360/draws.h"
 #include "p3fes360/place.h"
+#include "p3fes360/skin.h"
 
 #include <utility>
 #include <algorithm>
@@ -235,6 +237,31 @@ std::string Machine::where_time_went() {
     return out;
 }
 
+Machine::Moment Machine::moment() const {
+    const prof::State* states[] = {&prof::g_prof, &prof::g_prof_threads[0], &prof::g_prof_threads[1]};
+    Moment m;
+    for (unsigned t = 0; t < kThreads; ++t) std::copy(states[t]->ticks, states[t]->ticks + prof::kZones, m.ticks[t]);
+    return m;
+}
+std::string Machine::since(const Moment& before) const {
+    const Moment now = moment();
+    std::string out;
+    for (unsigned t = 0; t < kThreads; ++t) {
+        u64 spent[prof::kZones], all = 0;
+        for (unsigned z = 0; z < prof::kZones; ++z) all += spent[z] = now.ticks[t][z] - before.ticks[t][z];
+        if (!all) continue;
+        out += (out.empty() ? "" : "; ") + std::string(kThreadNames[t]);
+        for (unsigned n = 0; n < 2; ++n) {
+            const unsigned z = static_cast<unsigned>(std::max_element(spent, spent + prof::kZones) - spent);
+            if (const u64 percent = (spent[z] * 100 + all / 2) / all; percent >= 5) out += " " + std::string(prof::zone_name(z)) + " " + std::to_string(percent) + "%";
+            spent[z] = 0;
+        }
+    }
+    char last[64];
+    std::snprintf(last, sizeof last, "; vu1 last in %08x", static_cast<unsigned>(vu1::detail::g_aot_cur_va));
+    return out + last;
+}
+
 std::string Machine::busiest() { return most_seen(seen_, looks_); }
 std::string Machine::busiest_vu1() {
     std::string out = most_seen(seen_vu1_, looks_vu1_);
@@ -242,6 +269,11 @@ std::string Machine::busiest_vu1() {
     const u32 undone = ::p3fes360::g_vu1_undone, careful = ::p3fes360::g_vu1_careful;
     out += "; " + std::to_string(undone - undone_) + " blocks undone, " + std::to_string(careful - careful_) + " run carefully";
     undone_ = undone, careful_ = careful;
+    const SkinCounts& c = g_skin;
+    out += "; bones " + std::to_string(c.bones - skin_.bones) + " (" + std::to_string(c.bones_left - skin_.bones_left) + " the game's way), keyframes " +
+           std::to_string(c.keys - skin_.keys) + " (" + std::to_string(c.keys_left - skin_.keys_left) + ")";
+    skin_ = c;
+    if (const std::string ahead = translated_ahead(); !ahead.empty()) out += "; " + ahead;
     return out;
 }
 
@@ -293,7 +325,17 @@ hle::RunResult Machine::run() {
             }
         });
     }
+    std::thread translate;
+    std::atomic<bool> stop{false};
+    if (opt_.translate_on >= 0)
+        translate = std::thread([this, &stop] {
+            place_worker(static_cast<unsigned>(opt_.translate_on));
+            while (!stop.load(std::memory_order_relaxed))
+                if (!translate_ahead()) std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        });
     const hle::RunResult r = kernel_->run_until(nullptr);
+    stop = true;
+    if (translate.joinable()) translate.join();
     if (watch.joinable()) {
         {
             const std::lock_guard lock(watch_m_);

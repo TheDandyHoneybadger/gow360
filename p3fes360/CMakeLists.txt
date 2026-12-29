@@ -51,6 +51,8 @@ set(K ${D}/runtime/hle/kernel)
 if(XSDK)
   target_sources(p3_core PRIVATE compat/xenon_tls.cpp)
   target_compile_definitions(p3_common INTERFACE P3FES360_XENON=1)
+  # A word of zeros after each function, where Xenia stops reading it.
+  target_compile_options(p3_common INTERFACE "SHELL:-wrapper \"${Python3_EXECUTABLE},${CMAKE_SOURCE_DIR}/cmake/ends.py\"")
   target_link_options(p3_core INTERFACE -Wl,-u,p3fes360_thread_exit_order)
 endif()
 add_library(p3_kernel STATIC
@@ -90,7 +92,7 @@ add_library(p3_gs STATIC
   ${BE}/gs/gs_mem.cpp ${BE}/gs/gs_core.cpp ${BE}/gs/gs_raster.cpp ${BE}/gs/gs_stream.cpp ${BE}/gs/vif1.cpp
   ${BE}/gs/gs_pipeline.cpp ${G}/gs_raster_ref.cpp ${G}/gs_priv.cpp ${G}/gs_output.cpp ${G}/gif.cpp ${G}/gs_system.cpp
   ${G}/gs_state.cpp ${G}/gs_selftest.cpp ${G}/gs_ops.cpp
-  ${V}/vu1_decode.cpp ${V}/vu1_qtiming.cpp compat/draws.cpp compat/compose.cpp compat/meshes.cpp ${BE}/vu1/vu1_interp.cpp ${BE}/vu1/vu1_aot.cpp
+  ${V}/vu1_decode.cpp ${V}/vu1_qtiming.cpp compat/draws.cpp compat/compose.cpp compat/meshes.cpp compat/vu1/again.cpp compat/vu1/ahead.cpp ${BE}/vu1/vu1_interp.cpp ${BE}/vu1/vu1_aot.cpp
   ${BE}/vu1/vu1_profile.cpp)
 target_include_directories(p3_gs PUBLIC ${G} ${V})
 

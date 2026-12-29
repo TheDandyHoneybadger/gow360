@@ -7,9 +7,9 @@ Camada big-endian para rodar no Xenon o código do
 inicia com a cópia do usuário no PC e no Xenia. Com o desenho pela GPU, a abertura e os menus rodaram a 100% da velocidade
 no Xenia; depois os filmes também chegaram a 100%, e o 3D da tela inicial foi a 28 a 30 dos 30 quadros por segundo. Já no
 dormitório ele caiu para 23, com metade do tempo do jogo à espera do VU1. Contra isso vieram as malhas sem o VU1
-(`compat/meshes.cpp`, abaixo) e, depois, o jogo deixou de esperar o VU1 a cada quadro. Uma sala de aula cheia ainda ficou em
-23; as mudanças feitas por causa dela (fila maior, malhas divididas entre duas threads, menos cópias) ainda não foram medidas
-no jogo. Num console ainda não foi testado.
+(`compat/meshes.cpp`, abaixo) e, depois, o jogo deixou de esperar o VU1 a cada quadro. Numa partida longa no Xenia sobraram
+travadas nas mudanças de tela e quedas nas cenas cheias, com a thread do jogo a 97 a 99%. O que foi feito contra as duas
+(`cmake/ends.py`, `compat/vu1/ahead.cpp` e `compat/skin.cpp`, abaixo) ainda não foi medido no jogo. Num console ainda não foi testado.
 
 Aqui só há código nosso. O decomp não declara licença para o próprio código, então nada dele é copiado: o
 `prepare.py` adapta os arquivos necessários a partir do **seu** checkout, na pasta de build. O jogo também vem da sua
@@ -126,7 +126,8 @@ CPU e GPU são medidas em separado. `[profile] at work:` dá a porcentagem do te
 quem está mais perto de 100% é quem segura os quadros. `[gpu time]` divide a GPU em sombras e telas pequenas, opacos, misturados,
 cópias e montagem da tela final, e conta os desenhos, as trocas de shader e as cópias. A GPU avisa o que começou por uma
 palavra na memória, olhada a cada 2 ms. No Xenia, isso mede a thread que traduz os comandos do console, que é
-onde os desenhos custam CPU, e não a placa de vídeo do PC. `[gpu]` diz quantos lotes, triângulos e vértices cada imagem levou.
+onde os desenhos custam CPU, e não a placa de vídeo do PC. `[stall]` aponta cada quadro que levou mais de 100 ms, o que cada
+thread fazia e o programa do VU1 em uso. A linha `vu1 runs` também conta ossos e quadros-chave, entre parênteses os que o código original do jogo teve de calcular. `[gpu]` diz quantos lotes, triângulos e vértices cada imagem levou.
 
 Back+Start+LB+RB por 2 segundos sai do jogo. Um `p3fes.txt` opcional, com uma opção por linha, muda o resto:
 
@@ -232,16 +233,26 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
 - `host/gpu/renderer.cpp`, sombras: o jogo põe paletas nos últimos blocos antes de uma sombra. O port via a página inteira
   como reescrita e jogava a sombra fora; e, se ela ainda estava na fila, procurava-a na memória, onde só havia restos: as
   listras coloridas que piscavam no chão. A última cena do `gpu_test` repete os dois casos.
-- `compat/skin.cpp`: as matrizes dos ossos de um modelo, a multiplicação de matrizes do RenderWare e a passagem dos ossos de um
-  quadro-chave da animação ao próximo, que ocupavam boa parte do código do jogo numa cena. Os ossos de um modelo vão todos
-  numa chamada, menos o último, que deixa os registradores como o jogo os deixaria. Arredonda ao mais próximo, então os últimos bits diferem do PS2 (até 2 em 10 milhões, no teste).
+- `compat/skin.cpp`: as matrizes dos ossos de um modelo, a multiplicação de matrizes do RenderWare, a passagem dos ossos de um
+  quadro-chave da animação ao próximo e a matriz de cada um, que ocupavam até um terço do código do jogo numa cena cheia. Os ossos
+  de um modelo vão todos numa chamada, menos o último, que deixa os registradores como o jogo os deixaria. No JIT do Xenia, num
+  PC de teste, 64 ossos levam 7 microssegundos; pelas instruções do jogo, 242. Uma versão anterior já fazia isso, mas recusava toda matriz
+  com um número minúsculo, e as do jogo têm um: as marcas guardadas ao lado da primeira linha. Também só cobria um formato de
+  animação que os modelos quase não usam. Arredonda ao mais próximo, então os últimos bits diferem do PS2 (até 3 em um milhão, no teste).
+- `cmake/ends.py`: o Xenia traduz uma função do console na primeira vez que ela roda, e acha o fim dela lendo adiante. Um salto
+  para outra função ele toma por um interno, e traduz tudo o que há no meio: os programas do VU1, feitos de funções que saltam umas para
+  as outras, davam uns 10 segundos de tradução cada um, sempre ao aparecer pela primeira vez, numa mudança de tela. Uma palavra de zeros depois de
+  cada função o faz parar ali. Com programas inventados do mesmo tamanho, no JIT do Xenia, quatro caíram de 42,8 para 1 segundo.
+- `compat/vu1/ahead.cpp`: no console, uma thread na thread de hardware 1 passa por todos os blocos dos programas mais usados logo no
+  início, sem executar nada, para que o Xenia já os tenha traduzidos quando o jogo os pedir. Se o jogo pede outro, ele passa à frente.
+  O `vu1_looks_test` confere que nada muda no VU1. O log diz quantos ficaram prontos.
 - `overlay/p3fes360/unpack.h`: os dados que o VIF1 desempacota para o VU1, em vetores; o `unpack_test` compara com as regras.
   Eles vão da memória do jogo à do VU1 sem trocar a ordem dos bytes; antes trocavam duas vezes, com uma cópia a mais.
 - O medidor de tempo do log lia o relógio a cada mudança de tarefa, dezenas de vezes por malha. No JIT do Xenia, o caminho de
   uma malha pelo DMA e pelo VIF1, na thread do jogo, levava 5,6 microssegundos com ele e 1,9 sem. Agora outra thread olha, a cada
   2 ms, o que cada uma faz, e o caminho leva de 1,6 a 1,8 com a medição ligada.
   O VIF1 lê cada pedaço direto da memória do jogo, e o `dma_vif1_test` compara o que sai com o caminho antigo, comando a comando.
-- No console: jogo na thread de hardware 0, VU1 na 2, imagem na 3, GS na 4 e som na 5. Num filme, as threads 2 a 5 ajudam a decodificar.
+- No console: jogo na thread de hardware 0, VU1 na 2, imagem na 3, GS na 4, som na 5 e a tradução adiantada na 1. Num filme, as threads 2 a 5 ajudam a decodificar.
 
 ## Resultados
 

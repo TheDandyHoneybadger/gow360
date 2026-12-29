@@ -315,9 +315,10 @@ P3_VEC V calc(Op op, V acc, V a, V b) noexcept {
 }
 
 // The dest lanes of an operation by the interpreter's arithmetic. An overflow sets the sticky bit OS.
-static __attribute__((noinline, cold, unused)) V again(Op op, u32 dest, V acc, V a, V b, u32& status) noexcept {
+template <bool Exact>
+__attribute__((noinline, cold)) V do_again(Op op, u32 dest, V acc, V a, V b, u32& status) noexcept {
     ++detail::g_aot_slow_ops;
-    if constexpr (!kExact) {
+    if constexpr (!Exact) {
         // Most often it is an unused bone's row times a weight of zero, which is zero.
         if (op != Op::Add) {
             const V zero = (V)(((a & kExpV()) == 0u) | ((b & kExpV()) == 0u));
@@ -341,6 +342,33 @@ static __attribute__((noinline, cold, unused)) V again(Op op, u32 dest, V acc, V
     }
     return r;
 }
+inline __attribute__((noinline, cold)) V do_q_again(bool root, u32 a, u32 b, u32& status) noexcept {
+    const fp::Result r = root ? fp::rsqrt(a, b) : fp::div(a, b);
+    if (r.invalid) status |= 0x20u;
+    return splat(r.value);
+}
+// Calls of those are many and seldom made. On the PowerPC compat/vu1/again.cpp saves every register around them, so that
+// a block, which holds its program's in all there are, need not: that took three quarters of a careful block's code, and
+// of the time Xenia takes to translate it. (r12: the linker's, on the way to a function too far for a jump.)
+inline constexpr u32 kDiv = 4, kRsqrt = 5;  // after those of Op
+#if defined(__ALTIVEC__)
+P3_VEC V far(u32 what, V acc, V a, V b, u32& status) noexcept {
+    register __vector unsigned int v2 __asm__("v2") = (__vector unsigned int)acc;
+    register __vector unsigned int v3 __asm__("v3") = (__vector unsigned int)a;
+    register __vector unsigned int v4 __asm__("v4") = (__vector unsigned int)b;
+    register u32 r3 __asm__("r3") = what | (kExact ? 0x100u : 0u);
+    register u32* r4 __asm__("r4") = &status;
+    __asm__("bl p3fes360_vu1_again" : "+v"(v2) : "v"(v3), "v"(v4), "r"(r3), "r"(r4)
+            : "lr", "ctr", "r12", "xer", "cr0", "cr1", "cr5", "cr6", "cr7", "memory", "fr0", "fr1", "fr2", "fr3", "fr4", "fr5", "fr6", "fr7", "fr8",
+              "fr9", "fr10", "fr11", "fr12", "fr13");
+    return (V)v2;
+}
+P3_VEC V again(Op op, u32 dest, V acc, V a, V b, u32& status) noexcept { return far(static_cast<u32>(op) | dest << 4, acc, a, b, status); }
+P3_VEC V q_again(VU1State& s, bool root, V a, V b) noexcept { return far(root ? kRsqrt : kDiv, a, a, b, s.status); }
+#else
+P3_VEC V again(Op op, u32 dest, V acc, V a, V b, u32& status) noexcept { return do_again<kExact>(op, dest, acc, a, b, status); }
+P3_VEC V q_again(VU1State& s, bool root, V a, V b) noexcept { return do_q_again(root, a[0], b[0], s.status); }
+#endif
 template <u32 D>
 P3_VEC V fmac(Op op, V acc, V a, V b, u32& status) noexcept {
     if constexpr (kExact) return again(op, D, acc, a, b, status);
@@ -553,18 +581,13 @@ inline void enter(const VU1State& s, Ctx& c) noexcept {
 P3_VEC bool moderate(V x) noexcept {
     return !any((x & kAbsV()) - 0x0D800000u > splat(0x71800000u - 0x0D800000u));
 }
-static __attribute__((noinline, cold, unused)) V q_again(VU1State& s, bool root, u32 a, u32 b) noexcept {
-    const fp::Result r = root ? fp::rsqrt(a, b) : fp::div(a, b);
-    if (r.invalid) s.status |= 0x20u;
-    return splat(r.value);
-}
 template <int A, int B>
 P3_VEC void div_q(VU1State& s, Q& q, u32 t, V fs, V ft, u32 delay) noexcept {
     flush_q(q);
     s.status &= ~0x30u;
     const V a = bc<A>(fs), b = bc<B>(ft);
     if (kExact || __builtin_expect(!moderate(b) || out_of_range(a), 0)) {
-        set_q(q, q_again(s, false, lane<A>(fs), lane<B>(ft)), t + delay);
+        set_q(q, q_again(s, false, a, b), t + delay);
         return;
     }
 #if defined(__ALTIVEC__)
@@ -579,7 +602,7 @@ P3_VEC void div_q(VU1State& s, Q& q, u32 t, V fs, V ft, u32 delay) noexcept {
 #else
     const V r = (V)(F(vflush(a)) / F(b));
 #endif
-    set_q(q, __builtin_expect(out_of_range(r), 0) ? q_again(s, false, lane<A>(fs), lane<B>(ft)) : r, t + delay);
+    set_q(q, __builtin_expect(out_of_range(r), 0) ? q_again(s, false, a, b) : r, t + delay);
 }
 // In a fast block: what is no ordinary division is left to the careful one.
 template <int A, int B, int N, int W, bool K>
@@ -627,7 +650,7 @@ P3_VEC void rsqrt_q(VU1State& s, Q& q, u32 t, V fs, V ft, u32 delay) noexcept {
         }
     }
 #endif
-    set_q(q, q_again(s, true, lane<A>(fs), lane<B>(ft)), t + delay);
+    set_q(q, q_again(s, true, bc<A>(fs), bc<B>(ft)), t + delay);
 }
 template <int A, int B, int N, int W, bool K>
 P3_VEC void rsqrt_q(Guard<false, N, W, K>&, VU1State& s, Q& q, u32 t, V fs, V ft, u32 delay) noexcept { rsqrt_q<A, B>(s, q, t, fs, ft, delay); }

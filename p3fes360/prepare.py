@@ -483,7 +483,8 @@ inline void look(State& s) noexcept {
     t = sub(t, r"\nu64 fnv1a\(.*?\n\}\n", "\n", 1, name)
     t = sub(t, r"std::memcmp\((v\.outside\.data\(\), out, n|m, p\.image, p\.pairs \* 8u)\) == 0", port + r"same_bytes(\1)", 2, name)
     t = sub(t, r"std::memcmp\(m, p\.image, 8\) != 0", f"!{port}same_8(m, p.image)", 1, name)
-    save("vu1/vu1_aot.cpp", '#include "bytes.h"\n' + t)
+    t = sub(t, r"(    cached_ = best;\n)(    return cached_;)", r"\1    if (best) ::p3fes360::g_vu1_wanted.store(best, std::memory_order_relaxed);\n\2", 1, name)
+    save("vu1/vu1_aot.cpp", '#include "bytes.h"\n#include "vu1/ahead.h"\n' + t)
     # What the hand-written meshes (compat/meshes.cpp) are held against.
     name = "runtime/native/g3_model.cpp"
     t = sub(load(name), r"std::memcpy\((w, p, 16|out, data|&v, data|&w, p \+ i|&head, micro|&f, s\.data|&flags, s\.data|s\.data)", guest + r"\1", 8, name)
@@ -504,6 +505,13 @@ inline void look(State& s) noexcept {
     t = sub(t, r"return bail\(s, b \*", "return bail(s, c, b *", 1, name)
     t = sub(t, r"c\.host_csr = csr\.saved;", r"c.host_csr = csr.saved;\\n    enter(s, c);", 1, name)
     t = sub(t, r"AotHost& host, Ctx& c\)", "AotHost& host, Ctx& __restrict c)", 1, name)
+    # Without a step to take a program has both versions of the block at that pair called, and does nothing else
+    # (compat/vu1/ahead.cpp).
+    t = sub(t, r'(        // driver\n)(        o << "AotResult run_" << va << [^\n]*\n)', r"""\1        o << "static __attribute__((noinline, cold)) void ready_" << va << "(VU1State& s, AotHost& host, u32 b) {\\n    Ctx c;\\n    switch (b) {\\n";
+        for (u32 k : labels) o << "    case " << k << ": blk_" << va << "_" << k << "<true>(s, host, c); blk_" << va << "_" << k << "<false>(s, host, c); break;\\n";
+        o << "    }\\n}\\n";
+\2        o << "    if (!limit) {\\n        ready_" << va << "(s, host, (start_pc & kMicroMask) >> 3);\\n        return AotResult{false, 0};\\n    }\\n";
+""", 1, name)
     t = sub(t, r"(cl_w = false, mac_w = false)", r"\1, q_used = false", 1, name)
     t = sub(t, r"(        const Fp& f = loop \? full : sofar;\n        std::string r;\n)", r'\1        if (f.q_used) r += "c.qs = q; ";\n', 1, name)
     t = sub(t, r"(\n        // Q read\n)", r"""\1        if (detail::reads_q(u) || (!d.i && (l.op == LowerOp::DIV || l.op == LowerOp::RSQRT || l.op == LowerOp::WAITQ)))
@@ -788,15 +796,20 @@ struct near {
             r"\1    if (::p3fes360::frame_mix(ctx, a0.u(), a1.u(), a2.u(), gp.u() - 32728u)) {\n        charge(ctx, 77);\n        return;\n    }\n", 1, name)
     # All of a model's but the last at one go, and its matrices copied by vectors: as the bones in mesh.cpp.
     t = sub(t, r"(\n +for \(;;\) \{\n +// 0x004b7450\n)", """
-            if (ctx.memory->read<u32>(s0.u() + anim::kItpInterpolateCB) == 0x35A3F0u) {
+            if (const u32 mix = ctx.memory->read<u32>(s0.u() + anim::kItpInterpolateCB); mix == 0x4F7560u || mix == 0x464850u) {
                 lwc1(f12, s0, anim::kItpTime);
-                const Gpr gp{ctx, 28};
-                const u32 size = ctx.memory->read<u32>(s0.u() + anim::kItpFrameSize);
-                const u32 done = ::p3fes360::frame_mixes(ctx, s2.u(), size, s1.u(), gp.u() - 32728u);
-                charge(ctx, 119 * done);  // of each: the turn's here, and all of sub_35A3F0's
+                const u32 size = ctx.memory->read<u32>(s0.u() + anim::kItpFrameSize), of = ctx.memory->read<u32>(s0.u() + anim::kItpAnim);
+                u32 cycles = 0;
+                const u32 done = ::p3fes360::key_frames(ctx, s2.u(), size, s1.u() - 1, ctx.memory->read<u32>(of + anim::kAnmCustomData), mix == 0x4F7560u, cycles);
+                charge(ctx, 13 * done + cycles);
                 s2 = addiu(s2, size * done);
                 s3 = addiu(s3, done);
             }\\1""", 1, name)
+    for f, first, packed in (("4F7560", 10, "true"), ("464850", 39, "false")):
+        t = sub(t, rf"(\nvoid sub_{f}\((?s:.*?)enter\(ctx, {first}\);[^\n]*\n)",
+                rf"\1    if (u32 cycles = 0; ::p3fes360::key_frames(ctx, a0.u(), 36, 1, a3.u(), {packed}, cycles)) {{\n        charge(ctx, cycles - {first});\n        return;\n    }}\n", 1, name)
+    t = sub(t, r"(\n +)(if \(v1 == v0\) \{\n +// 0x004673a0\n)",
+            r"\1if ((v0.u() == 0x464760u || v0.u() == 0x4F7470u) && ::p3fes360::frame_matrix(ctx, sp.u() + 0xE0, s0.u())) {\1    charge(ctx, 63);\1} else \2", 1, name)
     t = sub(t, r"(?s)\n( +)for \(;;\) \{\n( +// 0x004(?:674d8|671f4)\n +charge\(ctx, 8\);\n.*?backedge\(ctx\);\n)\1\}\n",
             r"\n\1if (::p3fes360::matrix_copy(ctx, a1.u(), a2.u())) {\n\1    charge(ctx, 64);\n\1    lw(v1, a2, 56);\n\1    lw(v0, a2, 60);\n"
             r"\1    a0 = 0;\n\1    a1 = addiu(a1, 64);\n\1    a2 = addiu(a2, 64);\n\1} else {\n\1for (;;) {\n\2\1}\n\1}\n", 2, name)

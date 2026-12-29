@@ -12,6 +12,7 @@
 #include "p3fes/hle/sif/sif.h"
 #include "p3fes/ipu/ipu_system.h"
 #include "p3fes/prof.h"
+#include "p3fes360/skin.h"
 
 #include <condition_variable>
 #include <functional>
@@ -33,6 +34,7 @@ struct MachineOptions {
     unsigned gs_threads = 0;  // GsPipelineOptions::threads
     std::vector<unsigned> raster_on;  // a thread that helps the GS draw for each: the console's hardware thread it runs on
     std::vector<unsigned> movies_on;  // the same for those that help to decode a movie
+    int translate_on = -1;            // where one runs that has VU1's programs translated before they are used (Xenia); -1: none
     int watch_on = -1;                // where a thread runs that looks at what the game does, for the log; -1: none
     std::function<void()> look;       // called at each of those looks; may be empty
     float aspect = 0;                 // of the picture the game's cameras are to fill; 0: its own 4:3
@@ -54,6 +56,12 @@ public:
     static constexpr unsigned kThreads = 3;
     static constexpr const char* kThreadNames[kThreads] = {"game", "vu1", "gs"};
     unsigned busy(unsigned thread) const { return busy_[thread]; }  // percent of that time each worked, not waited
+    // What each was found doing most between two moments, for a stall. Needs watch_on.
+    struct Moment {
+        u64 ticks[kThreads][prof::kZones] = {};
+    };
+    Moment moment() const;
+    std::string since(const Moment& before) const;
     // The functions of the game running most since then, by the address each was called from. Needs watch_on.
     std::string busiest();
     std::string busiest_vu1();
@@ -85,6 +93,7 @@ private:
     std::unordered_map<u32, u32> seen_vu1_;  // and each VU1 program, by its address in the game's file
     std::string most_seen(std::unordered_map<u32, u32>& seen, u32& count);
     u32 looks_vu1_ = 0, undone_ = 0, careful_ = 0;
+    SkinCounts skin_{};
     bool watching_ = false;
     std::unique_ptr<EEMemory> mem_;
     std::unique_ptr<EEContext> ctx_;

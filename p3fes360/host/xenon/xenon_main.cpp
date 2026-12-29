@@ -5,7 +5,8 @@
 //   p3fes.log   what happened
 // Hold Back + Start + LB + RB for two seconds to leave.
 //
-// The console's six hardware threads: the game on 0, VU1 on 2, the GS rasteriser on 4, the screen on 3, sound on 5.
+// The console's six hardware threads: the game on 0, VU1 on 2, the GS rasteriser on 4, the screen on 3, sound on 5, what has VU1's
+// programs translated ahead on 1.
 #include "gpu/renderer.h"
 #include "machine.h"
 #include "p3fes/gs/gs_output.h"
@@ -200,12 +201,22 @@ public:
         leave_since_ = leave ? (leave_since_ ? leave_since_ : t0) : 0;
         if ((leave_since_ && t0 - leave_since_ > 2'000'000) || (s_.vblanks && time.vblanks >= s_.vblanks)) m_.kernel().request_stop();
         picture(time.vblanks);
+        stall(time.vblanks);
         if (!s_.unpaced) wait(time.cycles);
         waited_ += now_us() - t0;
         report(time.cycles, time.vblanks);
+        before_ = m_.moment();
+        before_at_ = now_us();
     }
 
 private:
+    // Says of a blank that took a tenth of a second or more what the threads did meanwhile.
+    void stall(u64 vblanks) {
+        const u64 took = before_at_ ? now_us() - before_at_ : 0;
+        if (took < 100'000 || ++stalls_ > 10) return;
+        std::printf("[stall] blank %llu: %llu ms; %s\n", static_cast<unsigned long long>(vblanks), static_cast<unsigned long long>(took / 1000), m_.since(before_).c_str());
+    }
+
     // The picture shown, at every flip and at least every other blank, composed after the drawing queued before it.
     void picture(u64 vblanks) {
         gs::GsSystem& gs = m_.gs();
@@ -293,6 +304,7 @@ private:
         said_ = t;
         said_cycles_ = cycles;
         waited_ = drawing_ = 0;
+        stalls_ = 0;
     }
 
     static constexpr u64 kEeHz = 294'912'000;
@@ -303,6 +315,9 @@ private:
     unsigned since_ = 0;
     u64 movie_ = 0, movie_at_ = 0;  // the pictures of movies there were, and when the last came
     u64 drawing_ = 0;
+    p3fes360::Machine::Moment before_;  // the last blank
+    u64 before_at_ = 0;
+    unsigned stalls_ = 0;  // since the last report
     std::mutex m_done_;
     std::condition_variable composed_;
     gs::Frame picture_;  // the GS's thread's
@@ -358,6 +373,7 @@ int main() {
     o.movies_on = {2, 4, 3, 5};  // during a movie VU1 and the GS have next to nothing to do
     static p3fes360::Xenos gpu;
     o.watch_on = 5;
+    o.translate_on = 1;
     o.look = [] { gpu.look(); };
     o.log = [](const std::string& line) { std::printf("%s\n", line.c_str()); };
     o.on_vblank = [&] { pacer.tick(); };

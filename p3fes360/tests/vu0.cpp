@@ -8,11 +8,13 @@
 #include "p3fes_recomp_rt.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
 #include <memory>
 #include <random>
+#include <vector>
 
 using namespace p3fes;
 namespace vu0 = p3fes::ee::vu0;
@@ -100,6 +102,10 @@ TEST_CASE("a bone's matrix is the game's but for the last bits") {
                 put(kBone + i * 16 + j * 4, ee::fpu::bits(m[0][i][j])), put(kInverse + i * 16 + j * 4, ee::fpu::bits(m[1][i][j]));
                 c->vu0.vf[13 + i][j] = ee::fpu::bits(m[2][i][j]);
             }
+        if (k % 4 > 1)  // the flags of its matrices, and what a sine leaves of zero
+            for (u32 at : {kBone, kInverse}) put(at + 12, 3), put(at + 4 * (g() % 3), k % 8 > 3 ? 0x24000001u : 0x00000007u), put(at + 28, 0xCDCDCDCDu * (at == kBone));
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) m[0][i][j] = j == 3 ? 0 : get(kBone + i * 16 + j * 4), m[1][i][j] = get(kInverse + i * 16 + j * 4);
         REQUIRE(p3fes360::skin_step(*c, kBone, kInverse, kOut, world));
         const auto product = [](const auto& a, const auto& b, double (&r)[4][4], double (&size)[4][4]) {
             for (int i = 0; i < 4; ++i)
@@ -120,7 +126,7 @@ TEST_CASE("a bone's matrix is the game's but for the last bits") {
         product(a2, s1, big, unused);
         for (int i = 0; i < 4; ++i)
             for (int j = 0; j < 4; ++j)
-                REQUIRE(std::fabs(get(kOut + i * 16 + j * 4) - (world ? all : local)[i][j]) <= (world ? big : s1)[i][j] * 1e-6);
+                REQUIRE(std::fabs(get(kOut + i * 16 + j * 4) - (world ? all : local)[i][j]) <= (world ? big : s1)[i][j] * 1e-6 + 1e-9);
     }
     // RwMatrixMultiply: every bit but the last few of the numbers, onto one of its own matrices too.
     for (int k = 0; k < 2000; ++k) {
@@ -185,7 +191,8 @@ TEST_CASE("a bone's matrix is the game's but for the last bits") {
         const bool world = k & 1;
         for (u32 i = 0; i < count * 16; ++i) put(kMany + i * 4, ee::fpu::bits(value())), put(kMany2 + i * 4, ee::fpu::bits(value()));
         for (u32 i = 0; i < (count + 1) * 16; ++i) put(kTo + i * 4, 0xCAFEF00Du), put(kTo2 + i * 4, 0xCAFEF00Du);
-        if (odd < count) put((k & 4 ? kMany : kMany2) + odd * 64 + 4 * (g() % 16), 0x7FC00000u);
+        if (odd < count) put((k & 4 ? kMany : kMany2) + odd * 64 + 16 * (g() % 4) + 4 * (g() % 3), 0x7FC00000u);
+        put(kMany + 12, 3), put(kMany2 + 12, 3);
         for (int i = 0; i < 4; ++i)
             for (int j = 0; j < 4; ++j) c->vu0.vf[13 + i][j] = ee::fpu::bits(value());
         const u32 done = p3fes360::skin_bones(*c, kMany, kMany2, kTo, kTo + count * 64, world);
@@ -195,28 +202,83 @@ TEST_CASE("a bone's matrix is the game's but for the last bits") {
     }
     CHECK(p3fes360::skin_bones(*c, kMany, kMany2, kMany + 64, kMany + 64 * 9, false) == 0);  // onto its own
     CHECK(p3fes360::skin_bones(*c, kMany, kMany2, kTo, kTo + 100, false) == 0);
-    for (int k = 0; k < 400; ++k) {
-        const u32 count = 1 + g() % 40, size = 64 + 4 * (g() % 4), apart = k % 4 == 0 ? g() % count : count, limit = 0x160000;
-        put(limit, ee::fpu::bits(0.5f));
-        c->fpr[12] = ee::fpu::bits(static_cast<float>(g() % 1001) / 1000);
+    // The keys of RpHAnim, packed and plain, against the same in doubles; one at a time gives the bytes that many do.
+    unsigned far_ones = 0, turned_ones = 0;
+    for (int k = 0; k < 3000; ++k) {
+        const bool packed = k & 1;
+        const u32 count = 1 + g() % 9, size = 36 + 4 * (g() % 3), bytes = packed ? 24 : 36, custom = 0x160000, odd = k % 16 < 2 ? g() % count : count;
+        const float time = static_cast<float>(g() % 3000) / 100;
+        c->fpr[12] = ee::fpu::bits(time);
+        float of[6];
+        for (int i = 0; i < 6; ++i) of[i] = k % 5 ? value() : 0, put(custom + i * 4, ee::fpu::bits(of[i]));
+        std::vector<std::array<double, 7>> want(count);
         for (u32 n = 0; n < count; ++n) {
-            float f[2][10] = {};
-            for (int i = 4; i < 10; ++i) f[0][i] = value(), f[1][i] = value();
-            f[0][g() % 4] = 1;
-            for (int i = 0; i < 4; ++i) f[1][i] = n == apart ? 0 : k & 1 ? -f[0][i] : f[0][i];
+            const u32 a = kMany + n * bytes, b = kMany2 + n * bytes;
+            const float before = static_cast<float>(g() % 100) / 100, after = static_cast<float>(1 + g() % 100) / 100, ta = time - before, tb = time + after;
+            put(a + 4, ee::fpu::bits(ta)), put(b + 4, ee::fpu::bits(n == odd ? ta : tb));
+            double q[2][4], v[2][3], size2[2] = {}, dot = 0;
+            const double spread = k % 3 == 0 ? 2 : k % 3 == 1 ? 0.3 : 0.02;
+            for (int i = 0; i < 4; ++i) q[0][i] = value() / 143, q[1][i] = q[0][i] + spread * value() / 143;
+            for (int e = 0; e < 2; ++e)
+                for (int i = 0; i < 4; ++i) size2[e] += q[e][i] * q[e][i];
+            const bool turn = g() % 2;
+            for (int e = 0; e < 2; ++e)
+                for (int i = 0; i < 7; ++i) {
+                    float x = static_cast<float>(i < 4 ? q[e][i] / std::sqrt(size2[e]) * (e && turn ? -1 : 1) : value() / 143);
+                    if (g() % 16 == 0 && i >= 4) x = 0;
+                    if (packed) {
+                        u32 h = 0;
+                        const u32 w = ee::fpu::bits(x);
+                        if ((w & 0x7FFFFFFFu) >= 0x38000000u) h = (((w & 0x7FFFFFFFu) - 0x38000000u) >> 12) | (w >> 31 << 15);
+                        else h = w >> 31 << 15;
+                        x = h & 0x7FFF ? std::bit_cast<float>(((h & 0x8000) << 16) | (((h & 0x7800) << 12) + 0x38000000u) | ((h & 0x7FF) << 12)) : 0.0f;
+                        mem->main_ram()[(e ? b : a) + 8 + i * 2] = static_cast<u8>(h), mem->main_ram()[(e ? b : a) + 9 + i * 2] = static_cast<u8>(h >> 8);
+                    } else {
+                        put((e ? b : a) + 8 + i * 4, ee::fpu::bits(x));
+                    }
+                    (i < 4 ? q[e][i] : v[e][i - 4]) = x;
+                }
+            const double t = (double(time) - ta) / (double(tb) - ta);
+            for (int i = 0; i < 4; ++i) dot += q[0][i] * q[1][i];
+            double sa = 1 - t, sb = t;
+            const double x = std::fabs(dot);
+            if (std::fabs(x - 0.99900001) < 1e-5) sa = sb = NAN;  // either will do
+            else if (x < 0.99900001) sa = std::sin((1 - t) * std::acos(x)) / std::sin(std::acos(x)), sb = std::sin(t * std::acos(x)) / std::sin(std::acos(x)), ++far_ones;
+            for (int i = 0; i < 4; ++i) want[n][i] = sa * q[0][i] + (dot < 0 ? -sb : sb) * q[1][i];
+            for (int i = 0; i < 3; ++i) want[n][4 + i] = (v[0][i] + t * (v[1][i] - v[0][i])) * (packed ? of[3 + i] : 1) + (packed ? of[i] : 0);
+            turned_ones += dot < 0;
             for (u32 to : {kTo, kTo2}) {
-                put(to + n * size, kMany + n * 64), put(to + n * size + 4, (to == kTo ? kMany2 : kMany2 + 0x8000) + n * 64);
-                for (int i = 0; i < 10; ++i)
-                    put(kMany + n * 64 + 8 + i * 4, ee::fpu::bits(f[0][i])), put((to == kTo ? kMany2 : kMany2 + 0x8000) + n * 64 + 8 + i * 4, ee::fpu::bits(f[1][i]));
+                put(to + n * size, a), put(to + n * size + 4, b);
                 for (u32 i = 2; i < size / 4; ++i) put(to + n * size + i * 4, 0xCAFEF00Du);
             }
         }
-        const u32 done = p3fes360::frame_mixes(*c, kTo, size, count, limit);
-        REQUIRE(done == (count < 2 ? 0 : std::min(apart, count - 1)));
-        for (u32 n = 0; n < done; ++n) REQUIRE(p3fes360::frame_mix(*c, kTo2 + n * size, kMany + n * 64, kMany2 + 0x8000 + n * 64, limit));
-        for (u32 n = 0; n < count; ++n) REQUIRE(same(kTo + n * size + 8, kTo2 + n * size + 8, size - 8));
-        for (u32 n = 0; n < count; ++n) REQUIRE(same(kMany2 + n * 64 + 8, kMany2 + 0x8000 + n * 64 + 8, 40));
+        put(kTo + count * size, 0xCAFEF00Du);
+        u32 cycles = 0, each = 0;
+        // One at a time first: it turns the plain ones, and what is turned already gives the same.
+        for (u32 n = 0; n < count; ++n) REQUIRE(p3fes360::key_frames(*c, kTo2 + n * size, size, 1, custom, packed, each) == (n == odd ? 0 : 1));
+        const u32 done = p3fes360::key_frames(*c, kTo, size, count, custom, packed, cycles);
+        REQUIRE(done == (odd == count ? count : odd / 4 * 4));
+        REQUIRE(cycles >= 78 * done);
+        REQUIRE(same(kTo, kTo2, done * size));
+        for (u32 n = 0; n < done; ++n)
+            for (int i = 0; i < 7; ++i)
+                if (!std::isnan(want[n][i])) REQUIRE(std::fabs(get(kTo + n * size + 8 + i * 4) - want[n][i]) < (i < 4 ? 3e-6 : 1e-4));
+        for (u32 i = done * size; i < count * size + 4; i += 4)
+            if (i >= count * size || i % size >= 8) REQUIRE(ee::fpu::bits(get(kTo + i)) == 0xCAFEF00Du);
+        // Its matrix.
+        if (!done) continue;
+        for (int i = 0; i < 17; ++i) put(kBone + i * 4, 0xCAFEF00Du);
+        REQUIRE(p3fes360::frame_matrix(*c, kBone, kTo));
+        const double q0 = get(kTo + 8), q1 = get(kTo + 12), q2 = get(kTo + 16), w = get(kTo + 20);
+        const double m[9] = {1 - 2 * (q1 * q1 + q2 * q2), 2 * (q0 * q1 + w * q2), 2 * (q2 * q0 - w * q1), 2 * (q0 * q1 - w * q2), 1 - 2 * (q0 * q0 + q2 * q2),
+                             2 * (q1 * q2 + w * q0), 2 * (q2 * q0 + w * q1), 2 * (q1 * q2 - w * q0), 1 - 2 * (q0 * q0 + q1 * q1)};
+        for (int i = 0; i < 9; ++i) REQUIRE(std::fabs(get(kBone + i / 3 * 16 + i % 3 * 4) - m[i]) < 2e-6);
+        REQUIRE(same(kBone + 48, kTo + 24, 12));
+        REQUIRE(ee::fpu::bits(get(kBone + 12)) == 3);
+        for (int i : {28, 44, 60, 64}) REQUIRE(ee::fpu::bits(get(kBone + i)) == 0xCAFEF00Du);
     }
+    CHECK(far_ones > 1000);
+    CHECK(turned_ones > 1000);
     for (int i = 0; i < 24; ++i) put(kTo + i * 4, 0xCAFEF00Du), put(kMany + i * 4, static_cast<u32>(g()));
     REQUIRE(p3fes360::matrix_copy(*c, kTo, kMany));
     CHECK(same(kTo, kMany, 64));
