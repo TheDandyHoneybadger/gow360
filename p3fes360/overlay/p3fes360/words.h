@@ -5,6 +5,7 @@
 // on that thread. None of the callers re-enters itself (a DMA channel never pumps itself, kernel dmac).
 #pragma once
 
+#include "p3fes360/own.h"
 #include "p3fes/ee_types.h"
 #include "vec.h"
 
@@ -36,15 +37,16 @@ inline void turned_copy(void* to, const void* from, std::size_t n) {
 }
 
 // The quadwords VIF1 is being given, when they are still bytes in the game's memory.
-inline thread_local const void* g_raw_quads = nullptr;
+inline Own<const void*> g_raw_quads;
 
 // Quadwords as the stream of words VIF1 reads.
 inline const std::uint32_t* words_of(std::span<const u128> q) {
     if constexpr (!kBigEndianHost) return reinterpret_cast<const std::uint32_t*>(q.data());
-    static thread_local std::vector<u128> buf;  // u128 for its alignment
+    static Own<std::vector<u128>> bufs;  // u128 for its alignment
+    auto& buf = bufs.get();
     if (buf.size() < q.size()) buf.resize(q.size());
     auto* w = reinterpret_cast<std::uint32_t*>(buf.data());
-    if (q.data() == g_raw_quads) turned_copy<4>(w, q.data(), q.size() * 16);
+    if (q.data() == g_raw_quads.get()) turned_copy<4>(w, q.data(), q.size() * 16);
     else turned_copy<8, true>(w, q.data(), q.size() * 16);
     return w;
 }
@@ -52,7 +54,8 @@ inline const std::uint32_t* words_of(std::span<const u128> q) {
 // The other way: `n` quadwords from a stream of words.
 inline const u128* qwords_of(const std::uint32_t* w, std::size_t n) {
     if constexpr (!kBigEndianHost) return reinterpret_cast<const u128*>(w);
-    static thread_local std::vector<u128> buf;
+    static Own<std::vector<u128>> bufs;
+    auto& buf = bufs.get();
     if (buf.size() < n) buf.resize(n);
     turned_copy<8, true>(buf.data(), w, n * 16);
     return buf.data();
@@ -73,7 +76,8 @@ inline void fields_to_quad(u128& q, const void* src) {
 template <typename T>
 inline const std::uint8_t* bytes_of(const T* v, std::size_t n) {
     if constexpr (!kBigEndianHost) return reinterpret_cast<const std::uint8_t*>(v);
-    static thread_local std::vector<std::uint8_t> buf;
+    static Own<std::vector<std::uint8_t>> bufs;
+    auto& buf = bufs.get();
     if (buf.size() < n * sizeof(T)) buf.resize(n * sizeof(T));
     if constexpr (sizeof(T) == 4) turned_copy<4>(buf.data(), v, n * 4);
     else if constexpr (sizeof(T) == 16) turned_copy<8>(buf.data(), v, n * 16);

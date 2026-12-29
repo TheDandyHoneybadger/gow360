@@ -269,7 +269,7 @@ def main():
 
     guest = "::p3fes::guest_copy("
     for f in ("p3fes/ee_types.h", "p3fes360/words.h", "p3fes360/place.h", "p3fes360/draws.h", "p3fes360/compose.h", "p3fes360/spans.inc",
-              "p3fes360/unpack.h", "p3fes360/skin.h", "p3fes360/registers.h"):
+              "p3fes360/unpack.h", "p3fes360/skin.h", "p3fes360/registers.h", "p3fes360/own.h"):
         save(f, (HERE / "overlay" / f).read_text(encoding="utf-8"))
 
     # EEMemory::read / write: values in guest order.
@@ -320,14 +320,33 @@ def main():
     t = sub(t, r"dma_sink\(ch, reinterpret_cast<u128\*>\(p\), n, c\.tag\)",
             "ch >= 8 ? dma_sink(ch, reinterpret_cast<u128*>(p), n, c.tag)\n"
             "                    : ch < 8 && (c.chcr & 1u) && dma_handlers_[static_cast<unsigned>(ch)]->takes_bytes() ? [&] {  // VIF1 turns them round itself\n"
-            "                          ::p3fes360::g_raw_quads = p;\n"
+            "                          const void*& raw = ::p3fes360::g_raw_quads.get();\n"
+            "                          raw = p;\n"
             "                          const std::size_t took = dma_sink(ch, reinterpret_cast<u128*>(p), n, c.tag);\n"
-            "                          ::p3fes360::g_raw_quads = nullptr;\n"
+            "                          raw = nullptr;\n"
             "                          return took;\n"
             "                      }()\n"
             "                    : dma_window_[ch](reinterpret_cast<u128*>(p), n, ch == 3 || ch == 5 || !(c.chcr & 1u),\n"
             "                                      [&](u128* q) { return dma_sink(ch, q, n, c.tag); })", 1, name)
+    # Most transfers are a tag or a few quadwords: looking at the clock twice for each would cost as much as they do.
+    t = sub(t, r"    const prof::Scope prof_zone\(dma_zone\(ch\)\);\n", """    const struct Zone {
+        std::uint8_t was;
+        ~Zone() { if (was != prof::kOff) prof::leave(was); }
+    } zone{qwc < 8 ? prof::kOff : prof::enter(dma_zone(ch))};
+""", 1, name)
     save("kernel/dmac.cpp", t)
+    name = "runtime/include/p3fes/prof.h"  # which thread's times: see own.h
+    t = sub(load(name), r"inline thread_local State\* t_prof = &g_prof;\n", """struct Mine {
+    ::p3fes360::Own<State*> s;
+    void operator=(State* p) noexcept { s.get() = p; }
+    State& operator*() noexcept {
+        State* const p = s.get();
+        return p ? *p : g_prof;
+    }
+};
+inline Mine t_prof;
+""", 1, name)
+    save("p3fes/prof.h", sub(t, r"(#include <chrono>\n)", r'#include "p3fes360/own.h"\n\1', 1, name))
     # A device says whether it can take the bytes as they are in RAM; VIF1 can, unless it is sending to memory.
     name = "runtime/include/p3fes/hle/hw_bus.h"
     save("p3fes/hle/hw_bus.h", sub(load(name), r"(    virtual std::size_t transfer\(u128\* data, std::size_t qwc, u64 tag\) = 0;\n)",
@@ -404,6 +423,17 @@ def main():
             r"\1\n    const ::p3fes360::GatherDraws gather(opt_.threads != 2 ? &core_ : nullptr);", 1, name)
     t = sub(t, r"(\n            const prof::Scope zone\(prof::Zone::Gif\);)", r"\1\n            const ::p3fes360::GatherDraws gather(&core_);", 1, name)
     t = sub(t, r"(\n        )(\(\*f\)\(\);)", r"\1core_.flush_draws();\1\2", 1, name)
+    # A packet's vertices are looked through for signals only if its tag has the descriptor that can bring one.
+    t = sub(t, r"(\n            continue;\n        \}\n)(        switch \(t\.flg\) \{\n)", r"""\1        if (t.flg == 0 && loop == 0 && r == 0) {
+            bool addressed = false;
+            for (u32 k = 0; k < t.nreg; ++k) addressed |= t.reg(k) == 0xEu;
+            if (!addressed) {
+                i += std::min<std::size_t>(n - i, std::size_t{t.nloop} * t.nreg);
+                in_tag = false;
+                continue;
+            }
+        }
+\2""", 1, name)
     save("gs/gs_pipeline.cpp", words + "#include \"p3fes360/place.h\"\n#include \"p3fes360/draws.h\"\n" + t)
 
     # VU1 data and micro memory are bytes; the VI register snapshots are not.
@@ -501,11 +531,79 @@ def main():
              << "    if (false) {\\n    redo:\\n        P3FES_VU1_REDO(blk_" << va << "_" << k << ")\\n    }\\n";\1""", 1, name)
     t = sub(t, r"(\n        const std::string va = va8\(p\.code_va\);\n)(        for \(u32 k : labels\) \{\n)", r"""\1        for (u32 k : labels)
             o << "template <bool Fast>\\nstatic u32 blk_" << va << "_" << k << "(VU1State& s, AotHost& host, Ctx& __restrict c);\\n"
-              << "static u8 blk_" << va << "_" << k << "_wait;\\n";
+              << "static Backoff blk_" << va << "_" << k << "_wait;\\n";
 \2            total = Tally{false, false, false, 1 << 30, 0, 0};
 """, 1, name)
     t = sub(t, r"(\n            full = blk;)", r"\1\n            total = tally;", 1, name)
     t = sub(t, r'": b = blk_" << va << "_" << k << "\(s, host, c\); break;', '": b = P3FES_VU1_PICK(blk_" << va << "_" << k << "); break;', 1, name)
+    # A block of a loop goes on through the blocks after it, back to its top, so that a loop is one function. Between
+    # blocks only what a later one can read is stored, a register is loaded where it is first needed, and a result
+    # that goes into another one looked at in the same stretch is not looked at itself (compat/vu1/generator.h).
+    t = sub(t, r"(#include <string>\n)", r"#include <bit>\n#include <bitset>\n#include <queue>\n\1", 1, name)
+    t = sub(t, r"(        close_labels\(\);\n)(        analyse_flags\(\);\n)", r"\1        plan_loops();\n\2        analyse_life();\n", 1, name)
+    t = sub(t, r"(\n    std::string vfR\(u32 n\) \{\n)", '\n#include "vu1/generator.h"\n' + r"\1", 1, name)
+    t = sub(t, r"(        blk\.vf_used \|= 1u << n;\n)", r"        need_vf(n);\n\1", 2, name)
+    t = sub(t, r'(        if \(!n\) return "0u";\n)', r"\1        need_vi(n);\n", 1, name)
+    t = sub(t, r"(        blk\.vi_used \|= 1u << n;\n        blk\.vi_w \|= 1u << n;\n)", r"        vi_have |= 1u << n;\n\1", 1, name)
+    t = sub(t, r"\n    void pair\(u32 k, u8 ctx\) \{\n        std::ostream& w = \*out;\n", r"""
+    void pair(u32 k, u8 ctx) {
+        std::ostream& block = *out;
+        std::ostringstream text;
+        out = &text;
+        loads.clear();
+        trace.push_back(node(k, ctx));
+        pair_body(k, ctx);
+        out = &block;
+        block << loads << text.str();
+    }
+    void pair_body(u32 k, u8 ctx) {
+        std::ostream& w = *out;
+""", 1, name)
+    t = sub(t, r'", " \+ std::string\(G\(\)\) \+ ", " \+ hex\(k \* 8u\)',
+            r'(covered() ? ", quiet(" + std::string(G()) + "), " : ", " + std::string(G()) + ", ") + hex(k * 8u)', 1, name)
+    t = sub(t, r'w << "    " << dst << " = blend<" << udest << "u>\(" << dst << ", " << U << "\);\\n";',
+            r'w << "    " << dst << " = " << (rest_dead(nd, static_cast<u32>(target), udest) ? "blend_all<" : "blend<") << udest << "u>(" << (rest_dead(nd, static_cast<u32>(target), udest) ? "c, " : "") << dst << ", " << U << ");\\n";', 1, name)
+    # leaving a block
+    t = sub(t, r"(?s)    std::string sync\(\) const \{\n.*?\n    \}\n", "", 1, name)
+    t = sub(t, r"(?s)    static constexpr const char\* kSave = [^\n]*\n    std::string goto_pair\(u32 t_pair\) const \{\n.*?\n    \}\n", "", 1, name)
+    t = sub(t, r"(?s)    std::string goto_or_loop\(u32 t_pair\) \{\n.*?\n    \}\n", "", 1, name)
+    # following a loop
+    t = sub(t, r"\n        for \(u32 m = k;;\) \{\n            if \(m >= p\.n\) \{\n", r"""
+        inside = {k};
+        trace.clear();
+        bool first = true;
+        for (u32 m = k;; first = false) {
+            if (m >= p.n) {
+""", 1, name)
+    t = sub(t, r'if \(m != k && label\(m\)\) \{\n( +)w << "    " << goto_pair\(m\)', r'if (!first && label(m) && !go_on(m)) {\n\1w << "    " << goto_or_loop(m)', 1, name)
+    t = sub(t, r"(\} else if \(is_unconditional\(d\.lower\.op\)\) \{\n)", r"""\1                    if (tgt != cur && go_on(tgt)) {
+                        m = tgt;
+                        continue;
+                    }
+""", 1, name)
+    t = sub(t, r"(\} else if \(continues\(m\)\) \{\n)", r"""} else if (takes(m, tgt)) {
+                    w << "    if (!tk) " << goto_or_loop(m + 2) << "\\n";
+                    m = tgt;
+                    continue;
+                \1""", 1, name)
+    t = sub(t, r'w << "    if \(tk\) " << goto_or_loop\(tgt\) << "\\n    " << goto_pair\(m \+ 2\) << "\\n";', r"""w << "    if (tk) " << goto_or_loop(tgt) << "\\n";
+                    if (m + 2 != cur && go_on(m + 2)) {
+                        m += 2;
+                        continue;
+                    }
+                    w << "    " << goto_or_loop(m + 2) << "\\n";""", 1, name)
+    # a function's top
+    t = sub(t, r"(\n        tally = Tally\{\};\n)", r"\1        vf_have = at_top_vf(), vi_have = at_top_vi();\n", 1, name)
+    t = sub(t, r'if \(steps \+ " << seglen\(k\) << "u', r'if (steps + " << length << "u', 1, name)
+    t = sub(t, r'u32 t = c\.t, pw = c\.pw, pv = c\.pv, jt = 0;', r'u32 t = c.t, pw = 0, pv = 0, jt = 0;', 1, name)
+    t = sub(t, r'bool pl = c\.pl, tk = false;\\n";', r'bool pl = false, tk = false;\\n    " << (snapshot_at(k) ? "" : "if (limited(c)) ") << "{ pw = c.pw; pv = c.pv; pl = c.pl; }\\n";', 1, name)
+    t = sub(t, r'if \(\(blk\.vf_used >> n\) & 1u\) dest << "    V f" << n << " = ld\(s\.vf\[" << n << "\]\);\\n";',
+            r'if ((blk.vf_used >> n) & 1u) dest << "    V f" << n << ((at_top_vf() >> n) & 1u ? " = ld(s.vf[" + std::to_string(n) + "]);\\n" : ";\\n");', 1, name)
+    t = sub(t, r'if \(\(blk\.vi_used >> n\) & 1u\) dest << "    u32 i" << n << " = s\.vi\[" << n << "\];\\n";',
+            r'if ((blk.vi_used >> n) & 1u) dest << "    u32 i" << n << ((at_top_vi() >> n) & 1u ? " = s.vi[" + std::to_string(n) + "];\\n" : ";\\n");', 1, name)
+    t = sub(t, r"const Seq sq = simulate\(k\);\n        for \(const auto& \[pk, pc\] : sq\.pairs\) \{\n            const u32 nd = node\(pk, pc\);\n", "for (const u32 nd : trace) {\n", 1, name)
+    t = sub(t, r"(\n            loop = false;\n)", r"\1            loops_here = false;\n            length = 1;\n            quiet_at.clear();\n", 1, name)
+    t = sub(t, r"(\n            total = tally;)", r"\1\n            loops_here = loop;\n            length = static_cast<u32>(trace.size());\n            find_covered();", 1, name)
     save("vu1/vu1_aotgen.cpp", t)
 
     # IPU FIFOs are bytes.
@@ -634,7 +732,20 @@ struct near {
     t = sub(t, r"std::memcpy\(&q, (reinterpret_cast<const u8\*>\(&v\) \+ 16u \* k), 16\)", port + r"fields_to_quad(q, \1)", 1, name)
     save("p3fes/game/render_im2d.h", sub(t, r"#pragma once\n", "#pragma once\n" + words, 1, name))
     name = "game/include/p3fes/game/render_game2.h"
-    save("p3fes/game/render_game2.h", sub(load(name), r"std::memcpy\(p, &x", guest + "p, &x", 1, name))
+    # The decomp reads and writes the machine's registers as volatile here, against a mistake of MSVC's. GCC makes none, and
+    # each value then comes back from memory right after it went there, for which the Xenon waits some forty cycles.
+    def settled(text, n, name):
+        return sub(text, r"\bvolatile (u64|u32)&", r"\1&", n, name)
+
+    save("p3fes/game/render_game2.h", settled(sub(load(name), r"std::memcpy\(p, &x", guest + "p, &x", 1, name), 6, name))
+    for f, n in (("nm_message.h", 2), ("fusion.h", 2), ("big_draws.h", 3), ("fx_types.h", 2), ("hg_cpu.h", 3)):
+        name = "game/include/p3fes/game/" + f
+        save("p3fes/game/" + f, settled(load(name), n, name))
+    for f, n in (("fx/fx_layers.cpp", 2), ("fx/fx_epl.cpp", 2), ("render/core3.cpp", 3), ("battle/battle_fx.cpp", 3), ("battle/battle_camera_cpu.h", 2)):
+        name = "game/src/" + f
+        save("game/" + f.split("/")[1], settled(load(name), n, name))
+    for k in ("", "_1", "_2", "_3", "_4", "_5"):  # beside that header
+        save(f"game/battle_camera{k}.cpp", load(f"game/src/battle/battle_camera{k}.cpp"))
     name = "game/src/render/mesh.cpp"  # the bones of a model: compat/skin.cpp
     t = sub(load(name), r"(?s)(\n +charge\(ctx, (?:43|30)\);\n)( +lqc2\(vf1, (a2|a1), 0\);\n(?:(?! lqc2\(vf1, | backedge).)*? sqc2\(vf(4|12), (a0|v1), 48\);\n)",
             lambda m: f"{m[1]}                    if (!::p3fes360::skin_step(ctx, {m[3]}.u(), {'a1' if m[3] == 'a2' else 'a0'}.u(), {m[5]}.u(), "
@@ -671,7 +782,10 @@ struct near {
     t = sub(t, r"(\n    MicroMemory m;)", r"\1\n    for (u32 k = 0; k < kMicroPairs; ++k) m.write(k * 8, ::p3fes::vu1::test::image({{UNOP, LNOP}}));", 1, name)
     # The sticky overflow bit, which no instruction the game has can read, is not kept for a sum or product with vf00.
     t = sub(t, r"CMP\(status\)", 'if ((a.status ^ b.status) & ~0x200u) return "status";', 1, name)
-    save(name, sub(t, r"200'000", "4'000", 4, name))
+    # Runs that get to their end are held to it alone: what nothing reads on the way there need not be stored.
+    t = sub(t, r"(e2?\.step\([^\n]*)200'000", r"\g<1>4'001", 2, name)
+    t = sub(t, r"(\n        return differs\(a->state\(\), b->state\(\)\);)", r"\n        if (limit == 4'001 && a->state().running) return nullptr;\1", 1, name)
+    save(name, sub(t, r"200'000", "4'000", 2, name))
     name = "runtime/include/p3fes/gs/gif_builder.h"  # used by tests and the self-test only
     t = sub(load(name), r"GifBuilder& image\(const void\* data", "template <class T>\n    GifBuilder& image(const T* data", 1, name)
     t = sub(t, r"std::memcpy\(", "::p3fes360::test_copy(", 1, name)

@@ -7,6 +7,7 @@
 // which is how the tests hold all the rest against the interpreter.
 #pragma once
 
+#include "vu1/counts.h"
 #include "p3fes/vu1/vu1_aot.h"
 #include "vec.h"
 #include "vu1_semantics.h"
@@ -18,12 +19,12 @@
 
 // To block `fn`, number `n`: its fast version, or for a while after that was no use the careful one. Straight there if
 // the compiler can promise it, for a jump by a table costs Xenia a search and the Xenon a wrong guess.
-#define P3FES_VU1_PICK(fn) (fn##_wait ? (--fn##_wait, fn<false>(s, host, c)) : fn<true>(s, host, c))
+#define P3FES_VU1_PICK(fn) (fn##_wait.left ? (--fn##_wait.left, fn<false>(s, host, c)) : fn<true>(s, host, c))
 #if __GNUC__ >= 15 && !defined(__clang__)
 #define P3FES_VU1_GO(fn, n)                                      \
     {                                                            \
-        if (__builtin_expect(fn##_wait != 0, 0)) {               \
-            --fn##_wait;                                         \
+        if (__builtin_expect(fn##_wait.left != 0, 0)) {               \
+            --fn##_wait.left;                                    \
             [[gnu::musttail]] return fn<false>(s, host, c);      \
         }                                                        \
         [[gnu::musttail]] return fn<true>(s, host, c);           \
@@ -34,7 +35,7 @@
 #define P3FES_VU1_REDO(fn)                                       \
     {                                                            \
         g.undo(s, c);                                            \
-        fn##_wait = kExact ? 0 : 15;                             \
+        fn##_wait.failed(c);                                     \
         return fn<false>(s, host, c);                            \
     }
 
@@ -148,6 +149,21 @@ P3_VEC void isw(u8* q, u32 v) noexcept {
     if constexpr ((D & 1u) != 0) w[3] = v;
 }
 
+#ifdef P3FES360_VU1_CHECK
+extern u32 g_vu1_found, g_vu1_missed;
+inline constexpr bool kAlwaysFast = true;
+#else
+inline constexpr bool kAlwaysFast = kExact;
+#endif
+struct Ctx;
+// Whether to go without a block's fast version for a while. One failure says little; if it fails again soon after it was
+// tried again, it is left alone twice as long each time.
+struct Backoff {
+    u32 left = 0, level = 0, run = 0;
+    u64 at = 0;
+    inline void failed(const Ctx& c) noexcept;
+};
+
 // ---- fast blocks ----
 // A block of a program comes in two versions. The careful one looks at every result and has the interpreter's arithmetic
 // do again what left the range of floats. Each look is a branch, for which the Xenon waits and at which Xenia gives up
@@ -173,6 +189,9 @@ struct Guard<false, Quads, Words, Consts> {
 template <int Quads, int Words, bool Consts>
 struct Guard<true, Quads, Words, Consts> {
     V high;  // the largest magnitude seen, as an integer
+#ifdef P3FES360_VU1_CHECK
+    V unseen;
+#endif
     V was[Quads + 1];
     V* at[Quads + 1];
     u32 word_was[Words + 1];
@@ -185,6 +204,9 @@ struct Guard<true, Quads, Words, Consts> {
     explicit Guard(VU1State&) noexcept {}
     P3_VEC void begin(const VU1State& s, const V& ci) noexcept {
         high = V{};
+#ifdef P3FES360_VU1_CHECK
+        unseen = V{};
+#endif
         quads = words = 0;
         done = false;
         if constexpr (Words != 0) mh = s.pipe.mh, ch = s.pipe.ch;
@@ -199,6 +221,10 @@ struct Guard<true, Quads, Words, Consts> {
     }
     P3_VEC bool bad() const noexcept {
         const V limit = {0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu, 0x7F7FFFFFu};
+#ifdef P3FES360_VU1_CHECK  // vu1_looks_test: what was not looked at must be seen elsewhere
+        const V hidden = (V)(unseen > limit), seen = (V)(high > limit);
+        if (hidden[0] | hidden[1] | hidden[2] | hidden[3]) ++(seen[0] | seen[1] | seen[2] | seen[3] ? g_vu1_found : g_vu1_missed);
+#endif
 #if defined(__ALTIVEC__)
         return __builtin_expect(vec_any_gt((__vector unsigned int)high, (__vector unsigned int)limit), 0);
 #else
@@ -209,6 +235,9 @@ struct Guard<true, Quads, Words, Consts> {
     P3_VEC void commit() noexcept {
         done = true;
         high = V{};
+#ifdef P3FES360_VU1_CHECK
+        unseen = V{};
+#endif
     }
     P3_VEC void keep(u8* q) noexcept {
         if (done) return;
@@ -346,6 +375,35 @@ P3_VEC V fmac(Op op, V acc, V a, V b, Guard<true, Q, W, K>& g) noexcept {
     g.see(r & kAbsV() & dmask<D>());
     return r;
 }
+// A result that goes into others that are looked at before anything depends on it.
+template <class G>
+struct Quiet {
+    G& g;
+};
+template <bool F, int Q, int W, bool K>
+P3_VEC auto quiet(Guard<F, Q, W, K>& g) noexcept { return Quiet<Guard<F, Q, W, K>>{g}; }
+template <u32 D, bool F, int Q, int W, bool K>
+P3_VEC V fmac(Op op, V acc, V a, V b, Quiet<Guard<F, Q, W, K>> q) noexcept {
+    if constexpr (F && !kExact) {
+        const V r = calc(op, acc, a, b);
+#ifdef P3FES360_VU1_CHECK
+        q.g.unseen = (V)((r & kAbsV() & dmask<D>()) > q.g.unseen ? (r & kAbsV() & dmask<D>()) : q.g.unseen);
+#endif
+        return r;
+    }
+    else return fmac<D>(op, acc, a, b, q.g);
+}
+template <u32 D, class G>
+P3_VEC V vmul(V a, V b, Quiet<G> g, u32) noexcept { return fmac<D>(Op::Mul, a, a, b, g); }
+template <u32 D, class G>
+P3_VEC V vadd(V a, V b, Quiet<G> g, u32) noexcept { return fmac<D>(Op::Add, a, a, b, g); }
+template <u32 D, class G>
+P3_VEC V vsub(V a, V b, Quiet<G> g, u32) noexcept { return fmac<D>(Op::Add, a, a, b ^ kSignV(), g); }
+template <u32 D, class G>
+P3_VEC V vmadd(V acc, V a, V b, Quiet<G> g, u32) noexcept { return fmac<D>(Op::Madd, acc, a, b, g); }
+template <u32 D, class G>
+P3_VEC V vmsub(V acc, V a, V b, Quiet<G> g, u32) noexcept { return fmac<D>(Op::Msub, acc, a, b, g); }
+
 template <u32 D, bool F, int Q, int W, bool K>
 P3_VEC V vmul(V a, V b, Guard<F, Q, W, K>& g, u32) noexcept { return fmac<D>(Op::Mul, a, a, b, g); }
 template <u32 D, bool F, int Q, int W, bool K>
@@ -466,12 +524,28 @@ struct Ctx {
     u32 mld = 0;
     bool wm = false;
 };
+// The tests stop programs in the middle and compare every register then, also those nothing reads any more.
+P3_VEC bool limited(const Ctx& c) noexcept { return kExact && c.limit <= 4'000; }
+template <u32 D>
+P3_VEC V blend_all(const Ctx& c, V old, V now) noexcept { return limited(c) ? blend<D>(old, now) : now; }  // for lanes nothing reads
+static u32 g_runs;
+inline void Backoff::failed(const Ctx& c) noexcept {
+    ++p3fes360::g_vu1_undone;
+    if constexpr (kAlwaysFast) return;
+    const bool soon = run == g_runs && c.steps - at < 512u * (level + 1u);
+    level = soon ? (level < 32u ? level * 2u + 1u : level) : 0;
+    left = level;
+    p3fes360::g_vu1_careful += level + 1;
+    run = g_runs;
+    at = c.steps;
+}
 inline constexpr u32 kExit = 0xFFFFu;  // a block's result when the run is over
 
 P3_VEC bool canonical_zero_regs(const VU1State& s) noexcept {
     return s.vf[0][0] == 0u && s.vf[0][1] == 0u && s.vf[0][2] == 0u && s.vf[0][3] == fp::kOne && s.vi[0] == 0u;
 }
 inline void enter(const VU1State& s, Ctx& c) noexcept {
+    ++g_runs;
     c.qs = {splat(s.q), splat(s.pipe.q_value), s.pipe.q_pending ? splat(~0u) : V{}, s.pipe.q_ready};
     c.i = splat(s.i);
 }

@@ -24,6 +24,7 @@ def main() -> int:
     p.add_argument("--toolchain", required=True, type=pathlib.Path)
     p.add_argument("--timeout", type=float, default=300)
     p.add_argument("--file", action="append", default=[], type=pathlib.Path, help="a file it finds by this name")
+    p.add_argument("--icount", action="store_true", help="time is counted in instructions: 2 ns each")
     p.add_argument("program", type=pathlib.Path)
     p.add_argument("arguments", nargs=argparse.REMAINDER)
     a = p.parse_args()
@@ -87,7 +88,7 @@ def main() -> int:
         (out / "kernel.bin").write_bytes(kernel)
 
         q = subprocess.Popen(["qemu-system-ppc64", "-M", "pseries,cap-cfpc=broken,cap-sbbc=broken,cap-ibs=broken", "-cpu", "power8", "-m", "3G",
-                              "-nographic", "-nodefaults", "-serial", "stdio", "-monitor", "none", "-bios", str(out / "kernel.bin"),
+                              *(["-icount", "shift=1"] if a.icount else []), "-nographic", "-nodefaults", "-serial", "stdio", "-monitor", "none", "-bios", str(out / "kernel.bin"),
                               "-device", f"loader,file={out / 'image.bin'},addr={base:#x},force-raw=on", *given],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=sys.stderr)
         late = threading.Timer(a.timeout, q.kill)

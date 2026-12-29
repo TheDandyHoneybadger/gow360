@@ -51,6 +51,7 @@ public:
     std::string where_time_went();
     // The functions of the game running most since then, by the address each was called from. Needs watch_on.
     std::string busiest();
+    std::string busiest_vu1();
 
     EEMemory& mem() { return *mem_; }
     EEContext& ctx() { return *ctx_; }
@@ -72,6 +73,9 @@ private:
     std::condition_variable watch_cv_;
     std::unordered_map<u32, u32> seen_;  // how often the watching thread found each return address
     u32 looks_ = 0;
+    std::unordered_map<u32, u32> seen_vu1_;  // and each VU1 program, by its address in the game's file
+    std::string most_seen(std::unordered_map<u32, u32>& seen, u32& count);
+    u32 looks_vu1_ = 0, undone_ = 0, careful_ = 0;
     bool watching_ = false;
     std::unique_ptr<EEMemory> mem_;
     std::unique_ptr<EEContext> ctx_;

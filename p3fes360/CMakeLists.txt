@@ -28,7 +28,7 @@ endif()
 set(ADAPTED_HEADERS "${ADAPTED}" CACHE INTERNAL "the headers prepare.py adapted last time")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   prepare.py overlay/p3fes/ee_types.h overlay/p3fes360/words.h overlay/p3fes360/place.h overlay/p3fes360/draws.h overlay/p3fes360/compose.h overlay/p3fes360/spans.inc
-  overlay/p3fes360/unpack.h overlay/p3fes360/skin.h overlay/p3fes360/registers.h)
+  overlay/p3fes360/unpack.h overlay/p3fes360/skin.h overlay/p3fes360/registers.h overlay/p3fes360/own.h)
 
 # The adapted headers first, then the decomp's own. The FPU model works on exact bits, so no contraction to fmadd.
 include_directories(BEFORE ${BE})  # before any directory a target adds itself
@@ -50,6 +50,7 @@ target_link_libraries(p3_core PUBLIC p3_common)
 set(K ${D}/runtime/hle/kernel)
 if(XSDK)
   target_sources(p3_core PRIVATE compat/xenon_tls.cpp)
+  target_compile_definitions(p3_common INTERFACE P3FES360_XENON=1)
   target_link_options(p3_core INTERFACE -Wl,-u,p3fes360_thread_exit_order)
 endif()
 add_library(p3_kernel STATIC
@@ -100,19 +101,23 @@ include_directories(BEFORE compat/vu1)
 find_program(P3_HOST_CXX NAMES g++ c++ clang++ NO_CMAKE_FIND_ROOT_PATH)
 set(AOTGEN ${CMAKE_BINARY_DIR}/vu1_aotgen)
 set(DECODE ${V}/vu1_decode.cpp ${V}/vu1_qtiming.cpp)
+set(P3_TOOL_HEADERS ${CMAKE_SOURCE_DIR}/compat/vu1/generator.h)
 macro(p3_host_tool out)  # runs on this machine, whatever it builds for
-  add_custom_command(OUTPUT ${out} DEPENDS ${ARGN} VERBATIM
-    COMMAND ${P3_HOST_CXX} -std=c++20 -O1 -w -I ${D}/runtime/include -I ${V} -o ${out} ${ARGN})
+  add_custom_command(OUTPUT ${out} DEPENDS ${ARGN} ${P3_TOOL_HEADERS} VERBATIM
+    COMMAND ${P3_HOST_CXX} -std=c++20 -O1 -w -I ${D}/runtime/include -I ${V} -I ${CMAKE_SOURCE_DIR}/compat -o ${out} ${ARGN})
 endmacro()
 p3_host_tool(${AOTGEN} ${BE}/vu1/vu1_aotgen.cpp ${DECODE})
 set(VU1_COMPILED ${V}/vu1_aot_none.cpp)
-# On the console a function has to leave v14 and up as they were, and each block of a program would save and load up to 18
-# registers for it. These files may lose them; their only caller saves them all once (prepare.py: P3FES360_VECTORS_LOST).
+# On the console a function has to leave v14 and up and r14 and up as they were, and each block of a program would save
+# and load up to 35 registers for it. These files may lose them; their only caller saves them all once (prepare.py: P3FES360_VECTORS_LOST).
 set(VU1_OPTIONS -O2 -w)
 if(XSDK)
   list(APPEND VU1_OPTIONS -fno-tree-vectorize -fno-tree-slp-vectorize)
   foreach(R RANGE 14 31)
     list(APPEND VU1_OPTIONS -fcall-used-v${R})
+  endforeach()
+  foreach(R RANGE 14 30)
+    list(APPEND VU1_OPTIONS -fcall-used-r${R})
   endforeach()
 endif()
 if(P3FES_VU1_DUMPS)
@@ -150,8 +155,13 @@ target_link_libraries(p3_ipu PUBLIC p3_core Threads::Threads)
 
 # The game's functions. Unused ones are not dropped here: this target is also the measure of the code's size.
 file(GLOB_RECURSE GAME ${D}/game/src/*.cpp)
-list(REMOVE_ITEM GAME ${D}/game/src/render/mesh.cpp)  # adapted
-add_library(p3_game STATIC EXCLUDE_FROM_ALL ${GAME} ${BE}/game/mesh.cpp)
+foreach(F render/mesh render/core3 fx/fx_layers fx/fx_epl battle/battle_fx battle/battle_camera battle/battle_camera_1 battle/battle_camera_2
+        battle/battle_camera_3 battle/battle_camera_4 battle/battle_camera_5)  # adapted
+  list(REMOVE_ITEM GAME ${D}/game/src/${F}.cpp)
+  get_filename_component(F ${F} NAME)
+  list(APPEND GAME ${BE}/game/${F}.cpp)
+endforeach()
+add_library(p3_game STATIC EXCLUDE_FROM_ALL ${GAME})
 target_include_directories(p3_game PRIVATE ${D}/game/include)
 target_compile_options(p3_game PRIVATE -O2 -w -ffunction-sections)
 target_sources(p3_game PRIVATE ${BE}/game/dispatch.cpp)
@@ -244,7 +254,7 @@ p3_lib_test(vu1_kernels_test p3_gs tests/vu1_kernels.cpp)
 # Invented programs through the generator, against the interpreter bit for bit. (The game's cannot be here.)
 set(T1 ${CMAKE_BINARY_DIR}/vu1_test_programs)
 set(T1_SOURCES ${T1}/vu1_aot_programs.cpp)
-foreach(I RANGE 10 33)
+foreach(I RANGE 10 34)
   list(APPEND T1_SOURCES ${T1}/vu1_aot_000000${I}.cpp)
 endforeach()
 p3_host_tool(${CMAKE_BINARY_DIR}/vu1_programs_tool ${CMAKE_SOURCE_DIR}/tests/vu1_programs.cpp ${V}/vu1_decode.cpp)
@@ -254,6 +264,19 @@ add_custom_command(OUTPUT ${T1_SOURCES} DEPENDS ${CMAKE_BINARY_DIR}/vu1_programs
 set_source_files_properties(${T1_SOURCES} PROPERTIES COMPILE_OPTIONS "${VU1_OPTIONS};-O1")
 p3_lib_test(vu1_aot_test p3_gs ${BE}/tests/vu1/vu1_test_main.cpp ${BE}/tests/vu1/test_vu1_aot.cpp ${T1_SOURCES})
 target_compile_definitions(vu1_aot_test PRIVATE P3FES_VU1_AOT=1 P3FES360_VU1_EXACT=1)
+# The same programs as the game's are compiled: a result that is not looked at has to be noticed in another one.
+set(LOOKS_SOURCES)
+foreach(F ${T1_SOURCES})  # the same files, compiled another way
+  get_filename_component(NAME ${F} NAME)
+  file(WRITE ${CMAKE_BINARY_DIR}/vu1_looks/${NAME} "#include \"${F}\"\n")
+  list(APPEND LOOKS_SOURCES ${CMAKE_BINARY_DIR}/vu1_looks/${NAME})
+endforeach()
+set_source_files_properties(${LOOKS_SOURCES} PROPERTIES COMPILE_OPTIONS "${VU1_OPTIONS};-O1" OBJECT_DEPENDS "${T1_SOURCES}")
+p3_lib_test(vu1_looks_test p3_gs tests/vu1_looks.cpp ${LOOKS_SOURCES})
+target_compile_definitions(vu1_looks_test PRIVATE P3FES360_VU1_CHECK=1)
+# How long the hand-written one of them takes, if it is among the compiled programs (-DP3FES_VU1_DUMPS=<that folder>).
+add_executable(vu1_bench EXCLUDE_FROM_ALL tests/vu1_bench.cpp)
+target_link_libraries(vu1_bench PRIVATE p3_gs)
 if(XSDK)  # what those files share with the rest of the program must keep the registers they may lose
   add_test(NAME weak_vectors_test COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/xenon/weak_vectors.py
     ${CMAKE_OBJDUMP} ${CMAKE_NM} $<FILTER:$<TARGET_OBJECTS:vu1_aot_test>,INCLUDE,vu1_test_programs> COMMAND_EXPAND_LISTS)

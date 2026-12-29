@@ -1,4 +1,5 @@
 #include "machine.h"
+#include "vu1/counts.h"
 
 #include "p3fes/vu1/vu1_aot.h"
 
@@ -206,15 +207,25 @@ std::string Machine::where_time_went() {
     return out;
 }
 
-std::string Machine::busiest() {
+std::string Machine::busiest() { return most_seen(seen_, looks_); }
+std::string Machine::busiest_vu1() {
+    std::string out = most_seen(seen_vu1_, looks_vu1_);
+    if (out.empty()) return out;
+    const u32 undone = ::p3fes360::g_vu1_undone, careful = ::p3fes360::g_vu1_careful;
+    out += "; " + std::to_string(undone - undone_) + " blocks undone, " + std::to_string(careful - careful_) + " run carefully";
+    undone_ = undone, careful_ = careful;
+    return out;
+}
+
+std::string Machine::most_seen(std::unordered_map<u32, u32>& seen, u32& count) {
     std::vector<std::pair<u32, u32>> top;
     u32 looks;
     {
         const std::lock_guard lock(watch_m_);
-        for (const auto& [at, n] : seen_) top.emplace_back(n, at);
-        looks = looks_;
-        seen_.clear();
-        looks_ = 0;
+        for (const auto& [at, n] : seen) top.emplace_back(n, at);
+        looks = count;
+        seen.clear();
+        count = 0;
     }
     std::string out;
     std::sort(top.rbegin(), top.rend());
@@ -248,6 +259,8 @@ hle::RunResult Machine::run() {
                 const u8 zone = static_cast<const volatile u8&>(prof::g_prof.cur);
                 const u32 at = static_cast<u32>(static_cast<const volatile u64&>(ctx_->gpr[31].u64[0]));
                 if (zone == static_cast<u8>(prof::Zone::Ee)) ++seen_[at], ++looks_;
+                if (static_cast<const volatile u8&>(prof::g_prof_threads[0].cur) == static_cast<u8>(prof::Zone::Vu1))
+                    ++seen_vu1_[u32{static_cast<const volatile u32&>(vu1::detail::g_aot_cur_va)}], ++looks_vu1_;
             }
         });
     }

@@ -267,6 +267,7 @@ private:
                     screen_.pictures_shown() + presented_.load(std::memory_order_relaxed), screen_.pictures_dropped());
         std::printf("[time] %s\n", m_.where_time_went().c_str());
         if (const std::string top = m_.busiest(); !top.empty()) std::printf("[ee] called from: %s\n", top.c_str());
+        if (const std::string top = m_.busiest_vu1(); !top.empty()) std::printf("[vu1] programs: %s\n", top.c_str());
         if (renderer_) {
             auto tell = [this] { std::printf("[gpu] %s; %s\n", renderer_->report().c_str(), gpu_->report().c_str()); };
             if (gs::GsPipeline* pipe = m_.gs().pipeline()) pipe->call_on_gs(tell);
