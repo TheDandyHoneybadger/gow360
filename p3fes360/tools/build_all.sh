@@ -31,11 +31,24 @@ install_missing() {
 	# shellcheck disable=SC2086
 	sudo apt-get install -y $missing
 }
-build() { # <pasta> <alvo>: se parar (falta de memoria), tenta o que faltou, um arquivo por vez
-	cmake --build "$1" --target "$2" -j "$JOBS" || {
-		echo "Parou; tentando de novo o que faltou, um arquivo por vez"
-		cmake --build "$1" --target "$2" -j 1
-	}
+left() { # <pasta> <alvo>: quantos passos faltam
+	{ ninja -C "$1" -n "$2" 2>/dev/null || true; } | grep -c '^\[' || true
+}
+build() { # <pasta> <alvo>: o compilador pode cair sem o codigo ter erro (falta de memoria, PC instavel): faz o resto e volta
+	# ao que faltou, com menos arquivos por vez, enquanto cada volta avancar (cinco sem avanco: nao e acaso)
+	local jobs=$JOBS now before stuck=0
+	while ! cmake --build "$1" --target "$2" -j "$jobs" -- -k 0; do
+		now=$(left "$1" "$2")
+		if [ "$now" = "${before:-}" ]; then stuck=$((stuck + 1)); else stuck=0; fi
+		if [ "$stuck" -ge 4 ]; then
+			echo "O mesmo trecho falhou cinco vezes seguidas; o motivo esta acima."
+			echo "Se for 'internal compiler error' ou 'Segmentation fault', o que caiu foi o compilador, nao o codigo do jogo."
+			return 1
+		fi
+		before=$now
+		jobs=$((jobs > 3 ? jobs / 2 : 1))
+		printf '\n\033[1;33mParte nao compilou; faltam %s passos. Tentando de novo so o que faltou, %s por vez\033[0m\n' "$now" "$jobs"
+	done
 }
 same_source() { # <pasta de build>: feita de outra copia deste repositorio, o CMake a recusa; recomeca
 	local from

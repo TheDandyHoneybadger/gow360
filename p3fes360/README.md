@@ -25,6 +25,10 @@ O `.bat` instala o WSL com Debian se faltar, confere e corta o disco, baixa o de
 SDK e o `.xex`. Na primeira vez o SDK leva de 30 a 90 minutos, a menos que o `mhtri360.bat` já o tenha compilado. Se
 parar, rode de novo: ele continua de onde estava. Reserve uns 20 GB livres. No Linux, é `tools/build_all.sh <iso> <pasta>`.
 
+Se aparecer `internal compiler error` ou `Segmentation fault` no compilador, quem caiu foi ele, não o código do jogo. O script refaz
+só o que faltou, com menos arquivos por vez, até acabar. Se isso for comum no seu PC, cada vez num arquivo diferente, o normal é
+memória ou processador instável: tire o XMP/EXPO e o overclock e teste a memória.
+
 Com `PC_TEST=1` antes de `tools/build_all.sh`, ele também roda o jogo sozinho no PC por 1.800 quadros e deixa na mesma pasta o `diagnostico.txt`, a `tela_pc.png` e a
 `tela_gpu.png` (a mesma imagem desenhada pelo caminho da GPU, num modelo dela). Se algo falhar, são eles que dizem onde.
 
