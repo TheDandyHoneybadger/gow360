@@ -71,6 +71,7 @@ struct Game {
             e.pump();
             longest = std::max(longest, ms_since(t));
             REQUIRE(steps < 100'000'000);
+            std::this_thread::yield();  // tests/xenon's kernel has one processor, and changes threads only where one gives way
         }
         return longest;
     }
