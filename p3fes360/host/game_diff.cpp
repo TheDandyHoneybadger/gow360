@@ -296,7 +296,10 @@ void* run(void*) {
 
 int main(int argc, char** argv) {
     // As the console's thread does it (compat/vu1/ahead.cpp): none of them may do a thing, or the lines below change.
-    for (const p3fes360::CallableAhead& f : p3fes360::callable_ahead()) f.fn(nullptr);
+    std::size_t ahead = 0;
+    for (const p3fes360::CallableAhead& f : p3fes360::callable_ahead()) f.fn(nullptr), ahead += f.size;
+    // Xenia makes 4.4 bytes of one, and has room for 256 MB of all it ever translates (compat/vu1/ahead.cpp).
+    if (ahead * 4 * 44 / 10 > std::size_t{80} << 20) return std::fprintf(stderr, "%u instructions are too many to make ready ahead\n", static_cast<unsigned>(ahead)), 1;
     if (const std::size_t n = p3fes360::callable_ahead().size()) std::fprintf(stderr, "%u functions return at once without a context\n", static_cast<unsigned>(n));
     if (argc > 1) g_seeds = std::atoi(argv[1]);
     if (argc > 3) g_part = std::atoi(argv[2]), g_parts = std::atoi(argv[3]);

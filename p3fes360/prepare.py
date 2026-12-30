@@ -514,10 +514,10 @@ inline void look(State& s) noexcept {
     t = sub(t, r"return bail\(s, b \*", "return bail(s, c, b *", 1, name)
     t = sub(t, r"c\.host_csr = csr\.saved;", r"c.host_csr = csr.saved;\\n    enter(s, c);", 1, name)
     t = sub(t, r"AotHost& host, Ctx& c\)", "AotHost& host, Ctx& __restrict c)", 1, name)
-    # Without a step to take a program has both versions of the block at that pair called, and does nothing else
-    # (compat/vu1/ahead.cpp).
+    # Without a step to take a program has the block at that pair called, in the version that nearly always does, and does
+    # nothing else (compat/vu1/ahead.cpp).
     t = sub(t, r'(        // driver\n)(        o << "AotResult run_" << va << [^\n]*\n)', r"""\1        o << "static __attribute__((noinline, cold)) void ready_" << va << "(VU1State& s, AotHost& host, u32 b) {\\n    Ctx c;\\n    switch (b) {\\n";
-        for (u32 k : labels) o << "    case " << k << ": blk_" << va << "_" << k << "<true>(s, host, c); blk_" << va << "_" << k << "<false>(s, host, c); break;\\n";
+        for (u32 k : labels) o << "    case " << k << ": blk_" << va << "_" << k << "<true>(s, host, c); break;\\n";
         o << "    }\\n}\\n";
 \2        o << "    if (!limit) {\\n        ready_" << va << "(s, host, (start_pc & kMicroMask) >> 3);\\n        return AotResult{false, 0};\\n    }\\n";
 """, 1, name)

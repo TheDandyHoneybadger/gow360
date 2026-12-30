@@ -12,7 +12,10 @@ using namespace p3fes::vu1;
 
 namespace p3fes360 {
 namespace {
-// By their addresses in the game's file, those that a long evening of it used, in that order. The rest after the game's functions, or when VU1 has them.
+// Xenia keeps all it ever translated in 256 MB, and crashes when they are full. The whole port with all of VU1's programs
+// comes to more than that, so only what is sure to be used or holds the game up for long is made ready: these programs, by
+// their addresses in the game's file, which a long evening of it used, in that order; the game's larger functions; and
+// whichever program VU1 has. That leaves more than half of the room to what the game runs by itself.
 constexpr u32 kFirst[] = {0x5cd98c, 0x74b11c, 0x756e8c, 0x6b8d4c, 0x7634ac, 0x6b5e9c, 0x6d6c0c, 0x6c294c,
                           0x6ef13c, 0x5ccb6c, 0x6e9f2c, 0x6d16dc, 0x74147c, 0x5cb8ec, 0x7671ec};
 
@@ -23,16 +26,13 @@ struct Nobody : AotHost {
 struct Ahead {
     std::vector<u32> next = std::vector<u32>(aot_program_count(), 0);  // of each program, the pair to go on at
     std::vector<std::size_t> order;
-    std::size_t at = 0, first = 0;  // the next of `order`, and how many come before the game's functions
+    std::size_t at = 0;  // the next of `order`
     std::unique_ptr<VU1State> nothing = std::make_unique<VU1State>();
     Nobody host;
     Ahead() {
         for (const u32 va : kFirst)
             for (std::size_t k = 0; k < next.size(); ++k)
                 if (aot_programs()[k].code_va == va) order.push_back(k);
-        first = order.size();
-        for (std::size_t k = 0; k < next.size(); ++k)
-            if (std::find(std::begin(kFirst), std::end(kFirst), aot_programs()[k].code_va) == std::end(kFirst)) order.push_back(k);
     }
     bool left(std::size_t k) const { return next[k] < aot_programs()[k].pairs; }
 };
@@ -76,14 +76,13 @@ bool translate_ahead() {
     if (const AotProgram* wanted = g_vu1_wanted.load(std::memory_order_relaxed)) k = static_cast<std::size_t>(wanted - aot_programs());
     if (k >= a.next.size() || !a.left(k)) {
         while (a.at < a.order.size() && !a.left(a.order[a.at])) ++a.at;
-        if (a.at >= a.first && functions_ahead()) return true;
-        if (a.at == a.order.size()) return false;
+        if (a.at == a.order.size()) return functions_ahead();
         k = a.order[a.at];
     }
     const AotProgram& p = aot_programs()[k];
     const u64 t0 = now_us();
     static u64 us = 0;
-    // With no step to take, a program has the blocks at that pair called, which return at once (prepare.py: ready).
+    // With no step to take, a program has the block at that pair called, which returns at once (prepare.py: ready).
     for (u32 n = 0; n < 16 && a.left(k); ++n) {
         AotResult r;
         nothing_of(p, *a.nothing, a.host, a.next[k]++ * 8u, r);

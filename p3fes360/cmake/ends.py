@@ -7,14 +7,15 @@ way, came to megabytes and seconds each, on the first use. At a word of zeros it
 Xenia also translates each function when it first runs, on the thread that wants it: for the game's, up to 29 ms for one,
 and hundreds are new at a change of scene. So those that take the game's context alone (`void f(EEContext&)`) and are not
 small return at once when that is null, and are listed in a section, for a thread that has nothing else to do to call them
-so beforehand (compat/vu1/ahead.cpp).
+so beforehand (compat/vu1/ahead.cpp). Not smaller ones, which hold the game up for less than half a millisecond each: what
+Xenia translates it keeps in 256 MB, never lets go of, and when they are full it crashes.
 """
 import re
 import subprocess
 import sys
 from pathlib import Path
 
-SMALL = 128  # instructions
+SMALL = 512  # instructions
 
 
 def callable_ahead(text: str) -> str:

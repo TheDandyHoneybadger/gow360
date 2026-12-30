@@ -265,11 +265,13 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
   as outras, davam uns 10 segundos de tradução cada um, sempre ao aparecer pela primeira vez, numa mudança de tela. Uma palavra de zeros depois de
   cada função o faz parar ali. Com programas inventados do mesmo tamanho, no JIT do Xenia, quatro caíram de 42,8 para 1 segundo.
 - `compat/vu1/ahead.cpp`: no console, uma thread na thread de hardware 1 passa por todos os blocos dos programas mais usados logo no
-  início, sem executar nada, para que o Xenia já os tenha traduzidos quando o jogo os pedir. Se o jogo pede outro, ele passa à frente.
+  início, sem executar nada, para que o Xenia já os tenha traduzidos quando o jogo os pedir. Se o jogo pede outro, prepara esse.
   O `vu1_looks_test` confere que nada muda no VU1. O log diz quantos ficaram prontos. Depois dos programas, a mesma thread passa pelas
   funções do próprio jogo, da maior para a menor. O Xenia traduz cada uma na primeira vez que roda, na thread do jogo: até 29 ms por função no
-  teste, e uma cena nova usa centenas. O `cmake/ends.py` põe duas instruções no início das que têm 128 ou mais, para que voltem na hora
-  quando chamadas sem o contexto do jogo, e o `game_diff` do console as chama todas assim antes de comparar.
+  teste, e uma cena nova usa centenas. O `cmake/ends.py` põe duas instruções no início das que têm 512 ou mais, para que voltem na hora
+  quando chamadas sem o contexto do jogo, e o `game_diff` do console as chama todas assim antes de comparar. Não são todas de
+  propósito: o Xenia guarda tudo o que traduz em 256 MB, nunca apaga nada e fecha com um erro quando eles acabam. Uma
+  versão anterior preparava o jogo quase inteiro e os 114 programas, que não cabem.
 - `overlay/p3fes360/unpack.h`: os dados que o VIF1 desempacota para o VU1, em vetores; o `unpack_test` compara com as regras.
   Eles vão da memória do jogo à do VU1 sem trocar a ordem dos bytes; antes trocavam duas vezes, com uma cópia a mais.
 - O medidor de tempo do log lia o relógio a cada mudança de tarefa, dezenas de vezes por malha. No JIT do Xenia, o caminho de
