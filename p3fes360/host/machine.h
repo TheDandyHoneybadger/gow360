@@ -34,7 +34,7 @@ struct MachineOptions {
     unsigned gs_threads = 0;  // GsPipelineOptions::threads
     std::vector<unsigned> raster_on;  // a thread that helps the GS draw for each: the console's hardware thread it runs on
     std::vector<unsigned> movies_on;  // the same for those that help to decode a movie
-    int translate_on = -1;            // where one runs that has VU1's programs translated before they are used (Xenia); -1: none
+    int translate_on = -1;            // where one runs that has VU1's programs and the game translated before they are used (Xenia); -1: none
     int read_on = -1;                 // where a thread reads the disc while the game goes on; -1: the game waits for it
     std::function<std::int64_t(std::uint64_t)> spare;  // then: see disc_async.h
     int watch_on = -1;                // where a thread runs that looks at what the game does, for the log; -1: none

@@ -51,7 +51,11 @@ set(K ${D}/runtime/hle/kernel)
 if(XSDK)
   target_sources(p3_core PRIVATE compat/xenon_tls.cpp)
   target_compile_definitions(p3_common INTERFACE P3FES360_XENON=1)
-  # A word of zeros after each function, where Xenia stops reading it.
+  # A word of zeros after each function, where Xenia stops reading it, and more for Xenia's sake. The hash has all compiled
+  # anew when the script changes.
+  file(SHA1 ${CMAKE_SOURCE_DIR}/cmake/ends.py ENDS)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS cmake/ends.py)
+  target_compile_definitions(p3_common INTERFACE P3FES360_ENDS=${ENDS})
   target_compile_options(p3_common INTERFACE "SHELL:-wrapper \"${Python3_EXECUTABLE},${CMAKE_SOURCE_DIR}/cmake/ends.py\"")
   target_link_options(p3_core INTERFACE -Wl,-u,p3fes360_thread_exit_order)
 endif()

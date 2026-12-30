@@ -6,6 +6,7 @@
 // Only the CPU, memory and VU0 model run. System calls and hardware reads answer with noise; a function that traps,
 // jumps nowhere or runs out of its cycle budget stops there, which is a result like any other.
 #include "functions.h"
+#include "vu1/ahead.h"
 #include "p3fes/ee_memory.h"
 #include "p3fes/hle/hw_bus.h"
 #include "p3fes/rt/rt_adapter.h"
@@ -294,6 +295,9 @@ void* run(void*) {
 } // namespace
 
 int main(int argc, char** argv) {
+    // As the console's thread does it (compat/vu1/ahead.cpp): none of them may do a thing, or the lines below change.
+    for (const p3fes360::CallableAhead& f : p3fes360::callable_ahead()) f.fn(nullptr);
+    if (const std::size_t n = p3fes360::callable_ahead().size()) std::fprintf(stderr, "%u functions return at once without a context\n", static_cast<unsigned>(n));
     if (argc > 1) g_seeds = std::atoi(argv[1]);
     if (argc > 3) g_part = std::atoi(argv[2]), g_parts = std::atoi(argv[3]);
 #ifdef __XSDK__

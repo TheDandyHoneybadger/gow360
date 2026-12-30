@@ -221,6 +221,7 @@ private:
     // Says of a blank that took a tenth of a second or more what the threads did meanwhile.
     void stall(u64 vblanks) {
         const u64 took = before_at_ ? now_us() - before_at_ : 0;
+        if (took > 1'000'000 / 30) ++late_, longest_ = std::max(longest_, took);
         if (took < 100'000 || ++stalls_ > 10) return;
         std::printf("[stall] blank %llu: %llu ms; %s\n", static_cast<unsigned long long>(vblanks), static_cast<unsigned long long>(took / 1000), m_.since(before_).c_str());
     }
@@ -292,6 +293,7 @@ private:
         std::printf("[main] blank %llu: %.1f%% of full speed, %.1f%% of the time at work, %.1f%% waiting for the drawing, %u pictures shown, %u dropped\n",
                     static_cast<unsigned long long>(vblanks), 100.0 * game / secs, 100.0 - static_cast<double>(waited_) / 1e4 / secs, static_cast<double>(drawing_) / 1e4 / secs,
                     screen_.pictures_shown() + presented_.load(std::memory_order_relaxed), screen_.pictures_dropped());
+        if (late_) std::printf("[late] %u blanks took longer than a picture lasts (33 ms), the longest %llu ms\n", late_, static_cast<unsigned long long>(longest_ / 1000));
         std::printf("[time] %s\n", m_.where_time_went().c_str());
         if (const std::string top = m_.busiest(); !top.empty()) std::printf("[ee] called from: %s\n", top.c_str());
         if (const std::string top = m_.busiest_vu1(); !top.empty()) std::printf("[vu1] programs: %s\n", top.c_str());
@@ -313,7 +315,8 @@ private:
         said_ = t;
         said_cycles_ = cycles;
         waited_ = drawing_ = 0;
-        stalls_ = 0;
+        stalls_ = late_ = 0;
+        longest_ = 0;
     }
 
     static constexpr u64 kEeHz = 294'912'000;
@@ -326,7 +329,8 @@ private:
     u64 drawing_ = 0;
     p3fes360::Machine::Moment before_;  // the last blank
     u64 before_at_ = 0;
-    unsigned stalls_ = 0;  // since the last report
+    unsigned stalls_ = 0, late_ = 0;  // since the last report
+    u64 longest_ = 0;
     std::mutex m_done_;
     std::condition_variable composed_;
     gs::Frame picture_;  // the GS's thread's

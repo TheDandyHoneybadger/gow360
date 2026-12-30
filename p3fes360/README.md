@@ -128,7 +128,7 @@ CPU e GPU são medidas em separado. `[profile] at work:` dá a porcentagem do te
 quem está mais perto de 100% é quem segura os quadros. `[gpu time]` divide a GPU em sombras e telas pequenas, opacos, misturados,
 cópias e montagem da tela final, e conta os desenhos, as trocas de shader e as cópias. A GPU avisa o que começou por uma
 palavra na memória, olhada a cada 2 ms. No Xenia, isso mede a thread que traduz os comandos do console, que é
-onde os desenhos custam CPU, e não a placa de vídeo do PC. `[stall]` aponta cada quadro que levou mais de 100 ms, o que cada
+onde os desenhos custam CPU, e não a placa de vídeo do PC. `[late]` conta os quadros que levaram mais de 33 ms, os que se veem como queda de FPS. `[stall]` aponta cada quadro que levou mais de 100 ms, o que cada
 thread fazia e o programa do VU1 em uso. A linha `vu1 runs` também conta ossos e quadros-chave, entre parênteses os que o código original do jogo teve de calcular. `[disc]` diz quantas leituras de disco houve, o total e a mais longa. `[gpu]` diz quantos lotes, triângulos e vértices cada imagem levou.
 
 Back+Start+LB+RB por 2 segundos sai do jogo. Um `p3fes.txt` opcional, com uma opção por linha, muda o resto:
@@ -252,7 +252,10 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
   cada função o faz parar ali. Com programas inventados do mesmo tamanho, no JIT do Xenia, quatro caíram de 42,8 para 1 segundo.
 - `compat/vu1/ahead.cpp`: no console, uma thread na thread de hardware 1 passa por todos os blocos dos programas mais usados logo no
   início, sem executar nada, para que o Xenia já os tenha traduzidos quando o jogo os pedir. Se o jogo pede outro, ele passa à frente.
-  O `vu1_looks_test` confere que nada muda no VU1. O log diz quantos ficaram prontos.
+  O `vu1_looks_test` confere que nada muda no VU1. O log diz quantos ficaram prontos. Depois dos programas, a mesma thread passa pelas
+  funções do próprio jogo, da maior para a menor. O Xenia traduz cada uma na primeira vez que roda, na thread do jogo: até 29 ms por função no
+  teste, e uma cena nova usa centenas. O `cmake/ends.py` põe duas instruções no início das que têm 128 ou mais, para que voltem na hora
+  quando chamadas sem o contexto do jogo, e o `game_diff` do console as chama todas assim antes de comparar.
 - `overlay/p3fes360/unpack.h`: os dados que o VIF1 desempacota para o VU1, em vetores; o `unpack_test` compara com as regras.
   Eles vão da memória do jogo à do VU1 sem trocar a ordem dos bytes; antes trocavam duas vezes, com uma cópia a mais.
 - O medidor de tempo do log lia o relógio a cada mudança de tarefa, dezenas de vezes por malha. No JIT do Xenia, o caminho de
