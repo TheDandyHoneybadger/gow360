@@ -17,13 +17,13 @@ própria cópia (SLUS_216.21, USA).
 
 ## Jeito fácil (Windows 10 ou 11)
 
-1. Baixe o repositório inteiro (não só esta pasta).
+1. Extraia o zip do port, inteiro, numa pasta nova (`tools/make_zip.sh` o gera), ou baixe o repositório inteiro.
 2. Arraste a sua ISO em cima do `p3fes360.bat`. Serve `.iso` ou `.chd` da versão americana, SLUS-21621.
 3. O resultado sai em `saida_xbox360`: o `p3fes.xex` e o disco em pedaços. Copie a pasta para o console.
 
 O `.bat` instala o WSL com Debian se faltar, confere e corta o disco, baixa o decomp, e compila o
 SDK e o `.xex`. Na primeira vez o SDK leva de 30 a 90 minutos, a menos que o `mhtri360.bat` já o tenha compilado. Se
-parar, rode de novo: ele continua de onde estava. Reserve uns 20 GB livres. No Linux, é `tools/build_all.sh <iso> <pasta>`.
+parar, rode de novo: ele continua de onde estava. Com um zip novo, em qualquer pasta, só o que mudou é recompilado. Reserve uns 20 GB livres. No Linux, é `tools/build_all.sh <iso> <pasta>`.
 
 Se aparecer `internal compiler error` ou `Segmentation fault` no compilador, quem caiu foi ele, não o código do jogo. O script refaz
 só o que faltou, com menos arquivos por vez, até acabar. Se isso for comum no seu PC, cada vez num arquivo diferente, o normal é

@@ -50,14 +50,41 @@ build() { # <pasta> <alvo>: o compilador pode cair sem o codigo ter erro (falta 
 		printf '\n\033[1;33mParte nao compilou; faltam %s passos. Tentando de novo so o que faltou, %s por vez\033[0m\n' "$now" "$jobs"
 	done
 }
-same_source() { # <pasta de build>: feita de outra copia deste repositorio, o CMake a recusa; recomeca
+same_source() { # <pasta de build>: feita de outra copia do codigo, o CMake a recusa; recomeca
 	local from
 	from=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$1/CMakeCache.txt" 2>/dev/null || true)
-	if [ -n "$from" ] && [ "$from" != "$SRC" ]; then rm -rf "$1"; fi
+	if [ -n "$from" ] && [ "$from" != "$CODE_DIR" ]; then rm -rf "$1"; fi
 }
 [ -f "$DISC" ] || die "disco nao encontrado: $DISC"
-[ -f "$SRC/../runtime/rt_fiber.c" ] || die "falta o resto do repositorio: baixe o gow360 inteiro, nao so a pasta p3fes360"
+SHARED="$SRC/runtime"   # no zip pronto vem junto; no repositorio, fica ao lado
+[ -d "$SHARED" ] || SHARED="$SRC/../runtime"
+for f in "$SHARED/rt_fiber.c" "$SRC/CMakeLists.txt" "$SRC/prepare.py" "$SRC/host/machine.cpp"; do
+	[ -f "$f" ] || die "a pasta $SRC esta incompleta: falta $f. Extraia o zip inteiro numa pasta nova e use o .bat de dentro dela"
+done
 mkdir -p "$WORK" "$OUT"
+# Compila de uma copia que so muda onde o conteudo mudou: um zip novo, ou outra pasta, nao faz recompilar tudo
+CODE_DIR="$WORK/src"
+python3 -I - "$SRC" "$SHARED" "$CODE_DIR" <<'PYEOF' || die "nao consegui copiar o codigo para $CODE_DIR"
+import pathlib
+import sys
+
+source, shared, to = map(pathlib.Path, sys.argv[1:])
+want = {}
+for name in ("CMakeLists.txt", "prepare.py", "cmake", "compat", "host", "overlay", "tests", "tools", "botoes"):
+    top = source / name
+    for f in [top] if top.is_file() else top.rglob("*"):
+        if f.is_file() and "__pycache__" not in f.parts:
+            want[to / f.relative_to(source)] = f
+want.update({to / "runtime" / f.relative_to(shared): f for f in shared.rglob("*") if f.is_file()})
+for old in list(to.rglob("*")) if to.is_dir() else []:
+    if old.is_file() and old not in want:
+        old.unlink()
+for new, f in want.items():
+    data = f.read_bytes()
+    if not new.is_file() or new.read_bytes() != data:
+        new.parent.mkdir(parents=True, exist_ok=True)
+        new.write_bytes(data)
+PYEOF
 MEMJ=$(awk '/MemAvailable/ {printf "%d", $2 / 1500000}' /proc/meminfo)   # ~1,5 GB por processo
 JOBS=$(nproc)
 if [ "$MEMJ" -lt "$JOBS" ]; then JOBS=$((MEMJ > 0 ? MEMJ : 1)); fi
@@ -109,7 +136,7 @@ else
 	# Uma falha aqui nao impede o .xex: o que aparecer fica no diagnostico
 	rm -rf "$WORK/pc-saida" "$OUT/tela_pc.png" "$OUT/tela_gpu.png"
 	same_source "$WORK/pc"
-	if cmake -S "$SRC" -B "$WORK/pc" -G Ninja -DP3FES_DECOMP="$WORK/decomp" -DP3FES_VU1_DUMPS="$VU1" >/dev/null && build "$WORK/pc" p3boot; then
+	if cmake -S "$CODE_DIR" -B "$WORK/pc" -G Ninja -DP3FES_DECOMP="$WORK/decomp" -DP3FES_VU1_DUMPS="$VU1" >/dev/null && build "$WORK/pc" p3boot; then
 		CODE=0
 		timeout -k 5 300 "$WORK/pc/p3boot" --disc "$ISO" --vblanks 1800 --gpu --out "$WORK/pc-saida" >"$WORK/diagnostico" 2>&1 || CODE=$?
 		{ head -c 1000000 "$WORK/diagnostico"; echo; echo "== fim do registro:"; tail -n 15 "$WORK/diagnostico"
@@ -169,7 +196,7 @@ make -C "$XSDK" -j "$JOBS" TOOLCHAIN="$XGCC/bin/powerpc-xsdk-elf-" build/libxsdk
 
 step "7/7 Compilando o jogo e o .xex"
 same_source "$WORK/x360"
-cmake -S "$SRC" -B "$WORK/x360" -G Ninja -DP3FES_DECOMP="$WORK/decomp" -DP3FES_VU1_DUMPS="$VU1" -DCMAKE_TOOLCHAIN_FILE="$XSDK/cmake/xsdk.cmake" \
+cmake -S "$CODE_DIR" -B "$WORK/x360" -G Ninja -DP3FES_DECOMP="$WORK/decomp" -DP3FES_VU1_DUMPS="$VU1" -DCMAKE_TOOLCHAIN_FILE="$XSDK/cmake/xsdk.cmake" \
 	-DXSDK_TOOLCHAIN="$XGCC" -DXSDK_GLSLANG="$GLSLANG" >/dev/null
 build "$WORK/x360" p3fes
 cp "$WORK/x360/p3fes.xex" "$OUT/"

@@ -8,6 +8,11 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+set(SHARED ${CMAKE_SOURCE_DIR}/runtime)  # what it shares with gow360: inside in the ready zip, beside in the repository
+if(NOT EXISTS ${SHARED}/rt_fiber.c)
+  get_filename_component(SHARED ${CMAKE_SOURCE_DIR}/../runtime ABSOLUTE)
+endif()
+
 set(P3FES_DECOMP "" CACHE PATH "your checkout of P3FES-Decompilation")
 if(NOT EXISTS "${P3FES_DECOMP}/recomp/include/p3fes_recomp_rt.h")
   message(FATAL_ERROR "set -DP3FES_DECOMP=<checkout of P3FES-Decompilation>")
@@ -62,10 +67,10 @@ endif()
 add_library(p3_kernel STATIC
   ${BE}/kernel/bus_timebase.cpp ${BE}/kernel/intc_timers.cpp ${BE}/kernel/interrupts.cpp ${BE}/kernel/syscalls.cpp ${BE}/kernel/kernel.cpp
   ${BE}/kernel/dmac.cpp ${BE}/kernel/scheduler.cpp ${D}/runtime/native/kernel/native_kernel.cpp
-  compat/kernel_fibers.cpp ../runtime/rt_fiber.c)
-target_include_directories(p3_kernel BEFORE PUBLIC ${BE}/kernel ${D}/runtime/native/kernel PRIVATE ../runtime)
+  compat/kernel_fibers.cpp ${SHARED}/rt_fiber.c)
+target_include_directories(p3_kernel BEFORE PUBLIC ${BE}/kernel ${D}/runtime/native/kernel PRIVATE ${SHARED})
 if(CMAKE_SYSTEM_PROCESSOR STREQUAL "ppc")
-  set_source_files_properties(../runtime/rt_fiber.c PROPERTIES COMPILE_DEFINITIONS RT_FIBER_PPC_ASM)
+  set_source_files_properties(${SHARED}/rt_fiber.c PROPERTIES COMPILE_DEFINITIONS RT_FIBER_PPC_ASM)
 endif()
 target_link_libraries(p3_kernel PUBLIC p3_core)
 
@@ -193,9 +198,9 @@ set(PROGRAMS p3boot game_diff)
 # The console's title, p3fes.xex, with xsdk: -DCMAKE_TOOLCHAIN_FILE=<xsdk>/cmake/xsdk.cmake.
 if(XSDK)
   add_executable(p3fes EXCLUDE_FROM_ALL host/xenon/xenon_main.cpp host/xenon/screen.cpp host/xenon/sound.cpp host/xenon/xenos.cpp)
-  target_include_directories(p3fes PRIVATE host/xenon ../runtime)
+  target_include_directories(p3fes PRIVATE host/xenon ${SHARED})
   target_link_libraries(p3fes PRIVATE p3_machine p3_gpu)
-  xsdk_add_shaders(p3fes ${CMAKE_SOURCE_DIR}/../runtime/x360/xenon/blit.vert ${CMAKE_SOURCE_DIR}/../runtime/x360/xenon/blit.frag
+  xsdk_add_shaders(p3fes ${SHARED}/x360/xenon/blit.vert ${SHARED}/x360/xenon/blit.frag
     host/xenon/shaders/gs.vert host/xenon/shaders/gs.frag host/xenon/shaders/gs_plain.frag host/xenon/shaders/gs_over.vert host/xenon/shaders/gs_over.frag
     host/xenon/shaders/gs_open.frag host/xenon/shaders/gs_usual.frag host/xenon/shaders/gs_plain_open.frag host/xenon/shaders/gs_mean.frag)
   xsdk_add_xex(p3fes TITLE_ID 0x50334645 NAME "Persona 3 FES")
