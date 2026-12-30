@@ -103,6 +103,8 @@ def tree(p3fes360: pathlib.Path, p3: pathlib.Path, sha256: str) -> Tree:
            ("list(APPEND PROGRAMS p3fes)", "list(APPEND PROGRAMS persona4)"),
            ("p3boot", "p4boot", 4))
     t.edit("host/boot.cpp", ("p3boot", "p4boot", t.files["host/boot.cpp"].count(b"p3boot")), ("SLUS_216.21", "SLUS_217.82"))
+    for name in ("screen", "xenos"):  # named after the target
+        t.edit(f"host/xenon/{name}.cpp", ('"p3fes_shaders.h"', '"persona4_shaders.h"'))
     main = "host/xenon/xenon_main.cpp"
     t.edit(main,
            (re.compile(r"\bp3fes(?=\.(iso|ps2|txt|log|tmp)\b)"), "persona4", len(re.findall(rb"\bp3fes(?=\.(?:iso|ps2|txt|log|tmp)\b)", t.files[main]))),
