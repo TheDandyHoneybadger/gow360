@@ -8,8 +8,8 @@ HERE="$(cd "$(dirname "$0")/.." && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/persona4/p3fes360"
-# :./ e a pasta deste script dentro do repositorio
-git -C "$HERE" archive HEAD:./ | tar x -C "$TMP/persona4"
+# Dentro de uma subpasta do repositorio, o git archive leva so ela
+git -C "$HERE" archive HEAD | tar x -C "$TMP/persona4"
 git -C "$P3PORT" archive HEAD | tar x -C "$TMP/persona4/p3fes360"
 rm -f "$ZIP"
 python3 - "$TMP" "$ZIP" <<'PYEOF'
