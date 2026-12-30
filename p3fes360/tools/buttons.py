@@ -2,7 +2,8 @@
 
 Nobody has listed where the disc keeps them, so they are looked for: the four symbols, in the textures (TMX) of the menus and
 of the battle's panels, and in the font (FNT); L1, R1, L2 and R2 too, written on a button. One shape alone proves nothing (a ring may be a clock), so a texture has to
-have several of them, or the colours the symbols have on a PlayStation pad. Used by mods.py."""
+have several of them, or the colours the symbols have on a PlayStation pad. A triangle that begins a word, as in the battle's
+RUSH, is told by the word: the sprite sets (SPR) say where one picture of a texture ends. Used by mods.py."""
 import colorsys
 import json
 import pathlib
@@ -21,6 +22,10 @@ N = 24  # the side shapes are compared at
 # Folders without the buttons of an interface: movies, sound, faces, models, cards, effects.
 SKIPPED = {"SFD", "SOUND", "SOUND2", "BUSTUP", "CUTIN", "MODEL", "SKILL", "PERSONA", "PACK", "RMD", "SARCANA", "IRX_NEW", "FTP_IRX", "MAP", "GRMD",
            "EFFECT", "BTL_EFFECT"}
+
+
+# The battle wheel's "triangle RUSH": this sprite of the first set in the panel archives (the game's sub_21F410 lays it out).
+RUSH = re.compile(r"(AGS2?_)?BP_ALL\.BIN"), 14
 
 
 # ---- shapes ----
@@ -285,6 +290,7 @@ class Found:
     def __init__(self, name, score, box, plain, coloured):
         self.name, self.score, self.box, self.plain, self.coloured = name, score, box, plain, coloured
         self.side = max(box[2] - box[0], box[3] - box[1])
+        self.keep = frozenset()  # pixels of the texture that stay, though they are in the box
 
 
 def look(t: Tmx, box: tuple[int, int, int, int], eased=False) -> Found | None:
@@ -349,6 +355,123 @@ def believed(found: list[Found]) -> list[Found]:
     return out + (sides if out or len({f.name for f in sides}) >= 2 else [])
 
 
+# ---- a triangle that begins a word ----
+def sprites(data: bytes) -> dict[int, list[tuple[tuple[int, int, int, int], tuple[int, int]]]]:
+    """What the sprite sets of a file cut from each texture: by the texture's place, boxes and which sprite of which set."""
+    out, sets, at = {}, 0, data.find(b"SPR0")
+    while at >= 0:
+        start = at - 8
+        at = data.find(b"SPR0", at + 4)
+        if start < 0:
+            continue
+        try:
+            textures, count, first, second = struct.unpack_from("<HHII", data, start + 20)
+            if not 0 < textures <= 512 or not 0 < count <= 4096:
+                continue
+            places = [start + struct.unpack_from("<I", data, start + first + 8 * k + 4)[0] for k in range(textures)]
+            if any(data[p + 8:p + 12] != b"TMX0" for p in places):
+                continue
+            for k in range(count):
+                s = start + struct.unpack_from("<I", data, start + second + 8 * k + 4)[0]
+                texture, box = struct.unpack_from("<I", data, s + 24)[0], struct.unpack_from("<4i", data, s + 84)
+                if texture < textures:
+                    out.setdefault(places[texture], []).append((box, (sets, k)))
+        except struct.error:
+            continue
+        sets += 1
+    return out
+
+
+def begins(t: Tmx, box: tuple[int, int, int, int], known: bool) -> Found | None:
+    """The triangle at the start of a sprite with a word after it, with the disc it may be on. Known is for a sprite that has one."""
+    x0, y0, x1, y1 = max(box[0], 0), max(box[1], 0), min(box[2], t.w), min(box[3], t.h)
+    w, h = x1 - x0, y1 - y0
+    if not 9 <= h <= 48 or not 2 * h <= w <= 9 * h:
+        return None
+    px = [t.colour(y * t.w + x) for y in range(y0, y1) for x in range(x0, x1)]
+    solid = [p for p in px if p[3] > 24]
+    if len(solid) < .08 * w * h:
+        return None
+    group, best = kinds(solid), None
+    n = max(group.values()) + 1
+    for take in range(1, 2 ** n):
+        mask = [int(p[3] > 24 and take >> group[p] & 1) for p in px]
+        parts = sorted(b for b in boxes(bytes(mask), w) if b[3] - b[1] >= .35 * h)
+        if len(parts) < 3 or parts[0][0] > .4 * h or parts[0][2] > 1.4 * h:
+            continue
+        a, b, c, d = parts[0]
+        small = shrunk([float(mask[y * w + x]) for y in range(b, d) for x in range(a, c)], c - a, d - b, .8, 1.9)
+        if not small:
+            continue
+        like = likeness(small[0])
+        foot, top = small[0][-3 * N:], small[0][:4 * N]
+        # The A of a word is open below, and so is an R; a D or a square is wide above.
+        shut = min(sum(foot[y * N + x] for y in range(3)) / 3 for x in range(4, N - 4)) > .15 and sum(top[y * N + x] for y in range(4) for x in (0, 1, 2, -1, -2, -3)) < 5
+        score = like["triangle"]
+        if not shut or score < (.4 if known else .5) or not known and score < max(like.values()) or best and score <= best[0]:
+            continue
+        best = score, parts, mask
+    if not best:
+        # RUSH's is where the game's picture shows it, however its shape is told.
+        cols = [x for x in range(w) if any(px[y * w + x][3] > 24 for y in range(h))]
+        side = round(.23 * (cols[-1] + 1 - cols[0]))
+        if not known or not 3 * h <= w <= 5.5 * h or side < 9:
+            return None
+        up = max(0, (h - side) // 2)
+        return Found("triangle", 0.0, (x0 + cols[0], y0 + up, x0 + cols[0] + side, min(y1, y0 + up + side)), False, False)
+    score, ((a, b, c, d), after, *_), ink_ = best
+    left = next(x for x in range(w) if any(px[y * w + x][3] > 24 for y in range(h)))
+    margin = a - left if a - left <= .4 * h else 0
+    a, c = a - margin, min(c + margin, after[0])
+    if not margin:  # with its soft edge
+        a, b, c, d = max(a - 1, 0), max(b - 1, 0), min(c + 1, after[0]), min(d + 1, h)
+    middle, up, down = (a + c) // 2, b, d
+    while up > 0 and px[(up - 1) * w + middle][3] > 24:
+        up -= 1
+    while down < h and px[down * w + middle][3] > 24:
+        down += 1
+    if down - up > 1.4 * (c - a) or margin == 0:  # it is on no disc of its own
+        side = max(c - a, d - b)
+        up = max(0, (b + d - side) // 2)
+        down = min(h, up + side)
+    f = Found("triangle", score, (x0 + a, y0 + up, x0 + c, y0 + down), False, False)
+    # What the pad's round button leaves free stays, unless it is the triangle's.
+    rx, ry = (c - a) / 2, (down - up) / 2
+    f.keep = frozenset((y0 + y) * t.w + x0 + x for y in range(up, down) for x in range(a, c)
+                       if not ink_[y * w + x] and ((x + .5 - a - rx) / (rx + .5)) ** 2 + ((y + .5 - up - ry) / (ry + .5)) ** 2 > 1)
+    return f
+
+
+def words(t: Tmx, cut: list, known) -> list[Found]:
+    """The triangles that begin a word in the sprites cut from the texture."""
+    out = []
+    for box, which in cut:
+        f = begins(t, box, known(which))
+        if f and all(f.box[2] <= g.box[0] or g.box[2] <= f.box[0] or f.box[3] <= g.box[1] or g.box[3] <= f.box[1] for g in out):
+            out.append(f)
+    return out
+
+
+def two_tone(t: Tmx, f: Found, png: tuple) -> list[tuple]:
+    """The button in the colours that were there, for a texture with no room for its own."""
+    x0, y0, x1, y1 = f.box
+    old = [p for y in range(y0, y1) for x in range(x0, x1) if (p := t.colour(y * t.w + x))[3] > 24]
+    light = lambda p: .3 * p[0] + .59 * p[1] + .11 * p[2]
+    dark, ink_ = min(old, key=light), max(old, key=light)
+    if light(ink_) - light(dark) < 60:  # it was on nothing
+        dark = min((p for p in map(t.colour, range(t.w * t.h)) if p[3] > 60), key=light)
+    w, h = x1 - x0, y1 - y0
+    new = picture(png, w, h, True)
+    inner = [light(new[y * w + x]) for y in range(h // 4, h - h // 4) for x in range(w // 4, w - w // 4)]
+    low, high = min(inner), max(max(inner), min(inner) + 1)
+    out = []
+    for k, p in enumerate(new):
+        letter_ = .5 - max(abs((k % w + .5) / w - .5), abs((k // w + .5) / h - .5)) > .2
+        v = min(1, max(0, (light(p) - low) / (high - low))) if letter_ else 0
+        out.append((*(round(a + (b - a) * v) for a, b in zip(dark[:3], ink_[:3])), p[3]))
+    return out
+
+
 def picture(png: tuple, w: int, h: int, stretched: bool) -> list[tuple]:
     """An icon as w by h pixels of the GS, whose alpha goes to 128. A round one is stretched, as what was there was."""
     if not stretched:
@@ -370,8 +493,9 @@ def picture(png: tuple, w: int, h: int, stretched: bool) -> list[tuple]:
     return out
 
 
-def put(t: Tmx, data: bytearray, found: list[Found], icons: dict) -> bool:
-    """The icons over the symbols, in data and in t; False if the texture has no room for their colours."""
+def put(t: Tmx, data: bytearray, found: list[Found], icons: dict, own=True) -> bool:
+    """The icons over the symbols, in data and in t; False if the texture has no room for their colours. With own=False they
+    take those of the picture, whatever they cost."""
     want = {}
     for f in found:
         x0, y0, x1, y1 = f.box
@@ -379,8 +503,10 @@ def put(t: Tmx, data: bytearray, found: list[Found], icons: dict) -> bool:
             up = max(0, (x1 - x0 - y1 + y0) // 2)
             if y0 >= up and y1 + up <= t.h and not any(any(t.solid[y * t.w + x0:y * t.w + x1]) for y in (*range(y0 - up, y0), *range(y1, y1 + up))):
                 y0, y1 = y0 - up, y1 + up
-        for k, p in enumerate(picture(icons[XBOX[f.name]], x1 - x0, y1 - y0, len(f.name) > 2)):
-            want[(y0 + k // (x1 - x0)) * t.w + x0 + k % (x1 - x0)] = p
+        icon = icons[XBOX[f.name]]
+        for k, p in enumerate(picture(icon, x1 - x0, y1 - y0, len(f.name) > 2) if own else two_tone(t, f, icon)):
+            if (to := (y0 + k // (x1 - x0)) * t.w + x0 + k % (x1 - x0)) not in f.keep:
+                want[to] = p
     if not t.colours:
         for k, p in want.items():
             data[t.pixels + 4 * k:t.pixels + 4 * k + 4] = bytes(p)
@@ -415,7 +541,7 @@ def put(t: Tmx, data: bytearray, found: list[Found], icons: dict) -> bool:
                 s[4] += n
         new = [(i, (*(round(c / s[3]) for c in s[:3]), round(s[3] / s[4])) if (s := sums[i])[3] else p) for i, p in new]
     have += [(i, seen(p)) for i, p in new]
-    if sum(min(far(v, q) for _, q in have) * count[p] for p, v in points.items()) / sum(count.values()) > 900:
+    if own and sum(min(far(v, q) for _, q in have) * count[p] for p, v in points.items()) / sum(count.values()) > 900:
         return False
     for i, p in new:
         t.palette[i] = p
@@ -615,18 +741,28 @@ def one_file(path: tuple[str, ...], data: bytes, icons: dict) -> tuple[bytes, li
             return got[0], said, pictures
         return data, said, pictures
     at = data.find(b"TMX0")
+    cut = sprites(data) if at >= 8 else {}
+    known = lambda which: which == (0, RUSH[1]) and RUSH[0].fullmatch(path[-1]) is not None
     while at >= 8:
         try:
             t = Tmx(data, at - 8)
             if t.w * t.h <= 512 * 512:
-                found = searched(t)
-                if found:
-                    before = seen(t)
-                    if put(t, out, found, icons):
-                        pictures += [(t.w, t.h, before), (t.w, t.h, seen(t))]
-                        said += [f"imagem em {at - 8}: {SHOWN[f.name]} em {f.box[0]},{f.box[1]} ({f.box[2] - f.box[0]}x{f.box[3] - f.box[1]}) -> {XBOX[f.name]}" for f in found]
+                done, alone = [], searched(t)
+                word = [f for f in words(t, cut.get(at - 8, []), known)
+                        if all(f.box[2] <= g.box[0] or g.box[2] <= f.box[0] or f.box[3] <= g.box[1] or g.box[3] <= f.box[1] for g in alone)]
+                before = seen(t) if alone or word else b""
+                if alone:
+                    if put(t, out, alone, icons):
+                        done += alone
                     else:
                         said.append(f"imagem em {at - 8}: sem cores livres para os botões; ficou como era")
+                if word and (put(t, out, word, icons) or put(t, out, word, icons, False)):
+                    done += word
+                if any(known(which) for _, which in cut.get(at - 8, [])) and not word:
+                    said.append(f"imagem em {at - 8}: o △ do RUSH não foi reconhecido; ficou como era")
+                if done:
+                    pictures += [(t.w, t.h, before), (t.w, t.h, seen(t))]
+                    said += [f"imagem em {at - 8}: {SHOWN[f.name]} em {f.box[0]},{f.box[1]} ({f.box[2] - f.box[0]}x{f.box[3] - f.box[1]}) -> {XBOX[f.name]}" for f in done]
         except ValueError:
             pass
         at = data.find(b"TMX0", at + 4)

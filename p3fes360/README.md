@@ -73,6 +73,10 @@ cor só, entra um círculo com a letra recortada. A procura leva alguns minutos 
 * `botoes_trocados.txt`: o que foi trocado, arquivo por arquivo;
 * `botoes_trocados.png`: cada imagem antes e depois.
 
+O △ do RUSH, na roda de comandos da batalha, é um caso à parte: está sozinho na imagem e colado à palavra. Ele é achado pelo
+sprite que o jogo usa ali (o 14 do primeiro conjunto de `BTL/SND_BENC/PANEL/*BP_ALL.BIN`). Outros △ que comecem uma palavra
+são trocados do mesmo jeito.
+
 **Isso foi testado com imagens feitas para o teste, não com o disco de verdade.** Um botão que o jogo desenhe de outro jeito, ou menor que uns
 18 pixels, pode ficar como era. Start, Select e o direcional não são trocados.
 
@@ -81,6 +85,12 @@ cor só, entra um círculo com a letra recortada. A procura leva alguns minutos 
 * Depois de qualquer troca, copie os `p3fes.iso.*` outra vez. A sua ISO nunca é alterada.
 
 Ícones: "FREE Controller & Keyboard Prompts" de Nicolae (Xelu) Berbece, [Those Awesome Guys](https://thoseawesomeguys.com/prompts/), licença CC0.
+
+### Textos do cartão de memória
+
+As mensagens sobre o cartão de memória do PS2 falam agora do "Xbox 360 Storage": ao abrir, "Checking Xbox 360 Storage"; ao
+salvar, "Saving to Xbox 360 Storage". A troca é feita na memória quando o programa é carregado (`host/wording.h`), sem mexer na
+sua ISO. Os textos novos cabem no lugar dos antigos, e se algo não estiver onde se espera, nada muda e o log avisa.
 
 ### Mods
 
@@ -194,7 +204,7 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
   sempre little-endian. O DMA converte na entrada e na saída.
 - `compat/`: fibers do kernel sobre o `runtime/rt_fiber.c` do gow360, arquivos sem Windows.
 - Despacho: todas as funções do jogo já são C++ no decomp, então o `prepare.py` o gera das listas de endereços, sem o ELF.
-- `host/`: a máquina montada (`machine.cpp`), o `p3boot` e o `game_diff`; em `host/xenon`, o programa do console.
+- `host/`: a máquina montada (`machine.cpp`), os textos do cartão (`wording.h`), o `p3boot` e o `game_diff`; em `host/xenon`, o programa do console.
 - `compat/xenon_tls.cpp`: na toolchain do console, a memória `thread_local` era liberada antes de seus destrutores
   rodarem, o que quebrava o fim das threads do vídeo. O arquivo acerta a ordem.
 - `compat/draws.cpp`: as primitivas do GS com o mesmo estado são desenhadas juntas e, quando nada se sobrepõe na memória

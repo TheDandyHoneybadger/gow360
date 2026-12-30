@@ -368,7 +368,6 @@ int main() {
     static p3fes360::Screen screen;
     static p3fes360::Sound sound;
     if (!screen.open(3, s.wide)) return 1;
-    screen.say("Persona 3 FES\n\nOpening the disc...");
 
     // Never destroyed: the game's threads are still suspended on their stacks when it stops.
     auto& m = *new p3fes360::Machine;
@@ -397,7 +396,6 @@ int main() {
         explain(screen, "The game cannot start.\n\n" + why + "\n\nPut your own disc beside this program as p3fes.iso.000, p3fes.iso.001, ...\n(tools/split_iso.py cuts it).");
         std::exit(1);
     }
-    screen.say("");
     std::unique_ptr<p3fes360::gpu::Renderer> renderer;
     std::unique_ptr<p3fes360::Meshes> meshes;
     if (s.gpu) {

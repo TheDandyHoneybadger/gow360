@@ -1,4 +1,5 @@
 """tools/buttons.py on pictures and a font made here: the PlayStation's buttons become the pad's, and nothing else changes."""
+import functools
 import pathlib
 import struct
 import sys
@@ -111,6 +112,91 @@ def pixels(data: bytes) -> list[tuple]:
     return out
 
 
+STROKES = {"A": [[(0, 1), (.5, 0), (1, 1)], [(.2, .65), (.8, .65)]], "C": [[(1, .15), (.7, 0), (.3, 0), (0, .3), (0, .7), (.3, 1), (.7, 1), (1, .85)]],
+           "D": [[(0, 0), (.6, 0), (1, .3), (1, .7), (.6, 1), (0, 1), (0, 0)]], "H": [[(0, 0), (0, 1)], [(1, 0), (1, 1)], [(0, .5), (1, .5)]],
+           "K": [[(0, 0), (0, 1)], [(1, 0), (0, .55), (1, 1)]], "R": [[(0, 1), (0, 0), (.7, 0), (1, .25), (.7, .5), (0, .5)], [(.5, .5), (1, 1)]],
+           "S": [[(1, .15), (.7, 0), (.3, 0), (0, .25), (.3, .5), (.7, .5), (1, .75), (.7, 1), (.3, 1), (0, .85)]], "T": [[(0, 0), (1, 0)], [(.5, 0), (.5, 1)]],
+           "U": [[(0, 0), (0, .75), (.3, 1), (.7, 1), (1, .75), (1, 0)]], "4": [[(.5, 0), (1, 1), (0, 1), (.5, 0)]]}
+
+
+@functools.cache
+def lettering(word: str, n: int, ink: tuple, disc: tuple | None, plate: tuple | None, line=1.7) -> tuple[int, list[tuple]]:
+    """A word n high as the battle has RUSH: thin letters on a glow, a 4 for a triangle on its disc. Its width and pixels."""
+    high, step = .62 * n, .84 * n
+    w = round(step * len(word) + .1 * n)
+    out = []
+    for y in range(n):
+        for x in range(w):
+            sums = [0, 0, 0, 0]
+            for j in range(3):
+                for i in range(3):
+                    u, v = x + (i + .5) / 3, y + (j + .5) / 3
+                    far = min(near(u, v, *((k * step + .16 * n + a * .62 * n, .19 * n + b * high) for a, b in ends))
+                              for k, letter in enumerate(word) for line_ in STROKES[letter] for ends in zip(line_, line_[1:]))
+                    c = ink if far <= line / 2 else plate if plate and far <= 2.4 and u > (disc is not None) * .95 * n else None
+                    if not c and disc and (u - .47 * n) ** 2 + (v - n / 2) ** 2 <= (n * .47) ** 2:
+                        c = disc
+                    if c:
+                        sums = [a + b * c[3] for a, b in zip(sums, (*c[:3], 1))]
+            out.append((*(round(v / sums[3]) for v in sums[:3]), round(sums[3] / 9)) if sums[3] else (0, 0, 0, 0))
+    return w, out
+
+
+def sprite_set(textures: list[bytes], cut: list[tuple]) -> bytes:
+    """A set of sprites: of which texture each is, and its box."""
+    at = 32 + 8 * len(textures) + 8 * len(cut)
+    first = b"".join(struct.pack("<2I", 0, at + 128 * k) for k in range(len(cut)))
+    bodies = b"".join(struct.pack("<20x2I56x4i28x", 0, texture, *box) for texture, box in cut)
+    at += len(bodies)
+    places = []
+    for t in textures:
+        places.append(at)
+        at += len(t)
+    return struct.pack("<2HI4s2I2H2I", 1, 0, at, b"SPR0", 32, 0, len(textures), len(cut), 32, 32 + 8 * len(textures)) \
+        + b"".join(struct.pack("<2I", 0, p) for p in places) + first + bodies + b"".join(textures)
+
+
+def words() -> None:
+    """The triangle that begins a word: only that changes, whatever the texture's colours are."""
+    icons = buttons.load(HERE.parent / "botoes")
+    cyan, blue, grey, white = (135, 226, 245, 128), (62, 104, 135, 110), (62, 66, 74, 110), (240, 240, 240, 128)
+    for n in (14, 15, 16, 18, 22):
+        for psm in (0, 0x13, 0x14):
+            things, cut, y = [], [(0, (0, 60, 8, 64))] * 14, 1
+            for word, *how in (("4RUSH", cyan, grey, blue), ("ATTACK", cyan, None, blue), ("DASH", white, grey, None), ("4RUSH", white, None, None)):
+                w, px = lettering(word, n, *how)
+                cut.append((0, (3, y, 3 + w, y + n)))
+                things.append((3, y, w, px))
+                y += n + 2
+            image = texture(256, 128, things)
+            if psm == 0x13:  # no colour is free
+                for k in range(256 * 100, 256 * 128):
+                    image[k] = (k % 16 * 6, 90 + k % 16 * 6, 90 + k // 16 % 16 * 9, 128)
+            data = sprite_set([tmx(256, 128, image, psm)], cut)
+            if psm == 0x13:
+                body = bytearray(data[-256 * 128:])
+                body[-256:] = bytes(range(256))
+                data = data[:-len(body)] + bytes(body)
+            for name in ("BP_ALL.BIN", "OTHER.SPR"):
+                new, said, _ = buttons.one_file(("BTL", "SND_BENC", "PANEL", name), data, icons)
+                at = data.index(b"TMX0") - 8
+                before, after = pixels(data[at:]), pixels(new[at:])
+                changed = {k for k in range(len(before)) if before[k] != after[k]}
+                assert changed and len(said) == 2, (n, psm, said)
+                for k in changed:
+                    x, y = k % 256 - 3, (k // 256 - 1) % (n + 2)
+                    assert k // 256 < 1 + 4 * (n + 2) and (k // 256 - 1) // (n + 2) in (0, 3) and x < 1.02 * n and y < n, (n, psm, x, y)
+                for row in (0, 3):  # a letter on something filled, where the triangle was open
+                    face = [after[(1 + row * (n + 2) + n // 2 + j) * 256 + 3 + n // 2 + i] for i in range(-n // 4, n // 4 + 1) for j in range(-n // 4, n // 4 + 1) if i * i + j * j <= n * n / 16]
+                    light = [sum(p[:3]) for p in face]
+                    assert max(light) - min(light) > 90 and min(p[3] for p in face) > 60, (n, psm, row, light)
+                if psm == 0:
+                    top = [after[(1 + n // 2 + j) * 256 + 3 + n // 2 + i] for i in range(-n // 3, n // 3 + 1) for j in range(-n // 3, n // 3 + 1)]
+                    assert sum(p[0] for p in top) > sum(p[2] for p in top), "not the Y's yellow"
+        if n == 16 and len(sys.argv) > 2:
+            pathlib.Path(sys.argv[2]).write_bytes(buttons.sheet([(256, 128, buttons.seen(buttons.Tmx(d, at))) for d in (data, new)]))
+
+
 def font(glyphs: list[bytes], spare: int) -> bytes:
     """A 32 x 32 font whose dictionary gives every byte value 8 bits."""
     nodes = [(0, 2 * k + 1, 2 * k + 2) for k in range(255)] + [(0, 0, k) for k in range(256)]
@@ -136,6 +222,7 @@ def glyph(name: str) -> bytes:
 
 
 def main() -> None:
+    words()
     show = [pathlib.Path(p) for p in sys.argv[1:]]  # where to leave the picture of what changed
     names = list(HUES)
     row = lambda n, disc, colour=None: [(8 + 40 * k, 6, n, button(name, n, disc, colour)) for k, name in enumerate(names)]

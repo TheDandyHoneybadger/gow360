@@ -231,6 +231,7 @@ p3_test(rt_tests ${T}/rt/test_main.cpp ${T}/rt/test_rt_core.cpp ${BE}/tests/test
 p3_test(guest_bytes_test tests/guest_bytes.cpp)
 p3_test(vu0_test tests/vu0.cpp)
 p3_test(flat_test tests/flat.cpp)
+p3_test(wording_test tests/wording.cpp)
 p3_test(unpack_test tests/unpack.cpp)
 
 # Kernel and devices, by the decomp's tests of each. Its cases that need the game's files skip themselves without them.

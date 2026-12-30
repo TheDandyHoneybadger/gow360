@@ -1,4 +1,5 @@
 #include "machine.h"
+#include "wording.h"
 #include "vu1/ahead.h"
 #include "vu1/counts.h"
 
@@ -92,6 +93,7 @@ std::string Machine::load_program() {
         if (was > 1.3f && was < 1.37f) mem_->write(kAspect, opt_.aspect);
         else log("main")("the picture stays 4:3: the program does not have its shape where it is looked for");
     }
+    if (!wording::apply(*mem_)) log("main")("the memory card's messages stay the PlayStation's: they are not where they are looked for");
     return {};
 }
 
