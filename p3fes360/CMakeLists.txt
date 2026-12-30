@@ -161,7 +161,8 @@ target_link_libraries(p3_ipu PUBLIC p3_core Threads::Threads)
 
 # The game's functions. Unused ones are not dropped here: this target is also the measure of the code's size.
 file(GLOB_RECURSE GAME ${D}/game/src/*.cpp)
-foreach(F render/mesh render/core3 render/rw_leaves render/render_game2_hg render/render_im2d render/draw_layer model/anim fx/fx_layers fx/fx_epl battle/battle_fx battle/band20_panel battle/band20_bcm battle/field6_shuffle
+foreach(F render/mesh render/core3 render/rw_leaves render/render_game2_hg render/render_im2d render/sweep5a render/render_game2 kwln/task field/finalA unblock/unblock_msg ui/sweep5c facility/shops
+        battle/battle_panel battle/battle4 battle/battle5 battle/battle6_panel render/draw_layer model/anim fx/fx_layers fx/fx_epl battle/battle_fx battle/band20_panel battle/band20_bcm battle/field6_shuffle
         ui/font2 ui/ui3 ui/ui5 ui/ui6_comu ui/ui6_party ui/ui6_system boot/boot_panels calendar/calendar battle/battle_camera battle/battle_camera_1 battle/battle_camera_2
         battle/battle_camera_3 battle/battle_camera_4 battle/battle_camera_5)  # adapted
   list(REMOVE_ITEM GAME ${D}/game/src/${F}.cpp)

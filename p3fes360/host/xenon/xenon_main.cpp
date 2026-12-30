@@ -14,6 +14,7 @@
 #include "p3fes/gs/gs_pipeline.h"
 #include "p3fes360/compose.h"
 #include "p3fes360/draws.h"
+#include "p3fes360/flat.h"
 #include "screen.h"
 #include "sound.h"
 #include "xenos.h"
@@ -63,6 +64,7 @@ struct Settings {
     bool meshes = true;      // meshes=0|1: draw the common meshes without VU1
     bool smoke = false;      // smoke: run without a disc, till the program misses its data
     bool wide = true;        // wide=0|1: 16:9, the cameras seeing more to the sides; 0: the game's own 4:3
+    bool whole = false;      // movies=fill|whole: with wide, the movies cut above and below to fill the screen, or with bars
     unsigned scale = 2;      // scale=1|2: pixels each way the GPU draws the game's pictures with for one of the PS2's
     bool mute = false;       // mute
     bool unpaced = false;    // unpaced: as fast as it goes, to measure
@@ -89,6 +91,7 @@ Settings read_settings() {
         else if (key == "meshes") s.meshes = on;
         else if (key == "smoke") s.smoke = on;
         else if (key == "wide") s.wide = on;
+        else if (key == "movies") s.whole = v == "whole";
         else if (key == "scale") s.scale = std::strtoul(v.c_str(), nullptr, 0) == 1 ? 1 : 2;
         else if (key == "mute") s.mute = on;
         else if (key == "unpaced") s.unpaced = on;
@@ -233,14 +236,11 @@ private:
         flips_ = gs.flip_count();
         since_ = 0;
         const gs::DisplayRegs regs = gs.priv().display();
-        // The movies are 4:3 and stay so.
-        if (const u64 now = m_.movie_pictures(); now != movie_) movie_ = now, movie_at_ = vblanks;
-        const bool wide = s_.wide && (!movie_ || vblanks - movie_at_ > 20);
-        auto compose = [this, &gs, regs, wide] {
+        auto compose = [this, &gs, regs] {
             {
                 const prof::Scope zone(prof::Zone::GsCrtc);
                 if (renderer_) {
-                    renderer_->present(regs, wide);
+                    renderer_->present(regs, s_.wide);
                     presented_.fetch_add(1, std::memory_order_relaxed);
                 } else {
                 if (!p3fes360::compose_quick(gs.core().mem(), regs, picture_)) picture_ = gs::compose(gs.core().mem(), regs);
@@ -325,7 +325,6 @@ private:
     const Settings& s_;
     u64 flips_ = ~0ull, leave_since_ = 0, wall0_ = 0, cycles0_ = 0, waited_ = 0, said_ = 0, said_cycles_ = 0;
     unsigned since_ = 0;
-    u64 movie_ = 0, movie_at_ = 0;  // the pictures of movies there were, and when the last came
     u64 drawing_ = 0;
     p3fes360::Machine::Moment before_;  // the last blank
     u64 before_at_ = 0;
@@ -380,6 +379,7 @@ int main() {
     o.smoke = s.smoke;
     o.gs_threads = s.threads;
     if (s.wide) o.aspect = 16.0f / 9.0f;
+    p3fes360::FlatMovie::whole = s.whole;
     // Beside the GS's own thread (4): the sound's and the screen's, which mostly wait, then the one next to the game's.
     static constexpr unsigned kHelpers[] = {5, 3, 1};
     if (!s.gpu) o.raster_on.assign(kHelpers, kHelpers + s.raster);

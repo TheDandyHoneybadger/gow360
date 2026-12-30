@@ -34,11 +34,24 @@ original, que o port carrega na memória, e os 114 programas do VU1 (a geometria
 ### 16:9
 
 É o mesmo ajuste do patch conhecido do PCSX2: a proporção que o jogo usa nas câmeras passa de 4:3 para 16:9, e a imagem ocupa
-a tela toda. O 3D mostra mais dos lados, sem distorcer, também no Shuffle Time, que usa uma câmera própria. Mantêm a proporção
-original, embora sejam 2D: os retratos das conversas e dos Social Links, as figuras de corpo inteiro e a persona ao fundo do
-menu, o painel do grupo e a roda de comandos nas batalhas, os rostos que cruzam a tela nos ataques (ocupam a largura toda e
-perdem um pouco em cima e embaixo) e a data com a lua. Os outros painéis, os textos e o minimapa do Tartarus ficam mais largos. Os
-filmes continuam em 4:3. Com `wide=0` no `p3fes.txt`, tudo volta a 4:3.
+a tela toda. O 3D mostra mais dos lados, sem distorcer, também no Shuffle Time, que usa uma câmera própria.
+
+Os filmes em CG ocupam a tela toda, sem esticar: perdem 4% em cima e 4% embaixo, ou 12,5% em cima e embaixo os poucos que
+não têm as barras pretas. Com `movies=whole` no `p3fes.txt`, aparecem inteiros, com barras dos lados.
+
+Também mantêm a forma original, embora sejam 2D:
+
+- os diálogos inteiros: janela, nome, texto e escolhas;
+- os textos e quase todos os números do jogo, também nos menus e nas lojas;
+- nas batalhas: o painel do grupo, a roda de comandos, as mensagens, as perguntas, a análise do inimigo, as placas com
+  nome e vida, os números de dano, as marcas sobre cada um e o resultado;
+- na exploração: a data com a lua, o grupo, o nome do lugar e os sinais sobre as pessoas;
+- os retratos, as figuras de corpo inteiro, a persona ao fundo do menu e os rostos que cruzam a tela nos ataques (ocupam
+  a largura toda e perdem um pouco em cima e embaixo);
+- o logo da tela de título.
+
+Continuam mais largos as molduras e os fundos dos menus, das lojas e das telas de salvar e de dar nome, o mapa da cidade, o
+minimapa e as figuras dos andares do Tartarus. Com `wide=0` no `p3fes.txt`, tudo volta a 4:3.
 
 ### Serrilhado
 
@@ -140,6 +153,7 @@ Back+Start+LB+RB por 2 segundos sai do jogo. Um `p3fes.txt` opcional, com uma op
 | `threads=0`, `1` ou `2` | threads que executam o VU1 e o GS (padrão 2) |
 | `raster=0` a `3` | com `gpu=0`, threads que ajudam a desenhar (padrão 3) |
 | `wide=1` ou `0` | 16:9, com as câmeras 3D mais abertas (padrão), ou 4:3 com barras dos lados |
+| `movies=fill` ou `whole` | no 16:9, os filmes ocupam a tela, cortados em cima e embaixo (padrão), ou aparecem inteiros, com barras dos lados |
 | `meshes=1` ou `0` | desenha as malhas sem o VU1 (padrão), ou tudo pelo VU1, para comparar |
 | `scale=2` ou `1` | desenha as telas do jogo com o dobro de pontos em cada direção (padrão), ou com os do PS2 |
 | `mute` | sem som |

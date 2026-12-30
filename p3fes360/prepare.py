@@ -832,13 +832,16 @@ struct near {
         return sub(t, rf"(\nvoid {fn}\(EEContext& ctx\) \{{\n)", rf"\g<1>{keep}{how};\n", 1, name)
 
     t = group(t, "sub_114450", "(ctx, 640.0f)", name)  # the persona behind the menu, which fades out to the left
+    # what floats over each fighter of a battle with its own orders
+    t = sub(t, r"(            s0 = addiu\(v1, 16\);\n)(            lw\(v1, v1, 16\);)", r"\1        " + keep.strip() + r" = ::p3fes360::Flat::over(ctx, s0.u() + 800);\n\2", 1, name)
     save("game/render_game2_hg.cpp", '#include "p3fes360/bust_up.h"\n' + flat + t)
     for f, groups, pictures in (
         ("render/draw_layer", {"sub_126710": "(ctx, std::bit_cast<float>(ctx.gpr[5].u32[0]), 512.0f)"}, 0),  # the figure of the Status page
         ("battle/band20_panel", {"sub_22DF10": "(ctx, 640.0f)"}, 0),  # the party at the right in a battle
         ("battle/band20_bcm", {"sub_221B60": "(ctx, 0.0f)", "sub_22BCF0": ""}, 0),  # the wheel of commands at the left, but not its line of help
         ("ui/ui3", {"H_DayPartsDraw_DrawHud": "(ctx, 640.0f)"}, 0),  # the date and the moon at the top right
-        ("ui/ui5", {"sub_137300": "(ctx, std::bit_cast<float>(ctx.gpr[4].u32[0]) + 56.0f)"}, 1),  # the card of a social link
+        ("ui/ui5", {"sub_137300": "(ctx, std::bit_cast<float>(ctx.gpr[4].u32[0]) + 56.0f)",  # the card of a social link
+                    "sub_12E170": " = ::p3fes360::Flat::text(ctx, std::bit_cast<float>(ctx.gpr[6].u32[0]))"}, 1),  # numbers of the equipment
         ("ui/ui6_comu", {}, 4), ("ui/ui6_party", {}, 2), ("ui/ui6_system", {}, 2),  # people in the menu
         ("boot/boot_panels", {}, 6), ("calendar/calendar", {}, 24),  # the words of a fusion spell
     ):
@@ -846,8 +849,45 @@ struct near {
         t = load(name)
         for fn, how in groups.items():
             t = group(t, fn, how, name)
-        t = sub(t, r"(jal\(ctx, 0x[0-9A-F]+u, gen::fn_sub_1140D0_001140d0\);)", r"{ const ::p3fes360::FlatPicture flat(ctx); \1 }", pictures, name)
+        t = sub(t, r"(jal\(ctx, 0x[0-9A-F]+u, gen::fn_sub_1140D0_001140d0\);)", r"{ const ::p3fes360::Flat flat = ::p3fes360::flat_picture(ctx); \1 }", pictures, name)
         save(f"game/{f.split('/')[1]}.cpp", "#include <bit>\n" + flat + t)
+    # What a task draws, by the table in flat.h.
+    name = "game/src/kwln/task.cpp"
+    t = sub(load(name), r"(jalr\(ctx, 0x19405Cu, v1\.u\(\)\);)", r"{ const ::p3fes360::Flat flat = ::p3fes360::Flat::task(ctx, v1.u()); \1 }", 1, name)
+    save("game/task.cpp", flat + t)
+    # Every line of text and number keeps the shape of its letters, by the side it is aligned to.
+    at = " = ::p3fes360::Flat::text(ctx, static_cast<float>(static_cast<std::int32_t>(ctx.gpr[4].u32[0])))"
+    for f, fn in (("field/finalA", "sub_3B2CB0"), ("unblock/unblock_msg", "sub_3B32D0"), ("ui/sweep5c", "sub_3B2F90"), ("facility/shops", "sub_40EB50")):
+        name = f"game/src/{f}.cpp"
+        save(f"game/{f.split('/')[1]}.cpp", flat + group(load(name), fn, at, name))
+    name = "game/src/render/render_game2.cpp"
+    t = sub(load(name), r"(\nvoid Cpu::frFontDraw\(\) \{\n    enter\(18\);\n)", r"\1" + keep + r" = ::p3fes360::flat_lines(c, a0.u());\n", 1, name)
+    save("game/render_game2.cpp", flat + t)
+    # The panels of a battle. Those that follow somebody in the scene stay about their place.
+    name = "game/src/battle/battle_panel.cpp"
+    t, work = load(name), "ctx.memory->read<u32>(0x{:X}u)"
+    for fn, how in (
+        ("213E80", "screen(ctx)"),  # the analysis of an enemy
+        ("252F30", "each(ctx)"), ("27B880", "each(ctx)"),  # marks at the fighters
+        ("24CCA0", f"panel(ctx, {work.format(0x7CE338)}, {{16, 272, 528, 784}})"),
+        ("248BB0", f"panel(ctx, {work.format(0x7CE324)}, {{16, 272, 528, 784, 1040, 1296}})"),  # messages
+        ("2520F0", f"panel(ctx, {work.format(0x7CE34C)}, {{16, 272, 528}})"),
+        ("25C9C0", f"panel(ctx, {work.format(0x7CE368)}, {{32, 288, 544, 816, 1072}})"),  # questions
+    ):
+        t = sub(t, rf"(call\(ctx, 0x1fd[0-9a-f]+u, rg::fn_sub_{fn}_00{fn.lower()}\);)", rf"{{ const ::p3fes360::Flat flat = ::p3fes360::Flat::{how}; \1 }}", 1, name)
+    t = sub(t, r"(call\(ctx, 0x1fdbb0u, rg::fn_sub_25D470_0025d470\);)", r"{ const ::p3fes360::Flat flat(ctx, 0.0f); \1 }", 1, name)  # one more turn
+    save("game/battle_panel.cpp", flat + t)
+    name = "game/src/battle/battle4.cpp"  # what a blow did, over who it hit: about the middle of the cross there
+    t = sub(load(name), r"(        // 0x002419d0\n(?:[^\n]*\n){4})", r"\1    " + keep + r" = ::p3fes360::Flat::over(ctx, s0.u() + 3392);\n", 1, name)
+    save("game/battle4.cpp", flat + t)
+    name = "game/src/battle/battle6_panel.cpp"  # the plates with name and health, and the name of who is chosen
+    t = sub(load(name), r"(        // 0x00243278\n(?:[^\n]*\n){8})", r"\1    " + keep + r" = ::p3fes360::Flat::over(ctx, s0.u() + 528);\n", 1, name)
+    t = sub(t, r"(            // 0x00243a4c\n)", r"\1        " + keep + r" = ::p3fes360::Flat::panel(ctx, s2.u(), {26304, 26560, 26816, 27072});\n", 1, name)
+    save("game/battle6_panel.cpp", flat + t)
+    name = "game/src/battle/battle5.cpp"  # the title and its logo
+    t = group(load(name), "sub_268E20", " = ::p3fes360::Flat::each(ctx)", name)
+    t = sub(t, r"(        a0 = s5;\n        a1 = 19;\n        jal\(ctx, 0x26E52Cu)", r"    " + keep + r" = ::p3fes360::Flat::each(ctx);\n\1", 1, name)
+    save("game/battle5.cpp", flat + t)
     name = "game/src/render/render_im2d.cpp"  # which move the corners here
     t = sub(load(name), r"(\n    frame\.link\(0x4ECD28u\);\n)", r"\n    const ::p3fes360::FlatCorners flat(ctx, vertex_at(verts, i0), vertex_at(verts, i1), vertex_at(verts, i2));\1", 1, name)
     t = sub(t, r"(\n    return render_prim\(ctx, prim, verts, kPrimTable, )", r"\n    const ::p3fes360::FlatCorners flat(ctx, static_cast<u32>(verts), static_cast<u32>(num_verts));\1", 1, name)
@@ -855,8 +895,12 @@ struct near {
     name = "game/src/ui/font2.cpp"  # the faces across the screen in a battle
     t = sub(load(name), r"(jal\(ctx, 0x[0-9A-F]+u, gen::fn_sub_4A9F20_004a9f20\);)", r"::p3fes360::flat_fill(ctx);\n    \1", 2, name)
     save("game/font2.cpp", flat + t)
+    name = "game/src/render/sweep5a.cpp"  # the movies fill a wide picture
+    t = sub(load(name), r"(jalr\(ctx, 0x10B754u, v0\.u\(\)\);)", r"{ const ::p3fes360::FlatMovie flat(ctx, a1.u()); \1 }", 1, name)
+    save("game/sweep5a.cpp", flat + t)
     name = "game/src/battle/field6_shuffle.cpp"  # Shuffle Time sets its own 3D view, for 4:3
     t = sub(load(name), r"(    lwc1\(f0, gp, -32676\);  // 0x7CAD4C\n)(    swc1\(f0, sp, 0x48\);)", r"\1    ::p3fes360::flat_view(ctx, 0);\n\2", 1, name)
+    t = sub(t, r"(jal\(ctx, 0x1F2FA8u, gen::fn_sub_2168F0_002168f0\);)", r"{ const ::p3fes360::Flat flat = ::p3fes360::Flat::screen(ctx); \1 }", 1, name)  # its list of personas
     save("game/field6_shuffle.cpp", flat + t)
     save("game/dispatch.cpp", dispatch(load("game/replaced.txt"), load("game/forwarders.txt")))
 
