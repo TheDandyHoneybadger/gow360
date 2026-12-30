@@ -255,7 +255,13 @@ TEST_CASE("a bone's matrix is the game's but for the last bits") {
         put(kTo + count * size, 0xCAFEF00Du);
         u32 cycles = 0, each = 0;
         // One at a time first: it turns the plain ones, and what is turned already gives the same.
-        for (u32 n = 0; n < count; ++n) REQUIRE(p3fes360::key_frames(*c, kTo2 + n * size, size, 1, custom, packed, each) == (n == odd ? 0 : 1));
+        // What the frame begins with is another's keys: a new animation is set before its keys are noted there.
+        for (u32 n = 0; n < count; ++n) {
+            const u32 at = kTo2 + n * size, other = (n + 1) % count;
+            put(at, kMany + other * bytes), put(at + 4, kMany2 + other * bytes);
+            REQUIRE(p3fes360::key_frame(*c, at, kMany + n * bytes, kMany2 + n * bytes, custom, packed, each) == (n != odd));
+            put(at, kMany + n * bytes), put(at + 4, kMany2 + n * bytes);
+        }
         const u32 done = p3fes360::key_frames(*c, kTo, size, count, custom, packed, cycles);
         REQUIRE(done == (odd == count ? count : odd / 4 * 4));
         REQUIRE(cycles >= 78 * done);

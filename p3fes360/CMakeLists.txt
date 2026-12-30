@@ -28,7 +28,7 @@ endif()
 set(ADAPTED_HEADERS "${ADAPTED}" CACHE INTERNAL "the headers prepare.py adapted last time")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   prepare.py overlay/p3fes/ee_types.h overlay/p3fes360/words.h overlay/p3fes360/place.h overlay/p3fes360/draws.h overlay/p3fes360/compose.h overlay/p3fes360/spans.inc
-  overlay/p3fes360/unpack.h overlay/p3fes360/skin.h overlay/p3fes360/bust_up.h overlay/p3fes360/registers.h overlay/p3fes360/own.h)
+  overlay/p3fes360/unpack.h overlay/p3fes360/skin.h overlay/p3fes360/bust_up.h overlay/p3fes360/registers.h overlay/p3fes360/own.h overlay/p3fes360/disc_async.h overlay/p3fes360/flat.h)
 
 # The adapted headers first, then the decomp's own. The FPU model works on exact bits, so no contraction to fmadd.
 include_directories(BEFORE ${BE})  # before any directory a target adds itself
@@ -68,14 +68,14 @@ target_link_libraries(p3_kernel PUBLIC p3_core)
 # Disc, IOP and memory card. The mods overlay stays out.
 set(H ${D}/runtime/hle)
 add_library(p3_disc STATIC
-  compat/host_file.cpp ${H}/iso9660.cpp ${H}/disc_source.cpp ${H}/iso_file_source.cpp ${H}/extracted_volumes_source.cpp
+  compat/host_file.cpp compat/disc_async.cpp ${H}/iso9660.cpp ${H}/disc_source.cpp ${H}/iso_file_source.cpp ${H}/extracted_volumes_source.cpp
   ${H}/cdvd.cpp ${H}/read_log.cpp)
 target_include_directories(p3_disc PUBLIC ${H})
 target_link_libraries(p3_disc PUBLIC p3_core)
 
 set(I ${H}/sif/iop)
 add_library(p3_iop STATIC
-  ${H}/sif/sif.cpp ${I}/iop_core.cpp ${I}/srv_system.cpp ${I}/srv_cdvdfsv.cpp ${I}/srv_padman.cpp ${I}/srv_dbcman.cpp
+  ${H}/sif/sif.cpp ${I}/iop_core.cpp ${I}/srv_system.cpp ${BE}/sif/iop/srv_cdvdfsv.cpp ${I}/srv_padman.cpp ${I}/srv_dbcman.cpp
   ${I}/srv_sdr.cpp ${I}/mc_mc2s1.cpp ${I}/iop_state.cpp ${BE}/sif/iop/srv_adxi.cpp ${BE}/sif/iop/r3000.cpp
   ${BE}/sif/iop/irx_loader.cpp ${BE}/sif/iop/libsd_hle.cpp ${BE}/sif/iop/iop_kernel_hle.cpp
   ${H}/memcard/ecc.cpp ${H}/memcard/card.cpp ${H}/memcard/fs.cpp ${H}/memcard/source.cpp
@@ -157,7 +157,8 @@ target_link_libraries(p3_ipu PUBLIC p3_core Threads::Threads)
 
 # The game's functions. Unused ones are not dropped here: this target is also the measure of the code's size.
 file(GLOB_RECURSE GAME ${D}/game/src/*.cpp)
-foreach(F render/mesh render/core3 render/rw_leaves render/render_game2_hg model/anim fx/fx_layers fx/fx_epl battle/battle_fx battle/battle_camera battle/battle_camera_1 battle/battle_camera_2
+foreach(F render/mesh render/core3 render/rw_leaves render/render_game2_hg render/render_im2d render/draw_layer model/anim fx/fx_layers fx/fx_epl battle/battle_fx battle/band20_panel battle/band20_bcm battle/field6_shuffle
+        ui/font2 ui/ui3 ui/ui5 ui/ui6_comu ui/ui6_party ui/ui6_system boot/boot_panels calendar/calendar battle/battle_camera battle/battle_camera_1 battle/battle_camera_2
         battle/battle_camera_3 battle/battle_camera_4 battle/battle_camera_5)  # adapted
   list(REMOVE_ITEM GAME ${D}/game/src/${F}.cpp)
   get_filename_component(F ${F} NAME)
@@ -224,6 +225,7 @@ p3_test(rt_tests ${T}/rt/test_main.cpp ${T}/rt/test_rt_core.cpp ${BE}/tests/test
   ${T}/rt/test_rt_units.cpp ${T}/rt/test_rt_coverage.cpp)
 p3_test(guest_bytes_test tests/guest_bytes.cpp)
 p3_test(vu0_test tests/vu0.cpp)
+p3_test(flat_test tests/flat.cpp)
 p3_test(unpack_test tests/unpack.cpp)
 
 # Kernel and devices, by the decomp's tests of each. Its cases that need the game's files skip themselves without them.
@@ -238,6 +240,8 @@ p3_lib_test(dma_vif1_test "p3_kernel;p3_gs" ${TK}/main.cpp tests/dma_vif1.cpp)
 target_include_directories(dma_vif1_test PRIVATE ${TK})
 p3_lib_test(disc_tests p3_disc ${T}/hle/main.cpp ${T}/hle/test_disc_sources.cpp ${T}/hle/test_cdvd_hle.cpp)
 p3_lib_test(host_file_test p3_disc tests/host_file.cpp)
+p3_lib_test(disc_async_test p3_iop tests/disc_async.cpp)
+target_include_directories(disc_async_test PRIVATE ${BE}/tests/sif)
 p3_lib_test(sound_test p3_iop tests/sound.cpp host/xenon/sound.cpp)
 target_include_directories(sound_test PRIVATE host/xenon tests/xsdk_stub)
 p3_lib_test(iop_tests p3_iop ${BE}/tests/sif/main.cpp ${BE}/tests/sif/test_protocol.cpp ${BE}/tests/sif/test_sif_core.cpp

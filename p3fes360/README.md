@@ -7,9 +7,9 @@ Camada big-endian para rodar no Xenon o código do
 inicia com a cópia do usuário no PC e no Xenia. Com o desenho pela GPU, a abertura e os menus rodaram a 100% da velocidade
 no Xenia; depois os filmes também chegaram a 100%, e o 3D da tela inicial foi a 28 a 30 dos 30 quadros por segundo. Já no
 dormitório ele caiu para 23, com metade do tempo do jogo à espera do VU1. Contra isso vieram as malhas sem o VU1
-(`compat/meshes.cpp`, abaixo) e, depois, o jogo deixou de esperar o VU1 a cada quadro. Numa partida longa no Xenia sobraram
-travadas nas mudanças de tela e quedas nas cenas cheias, com a thread do jogo a 97 a 99%. O que foi feito contra as duas
-(`cmake/ends.py`, `compat/vu1/ahead.cpp` e `compat/skin.cpp`, abaixo) ainda não foi medido no jogo. Num console ainda não foi testado.
+(`compat/meshes.cpp`, abaixo) e, depois, o jogo deixou de esperar o VU1 a cada quadro. Na partida longa mais recente
+no Xenia ele ficou quase sempre em 95 a 100% da velocidade, e o que sobrou de travadas era quase tudo leitura do disco, que parava o
+jogo. A leitura saiu da thread do jogo (`compat/disc_async.cpp`, abaixo), o que ainda não foi medido nele. Num console ainda não foi testado.
 
 Aqui só há código nosso. O decomp não declara licença para o próprio código, então nada dele é copiado: o
 `prepare.py` adapta os arquivos necessários a partir do **seu** checkout, na pasta de build. O jogo também vem da sua
@@ -34,8 +34,10 @@ original, que o port carrega na memória, e os 114 programas do VU1 (a geometria
 ### 16:9
 
 É o mesmo ajuste do patch conhecido do PCSX2: a proporção que o jogo usa nas câmeras passa de 4:3 para 16:9, e a imagem ocupa
-a tela toda. O 3D mostra mais dos lados, sem distorcer, e os retratos das conversas mantêm a proporção original. O retrato da
-tela de Social Link e as faixas com o rosto nas batalhas ainda ficam esticados. Menus e textos, que são 2D, ficam mais largos. Os
+a tela toda. O 3D mostra mais dos lados, sem distorcer, também no Shuffle Time, que usa uma câmera própria. Mantêm a proporção
+original, embora sejam 2D: os retratos das conversas e dos Social Links, as figuras de corpo inteiro e a persona ao fundo do
+menu, o painel do grupo e a roda de comandos nas batalhas, os rostos que cruzam a tela nos ataques (ocupam a largura toda e
+perdem um pouco em cima e embaixo) e a data com a lua. Os outros painéis, os textos e o minimapa do Tartarus ficam mais largos. Os
 filmes continuam em 4:3. Com `wide=0` no `p3fes.txt`, tudo volta a 4:3.
 
 ### Serrilhado
@@ -127,7 +129,7 @@ quem está mais perto de 100% é quem segura os quadros. `[gpu time]` divide a G
 cópias e montagem da tela final, e conta os desenhos, as trocas de shader e as cópias. A GPU avisa o que começou por uma
 palavra na memória, olhada a cada 2 ms. No Xenia, isso mede a thread que traduz os comandos do console, que é
 onde os desenhos custam CPU, e não a placa de vídeo do PC. `[stall]` aponta cada quadro que levou mais de 100 ms, o que cada
-thread fazia e o programa do VU1 em uso. A linha `vu1 runs` também conta ossos e quadros-chave, entre parênteses os que o código original do jogo teve de calcular. `[gpu]` diz quantos lotes, triângulos e vértices cada imagem levou.
+thread fazia e o programa do VU1 em uso. A linha `vu1 runs` também conta ossos e quadros-chave, entre parênteses os que o código original do jogo teve de calcular. `[disc]` diz quantas leituras de disco houve, o total e a mais longa. `[gpu]` diz quantos lotes, triângulos e vértices cada imagem levou.
 
 Back+Start+LB+RB por 2 segundos sai do jogo. Um `p3fes.txt` opcional, com uma opção por linha, muda o resto:
 
@@ -225,6 +227,11 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
   quando é recortado pela borda da tela. O `meshes_test` compara com um modelo do decomp: posição, cor, profundidade e
   textura iguais. A thread do VU1 lê os vértices e aplica os ossos; luz, projeção e recorte ficam com a do GS, que tinha
   folga, quase metade do trabalho para cada uma. Uma sombra que precise de recorte continua no VU1, e a linha `[mesh]` do log conta quantas.
+- `overlay/p3fes360/flat.h`: a proporção do que o jogo desenha em 2D, no 16:9. Cada função que desenha uma figura ou um painel diz em
+  volta de que ponto ele se estreita, e as chamadas do RenderWare movem os cantos ao copiá-los.
+- `compat/disc_async.cpp`: a leitura do disco fora da thread do jogo. O PS2 lia enquanto o jogo seguia; aqui cada leitura parava
+  tudo, até 18 segundos seguidos. Agora uma thread na thread de hardware 1 lê, e o jogo recebe o aviso de fim quando os dados
+  chegam. `compat/host_file.cpp` pede ao sistema até 1 MB por vez: pela biblioteca C, iam pedidos de 1 KB.
 - `overlay/p3fes360/own.h`: valores por thread. No console, `thread_local` chama o kernel a cada acesso, e cada pedaço de DMA
   fazia vários.
 - Fila do VU1: o jogo lê um registrador do GS a cada quadro e, ali, esperava o VU1 terminar tudo, caso um programa dele
@@ -258,7 +265,7 @@ A RAM do jogo continua little-endian; os registradores guardam valores nativos.
 
 | Medida | Resultado |
 |---|---|
-| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 30 de 30 no x86 e no PowerPC Linux (qemu), 32 de 32 com o compilador do console (qemu, kernel substituto) |
+| Testes do decomp (EE, kernel, disco, IOP, áudio, GS, VIF, VU1, IPU) e os nossos | 32 de 32 no x86 e no PowerPC Linux (qemu), 34 de 34 com o compilador do console (qemu, kernel substituto) |
 | Cada função do jogo com estado aleatório, x86 contra PowerPC | 929.472 execuções idênticas (64 sementes) |
 | O mesmo, x86 contra o código do console | 14.523 execuções idênticas (1 semente) |
 | Alcance da comparação com 64 sementes | 12.272 de 14.523 entradas foram até o fim ao menos uma vez; as outras param antes nos dois |

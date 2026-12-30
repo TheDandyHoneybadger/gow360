@@ -23,6 +23,9 @@ bool frame_mix(p3fes::EEContext& ctx, std::uint32_t out, std::uint32_t a, std::u
 // apart from the two keys that each begins with, at the time in $f12. `custom` is the packed one's scale and place. Returns
 // how many it did, up to one that is left to the game, and the cycles they took there.
 std::uint32_t key_frames(p3fes::EEContext& ctx, std::uint32_t frame, std::uint32_t size, std::uint32_t count, std::uint32_t custom, bool packed, std::uint32_t& cycles);
+// One frame between the keys at `a` and `b`, as the game calls for it: what the frame itself begins with may be another
+// animation's keys still, when a new one is set. False as above.
+bool key_frame(p3fes::EEContext& ctx, std::uint32_t frame, std::uint32_t a, std::uint32_t b, std::uint32_t custom, bool packed, std::uint32_t& cycles);
 // The matrix of such a frame (sub_4F7470, sub_464760). False as above.
 bool frame_matrix(p3fes::EEContext& ctx, std::uint32_t to, std::uint32_t frame);
 // 64 bytes. False as above.

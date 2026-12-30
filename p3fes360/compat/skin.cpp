@@ -330,7 +330,7 @@ P3_VEC bool four_frames(const std::uint8_t* const* a, std::uint8_t* const* b, st
 }
 
 template <bool Packed>
-std::uint32_t frames(p3fes::EEContext& ctx, std::uint32_t frame, std::uint32_t size, std::uint32_t count, std::uint32_t custom, std::uint32_t& cycles) {
+std::uint32_t frames(p3fes::EEContext& ctx, std::uint32_t frame, const std::uint32_t* keys, std::uint32_t size, std::uint32_t count, std::uint32_t custom, std::uint32_t& cycles) {
     constexpr std::uint32_t kKey = Packed ? 24 : 36;
     p3fes::EEMemory& m = *ctx.memory;
     I4 bad = {};
@@ -354,7 +354,7 @@ std::uint32_t frames(p3fes::EEContext& ctx, std::uint32_t frame, std::uint32_t s
         for (unsigned k = 0; k < n; ++k, frame += size) {
             out[k] = m.ram_ptr(frame, 36);
             if (!out[k]) return done;
-            const std::uint32_t at_a = m.read<std::uint32_t>(frame), at_b = m.read<std::uint32_t>(frame + 4);
+            const std::uint32_t at_a = keys ? keys[0] : m.read<std::uint32_t>(frame), at_b = keys ? keys[1] : m.read<std::uint32_t>(frame + 4);
             a[k] = m.ram_ptr(at_a, kKey), b[k] = m.ram_ptr(at_b, kKey);
             all &= a[k] && b[k] && ((at_a | at_b) & 3u) == 0;
         }
@@ -369,9 +369,14 @@ std::uint32_t frames(p3fes::EEContext& ctx, std::uint32_t frame, std::uint32_t s
 
 std::uint32_t key_frames(p3fes::EEContext& ctx, std::uint32_t frame, std::uint32_t size, std::uint32_t count, std::uint32_t custom, bool packed, std::uint32_t& cycles) {
     if (count > 1000) return 0;
-    const std::uint32_t done = packed ? frames<true>(ctx, frame, size, count, custom, cycles) : frames<false>(ctx, frame, size, count, custom, cycles);
-    g_skin.keys_left += count == 1 && !done;
-    return done;
+    return packed ? frames<true>(ctx, frame, nullptr, size, count, custom, cycles) : frames<false>(ctx, frame, nullptr, size, count, custom, cycles);
+}
+
+bool key_frame(p3fes::EEContext& ctx, std::uint32_t frame, std::uint32_t a, std::uint32_t b, std::uint32_t custom, bool packed, std::uint32_t& cycles) {
+    const std::uint32_t keys[2] = {a, b};
+    if (packed ? frames<true>(ctx, frame, keys, 0, 1, custom, cycles) : frames<false>(ctx, frame, keys, 0, 1, custom, cycles)) return true;
+    ++g_skin.keys_left;
+    return false;
 }
 
 bool frame_matrix(p3fes::EEContext& ctx, std::uint32_t to, std::uint32_t frame) {

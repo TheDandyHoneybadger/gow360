@@ -10,6 +10,7 @@
 #include "gpu/renderer.h"
 #include "machine.h"
 #include "p3fes/gs/gs_output.h"
+#include "p3fes360/disc_async.h"
 #include "p3fes/gs/gs_pipeline.h"
 #include "p3fes360/compose.h"
 #include "p3fes360/draws.h"
@@ -209,7 +210,14 @@ public:
         before_at_ = now_us();
     }
 
+    // How far the game's clock is ahead of the wall's there, in microseconds.
+    std::int64_t spare(u64 cycles) const {
+        return anchored_ ? static_cast<std::int64_t>(due(cycles) - now_us()) : 0;
+    }
+
 private:
+    u64 due(u64 cycles) const { return wall0_ + (cycles - cycles0_) * 1000 / (kEeHz / 1000); }
+
     // Says of a blank that took a tenth of a second or more what the threads did meanwhile.
     void stall(u64 vblanks) {
         const u64 took = before_at_ ? now_us() - before_at_ : 0;
@@ -261,7 +269,7 @@ private:
 
     // Holds the game's clock to the wall's; one that has fallen behind by a tenth of a second runs on from there.
     void wait(u64 cycles) {
-        const u64 wall = now_us(), due = wall0_ + (cycles - cycles0_) * 1000 / (kEeHz / 1000);
+        const u64 wall = now_us(), due = this->due(cycles);
         if (!anchored_ || wall > due + 100'000) {
             anchored_ = true;
             wall0_ = wall;
@@ -287,6 +295,7 @@ private:
         std::printf("[time] %s\n", m_.where_time_went().c_str());
         if (const std::string top = m_.busiest(); !top.empty()) std::printf("[ee] called from: %s\n", top.c_str());
         if (const std::string top = m_.busiest_vu1(); !top.empty()) std::printf("[vu1] programs: %s\n", top.c_str());
+        if (const std::string disc = p3fes360::disc_told(); !disc.empty()) std::printf("[disc] %s\n", disc.c_str());
         if (meshes_) std::printf("[mesh] %s\n", meshes_->report().c_str());
         if (renderer_) {
             // The CPU's threads and the GPU each by itself: the one nearest 100% is what holds the pictures back.
@@ -374,6 +383,8 @@ int main() {
     static p3fes360::Xenos gpu;
     o.watch_on = 5;
     o.translate_on = 1;
+    o.read_on = 1;
+    if (!s.unpaced) o.spare = [&](u64 cycles) { return pacer.spare(cycles); };
     o.look = [] { gpu.look(); };
     o.log = [](const std::string& line) { std::printf("%s\n", line.c_str()); };
     o.on_vblank = [&] { pacer.tick(); };

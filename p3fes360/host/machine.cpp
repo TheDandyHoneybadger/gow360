@@ -11,6 +11,7 @@
 #include "p3fes/rt/rt_adapter.h"
 #include "p3fes/rt_hooks.h"
 #include "p3fes_recomp_rt.h"
+#include "p3fes360/disc_async.h"
 #include "p3fes360/draws.h"
 #include "p3fes360/place.h"
 #include "p3fes360/skin.h"
@@ -110,6 +111,7 @@ std::string Machine::init(MachineOptions o) {
             disc_ = std::move(d).value();
         }
     }
+    if (disc_ && opt_.read_on >= 0) disc_ = disc_async(std::move(disc_), static_cast<unsigned>(opt_.read_on), opt_.spare);
     mem_ = std::make_unique<EEMemory>();
     ctx_ = std::make_unique<EEContext>();
     ctx_->memory = mem_.get();

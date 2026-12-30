@@ -269,7 +269,7 @@ def main():
 
     guest = "::p3fes::guest_copy("
     for f in ("p3fes/ee_types.h", "p3fes360/words.h", "p3fes360/place.h", "p3fes360/draws.h", "p3fes360/compose.h", "p3fes360/spans.inc",
-              "p3fes360/unpack.h", "p3fes360/skin.h", "p3fes360/bust_up.h", "p3fes360/registers.h", "p3fes360/own.h"):
+              "p3fes360/unpack.h", "p3fes360/skin.h", "p3fes360/bust_up.h", "p3fes360/registers.h", "p3fes360/own.h", "p3fes360/disc_async.h", "p3fes360/flat.h"):
         save(f, (HERE / "overlay" / f).read_text(encoding="utf-8"))
 
     # EEMemory::read / write: values in guest order.
@@ -382,6 +382,15 @@ inline void look(State& s) noexcept {
         ("runtime/gs/gs_mem.cpp", "gs/gs_mem.cpp", 5),
     ):
         save(dst, sub(load(name), r"std::memcpy\(", guest, n, name))
+
+    # The game's reads of the disc: by a thread of their own (compat/disc_async.cpp), and over when the data are there.
+    name = "runtime/hle/sif/iop/srv_cdvdfsv.cpp"
+    t = sub(load(name), r"(\n +)(r = cdvd_->read\(p\.lsn, p\.sectors, dst, mode\);)", r"\1\2\1if (r && r.value() == Issue::Accepted) ::p3fes360::disc_begin(p.lsn, p.sectors, dst);", 1, name)
+    t = sub(t, r"(\n +)if \(pending_ && now >= pending_->deadline\) finish_pending\(core\);",
+            r"\1if (!pending_ || now < pending_->deadline) return;\1if (::p3fes360::disc_ready(now)) finish_pending(core);\1else pending_->deadline = now + ::p3fes360::kDiscAgain;", 1, name)
+    t = sub(t, r"(\n +)(if \(cdvd_ && cdvd_->busy\(\)\) cdvd_->service\(\);[^\n]*)", r"\1\2\1::p3fes360::disc_settle();  // one broken off", 1, name)
+    t = sub(t, r"(\n +if \(pending_ && cdvd_\) \{)", r"\1\n        ::p3fes360::disc_settle();", 1, name)
+    save("sif/iop/srv_cdvdfsv.cpp", '#include "p3fes360/disc_async.h"\n' + t)
 
     # GS: image data as native quadwords, local memory as bytes.
     name = "runtime/gs/gs_core.cpp"
@@ -807,7 +816,7 @@ struct near {
             }\\1""", 1, name)
     for f, first, packed in (("4F7560", 10, "true"), ("464850", 39, "false")):
         t = sub(t, rf"(\nvoid sub_{f}\((?s:.*?)enter\(ctx, {first}\);[^\n]*\n)",
-                rf"\1    if (u32 cycles = 0; ::p3fes360::key_frames(ctx, a0.u(), 36, 1, a3.u(), {packed}, cycles)) {{\n        charge(ctx, cycles - {first});\n        return;\n    }}\n", 1, name)
+                rf"\1    if (u32 cycles = 0; ::p3fes360::key_frame(ctx, a0.u(), a1.u(), a2.u(), a3.u(), {packed}, cycles)) {{\n        charge(ctx, cycles - {first});\n        return;\n    }}\n", 1, name)
     t = sub(t, r"(\n +)(if \(v1 == v0\) \{\n +// 0x004673a0\n)",
             r"\1if ((v0.u() == 0x464760u || v0.u() == 0x4F7470u) && ::p3fes360::frame_matrix(ctx, sp.u() + 0xE0, s0.u())) {\1    charge(ctx, 63);\1} else \2", 1, name)
     t = sub(t, r"(?s)\n( +)for \(;;\) \{\n( +// 0x004(?:674d8|671f4)\n +charge\(ctx, 8\);\n.*?backedge\(ctx\);\n)\1\}\n",
@@ -816,7 +825,39 @@ struct near {
     save("game/anim.cpp", '#include "p3fes360/skin.h"\n' + t)
     name = "game/src/render/render_game2_hg.cpp"  # portraits keep their shape on a wide picture
     t = sub(load(name), r"(lwc1\((f\d), s0, bust::kScaleX\);)", r"\1 ::p3fes360::bust_up_width(ctx, \2.r);", 3, name)
-    save("game/render_game2_hg.cpp", '#include "p3fes360/bust_up.h"\n' + t)
+    # and so do the other pictures and panels drawn flat: overlay/p3fes360/flat.h
+    flat, keep = '#include "p3fes360/flat.h"\n', "    const ::p3fes360::Flat flat"
+
+    def group(t, fn, how, name):  # all that `fn` draws
+        return sub(t, rf"(\nvoid {fn}\(EEContext& ctx\) \{{\n)", rf"\g<1>{keep}{how};\n", 1, name)
+
+    t = group(t, "sub_114450", "(ctx, 640.0f)", name)  # the persona behind the menu, which fades out to the left
+    save("game/render_game2_hg.cpp", '#include "p3fes360/bust_up.h"\n' + flat + t)
+    for f, groups, pictures in (
+        ("render/draw_layer", {"sub_126710": "(ctx, std::bit_cast<float>(ctx.gpr[5].u32[0]), 512.0f)"}, 0),  # the figure of the Status page
+        ("battle/band20_panel", {"sub_22DF10": "(ctx, 640.0f)"}, 0),  # the party at the right in a battle
+        ("battle/band20_bcm", {"sub_221B60": "(ctx, 0.0f)", "sub_22BCF0": ""}, 0),  # the wheel of commands at the left, but not its line of help
+        ("ui/ui3", {"H_DayPartsDraw_DrawHud": "(ctx, 640.0f)"}, 0),  # the date and the moon at the top right
+        ("ui/ui5", {"sub_137300": "(ctx, std::bit_cast<float>(ctx.gpr[4].u32[0]) + 56.0f)"}, 1),  # the card of a social link
+        ("ui/ui6_comu", {}, 4), ("ui/ui6_party", {}, 2), ("ui/ui6_system", {}, 2),  # people in the menu
+        ("boot/boot_panels", {}, 6), ("calendar/calendar", {}, 24),  # the words of a fusion spell
+    ):
+        name = f"game/src/{f}.cpp"
+        t = load(name)
+        for fn, how in groups.items():
+            t = group(t, fn, how, name)
+        t = sub(t, r"(jal\(ctx, 0x[0-9A-F]+u, gen::fn_sub_1140D0_001140d0\);)", r"{ const ::p3fes360::FlatPicture flat(ctx); \1 }", pictures, name)
+        save(f"game/{f.split('/')[1]}.cpp", "#include <bit>\n" + flat + t)
+    name = "game/src/render/render_im2d.cpp"  # which move the corners here
+    t = sub(load(name), r"(\n    frame\.link\(0x4ECD28u\);\n)", r"\n    const ::p3fes360::FlatCorners flat(ctx, vertex_at(verts, i0), vertex_at(verts, i1), vertex_at(verts, i2));\1", 1, name)
+    t = sub(t, r"(\n    return render_prim\(ctx, prim, verts, kPrimTable, )", r"\n    const ::p3fes360::FlatCorners flat(ctx, static_cast<u32>(verts), static_cast<u32>(num_verts));\1", 1, name)
+    save("game/render_im2d.cpp", flat + t)
+    name = "game/src/ui/font2.cpp"  # the faces across the screen in a battle
+    t = sub(load(name), r"(jal\(ctx, 0x[0-9A-F]+u, gen::fn_sub_4A9F20_004a9f20\);)", r"::p3fes360::flat_fill(ctx);\n    \1", 2, name)
+    save("game/font2.cpp", flat + t)
+    name = "game/src/battle/field6_shuffle.cpp"  # Shuffle Time sets its own 3D view, for 4:3
+    t = sub(load(name), r"(    lwc1\(f0, gp, -32676\);  // 0x7CAD4C\n)(    swc1\(f0, sp, 0x48\);)", r"\1    ::p3fes360::flat_view(ctx, 0);\n\2", 1, name)
+    save("game/field6_shuffle.cpp", flat + t)
     save("game/dispatch.cpp", dispatch(load("game/replaced.txt"), load("game/forwarders.txt")))
 
     name = "runtime/audio/wav.cpp"  # PCM goes to the file as bytes
