@@ -1,0 +1,5 @@
+# O jogo, o save e a arte convertida nunca entram no repositorio.
+*.gba
+*.sav
+*.zip
+saida_emerald360/

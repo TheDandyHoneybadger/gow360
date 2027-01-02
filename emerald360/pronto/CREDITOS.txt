@@ -1,0 +1,12 @@
+Pokemon Emerald 3D para Xbox 360 - projeto de fas, sem fins comerciais e sem ligacao com a Nintendo.
+
+Mapas, pessoas e texturas (maps, people, tex): convertidos do pacote grafico do superdream.
+  Original Emerald enhancement artwork (c) 2026 Anshu Chimala and the contributing artists.
+  Creative Commons Attribution-NonCommercial 4.0: https://creativecommons.org/licenses/by-nc/4.0/
+  Origem: https://github.com/achimala/superdream/tree/main/assets/Emerald
+  Mudancas: malhas simplificadas e cortadas, duas distancias de detalhe, texturas em DXT1/DXT5.
+Luz dos shaders: adaptada do superdream, licenca MIT, (c) 2026 Anshu Chimala and the superdream contributors.
+Emulacao do GBA: mGBA 0.10.5, (c) 2013-2025 Jeffrey Pfau e colaboradores, MPL 2.0, sem mudancas.
+  Codigo: https://github.com/mgba-emu/mgba/tree/0.10.5
+Xbox 360: xsdk, https://github.com/xenosworks/xsdk
+Conversor: meshoptimizer (c) Arseny Kapoulkine, MIT; stb (c) Sean Barrett, dominio publico/MIT.

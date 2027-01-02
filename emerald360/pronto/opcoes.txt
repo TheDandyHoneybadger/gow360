@@ -1,0 +1,2 @@
+suavizacao=2
+sombras=1
